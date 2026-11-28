@@ -163,9 +163,10 @@ function plainAgent(connect: Connect, context: AsyncContext): HttpAgentClass {
       }
       this.freeSockets[name] = freeSockets;
       Reflect.set(socket, "_httpMessage", null);
-      this.removeSocket(socket, options);
       socket.once("error", freeSocketErrorListener);
+      // Pooled before removeSocket, so that it can close this socket for another origin's queued request at capacity.
       freeSockets.push(socket);
+      this.removeSocket(socket, options);
     }
     // Forward to net.createConnection, which reads the keys it knows from the option bag.
     createConnection(...args: unknown[]): NodeSocket | undefined { return connect(...args); }
@@ -267,6 +268,13 @@ function plainAgent(connect: Connect, context: AsyncContext): HttpAgentClass {
         }
       }
       if (request !== undefined && options !== undefined) {
+        // Node opens the replacement without looking at the totals, so a socket pooled while another origin waits
+        // would take the agent past maxTotalSockets and the 128-socket bound. At capacity, close the oldest idle
+        // socket instead: its close event comes back here with room for the replacement.
+        if (this.totalSocketCount >= Math.min(this.maxTotalSockets, SOCKET_LIMIT)) {
+          Object.values(this.freeSockets).flat().find(idle => !idle.destroyed)?.destroy();
+          return;
+        }
         const pending = request;
         // If we have pending requests and a socket gets closed make a new one
         this.createSocket(pending, options, (error, created) => {

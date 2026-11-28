@@ -176,6 +176,23 @@ it("queues at maxSockets in its requests registry and hands the queued request t
   expect(agent.totalSocketCount).toBe(0); expect(Object.keys(agent.freeSockets)).toEqual([]);
 });
 
+it("closes an idle socket rather than open one past maxTotalSockets or 128 for another origin's queued request", async () => {
+  for (const limit of [1, 128]) {
+    const f = agents(); const agent = new f.http.Agent(limit === 1 ? { maxTotalSockets: 1, keepAlive: true } : { keepAlive: true });
+    const busy = await Promise.all(Array.from({ length: limit }, () => requestThrough(agent, { host: "127.0.0.1", port: 3000 }).assigned));
+    await Promise.all(busy.map(connected));
+    const waiting = requestThrough(agent, { host: "127.0.0.1", port: 3001 });
+    expect({ total: agent.totalSocketCount, queued: agent.requests["127.0.0.1:3001:"]?.length }).toEqual({ total: limit, queued: 1 });
+    const idle = busy[0]; if (idle === undefined) throw new Error("Missing socket");
+    idle.emit("free");
+    expect(agent.totalSocketCount).toBe(limit); expect(f.count()).toBe(limit);
+    const replacement = await waiting.assigned;
+    expect({ replaced: replacement !== idle, idleDestroyed: idle.destroyed, total: agent.totalSocketCount, opened: f.count(), requests: Object.keys(agent.requests), free: Object.keys(agent.freeSockets) })
+      .toEqual({ replaced: true, idleDestroyed: true, total: limit, opened: limit + 1, requests: [], free: [] });
+    agent.destroy();
+  }
+});
+
 it("passes a lookup function and hints to net, which resolves the host through it", async () => {
   const f = agents(); const calls: unknown[] = [];
   const agent = new f.http.Agent({ hints: 32, lookup: (host: unknown, options: unknown, callback: unknown) => {
