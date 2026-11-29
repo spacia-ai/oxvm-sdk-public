@@ -135,7 +135,7 @@ export function createAsyncFiles(
       async appendFile(...args: Parameters<typeof operations.appendFile>) { return run(operations.appendFile(...args)); },
       async stat(...args: Parameters<typeof operations.stat>) { return run(operations.stat(...args)); },
       async lstat(...args: Parameters<typeof operations.lstat>) { return run(operations.lstat(...args)); },
-      async readdir(...args: Parameters<typeof operations.readdir>) { return run(operations.readdir(...args)); },
+      async readdir(...args: Parameters<typeof operations.readdirPromise>) { return run(operations.readdirPromise(...args)); },
       async mkdir(...args: Parameters<typeof operations.mkdir>) { return (await run(operations.mkdir(...args))).path; },
       async mkdtemp(prefix: unknown, options?: unknown) { return run(mkdtemp(prefix, options, words())); },
       async copyFile(...args: Parameters<typeof operations.copyFile>) { return run(operations.copyFile(...args)); },

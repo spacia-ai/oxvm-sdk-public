@@ -238,6 +238,41 @@ export function createFileOperations(cwd: () => string, asynchronous = false, co
       }
     }
   }
+  /** `follow`: sync and callback forms. `typed-promise`: with file types, a link to a directory is listed, not entered. */
+  function* listDirectory(value: unknown, options: unknown, links: "follow" | "typed-promise"): FileOperation<string[] | Dirent[]> {
+    const directory = path(value);
+    const { typed, recursive } = directoryOptions(options);
+    if (recursive) {
+      // As Node's: a directory's own entries, then the entries of each directory in the order it was found.
+      // A link to a directory is followed, as Node does, except by the promise form with file types.
+      const names: string[] = [], entries: Dirent[] = [];
+      const queue = [{ path: directory, relative: "" }];
+      for (let index = 0; index < queue.length; index += 1) {
+        const current = queue[index]; if (current === undefined) throw mismatch();
+        const listed = yield* perform({ kind: "readdir-entries", path: current.path });
+        if (listed.kind !== "entries") throw mismatch();
+        for (const entry of [...listed.entries].sort((a, b) => compareNames(a.name, b.name))) {
+          if (entry.name === "" || entry.name === "." || entry.name === ".." || entry.name.includes("/") || entry.name.includes("\0")) throw mismatch();
+          const child = { path: `${current.path.replace(/\/$/u, "")}/${entry.name}`, relative: current.relative === "" ? entry.name : `${current.relative}/${entry.name}` };
+          const type = entry.mode >>> 12;
+          names.push(child.relative); entries.push(new Dirent(entry.name, type, current.path));
+          let descend = type === 4;
+          if (type === 10 && (links === "follow" || !typed)) {
+            try { const target = yield* perform({ kind: "stat", path: child.path }); descend = target.kind === "stat" && (target.stat.mode & 0o170000) === 0o040000; } catch { descend = false; }
+          }
+          if (descend) queue.push(child);
+        }
+      }
+      return typed ? entries : names;
+    }
+    const result = yield* perform({ kind: typed ? "readdir-entries" : "readdir", path: directory });
+    if (typed) {
+      if (result.kind !== "entries") throw mismatch();
+      return [...result.entries].sort((a, b) => compareNames(a.name, b.name)).map(entry => new Dirent(entry.name, entry.mode >>> 12, directory));
+    }
+    if (result.kind !== "names") throw mismatch();
+    return [...result.names].sort(compareNames);
+  }
   function* removeTree(requested: string, recursive: boolean, force: boolean): FileOperation<void> {
     const pending = [{ path: requested, directory: false }];
     while (pending.length !== 0) {
@@ -347,40 +382,9 @@ export function createFileOperations(cwd: () => string, asynchronous = false, co
     }, 2, 3),
     readlink: checked((value: unknown, options?: unknown) => pathResult("readlink", value, options), 1, 2),
     realpath: checked((value: unknown, options?: unknown) => pathResult("realpath", value, options), 1, 2),
-    readdir: checked(function* (value: unknown, options?: unknown): FileOperation<string[] | Dirent[]> {
-      const directory = path(value);
-      const { typed, recursive } = directoryOptions(options);
-      if (recursive) {
-        // As Node's: a directory's own entries, then the entries of each directory in the order it was found.
-        // A link to a directory is followed, as Node does in both forms.
-        const names: string[] = [], entries: Dirent[] = [];
-        const queue = [{ path: directory, relative: "" }];
-        for (let index = 0; index < queue.length; index += 1) {
-          const current = queue[index]; if (current === undefined) throw mismatch();
-          const listed = yield* perform({ kind: "readdir-entries", path: current.path });
-          if (listed.kind !== "entries") throw mismatch();
-          for (const entry of [...listed.entries].sort((a, b) => compareNames(a.name, b.name))) {
-            if (entry.name === "" || entry.name === "." || entry.name === ".." || entry.name.includes("/") || entry.name.includes("\0")) throw mismatch();
-            const child = { path: `${current.path.replace(/\/$/u, "")}/${entry.name}`, relative: current.relative === "" ? entry.name : `${current.relative}/${entry.name}` };
-            const type = entry.mode >>> 12;
-            names.push(child.relative); entries.push(new Dirent(entry.name, type, current.path));
-            let descend = type === 4;
-            if (type === 10) {
-              try { const target = yield* perform({ kind: "stat", path: child.path }); descend = target.kind === "stat" && (target.stat.mode & 0o170000) === 0o040000; } catch { descend = false; }
-            }
-            if (descend) queue.push(child);
-          }
-        }
-        return typed ? entries : names;
-      }
-      const result = yield* perform({ kind: typed ? "readdir-entries" : "readdir", path: directory });
-      if (typed) {
-        if (result.kind !== "entries") throw mismatch();
-        return [...result.entries].sort((a, b) => compareNames(a.name, b.name)).map(entry => new Dirent(entry.name, entry.mode >>> 12, directory));
-      }
-      if (result.kind !== "names") throw mismatch();
-      return [...result.names].sort(compareNames);
-    }, 1, 2),
+    readdir: checked((value: unknown, options?: unknown) => listDirectory(value, options, "follow"), 1, 2),
+    /** `fs.promises.readdir`: Node's promise form with file types does not descend into a link to a directory. */
+    readdirPromise: checked((value: unknown, options?: unknown) => listDirectory(value, options, "typed-promise"), 1, 2),
   };
 }
 

@@ -49,6 +49,13 @@ it("lists a tree recursively as Node does, in all fs forms", async () => {
     });
     expect(shown(typed)).toEqual(["/a/", "/b.txt", "/broken@", "/empty/", "/link@", "/a/deep/", "/a/x.txt", "/link/y.txt", "/a/deep/y.txt"]);
     expect(new Set(shown(typed))).toEqual(new Set(shown(native.readdirSync(root, { recursive: true, withFileTypes: true }))));
+    const typedCallback = await new Promise<(string | Entry)[]>((resolve, reject) => { async.readdir(root, { recursive: true, withFileTypes: true }, (error: unknown, entries: (string | Entry)[]) => { if (error === null) resolve(entries); else reject(error instanceof Error ? error : new Error("readdir failed")); }); });
+    expect(shown(typedCallback)).toEqual(shown(typed));
+    // Node's promise form with file types does not descend into a link to a directory (Node 24 and 26 alike); the
+    // sync and callback forms do, and so does the promise form that returns names.
+    const typedPromise = await async.promises.readdir(root, { recursive: true, withFileTypes: true });
+    expect(shown(typedPromise)).toEqual(["/a/", "/b.txt", "/broken@", "/empty/", "/link@", "/a/deep/", "/a/x.txt", "/a/deep/y.txt"]);
+    expect(new Set(shown(typedPromise))).toEqual(new Set(shown(await native.promises.readdir(root, { recursive: true, withFileTypes: true }))));
 
     expect(sync.readdirSync(join(root, "empty"), { recursive: true })).toEqual([]);
     expect(() => sync.readdirSync(join(root, "absent"), { recursive: true })).toThrow(/ENOENT/u);
