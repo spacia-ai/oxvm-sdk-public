@@ -229,7 +229,16 @@ export function createFileOperations(cwd: () => string, asynchronous = false, co
     if (typeof recursive !== "boolean" || typeof force !== "boolean") throw new TypeError("rm recursive and force must be booleans");
     const retries = number(option("maxRetries", 0), 0xffff_ffff);
     number(option("retryDelay", 100), 0xffff_ffff);
-    if (retries !== 0) throw new VMError("FEATURE_NOT_AVAILABLE", "rm retry options are not qualified");
+    // Node tries a recursive removal again when Linux reports one of these, at most maxRetries times. It waits
+    // retryDelay between tries; this one does not wait: its operations already run one after another in Linux.
+    for (let attempt = 0; ; attempt += 1) {
+      try { yield* removeTree(requested, recursive, force); return; } catch (error) {
+        const code: unknown = typeof error === "object" && error !== null && "code" in error ? error.code : undefined;
+        if (!recursive || attempt >= retries || typeof code !== "string" || !RM_RETRIED.has(code)) throw error;
+      }
+    }
+  }
+  function* removeTree(requested: string, recursive: boolean, force: boolean): FileOperation<void> {
     const pending = [{ path: requested, directory: false }];
     while (pending.length !== 0) {
       const current = pending.pop(); if (current === undefined) throw mismatch();
@@ -340,7 +349,30 @@ export function createFileOperations(cwd: () => string, asynchronous = false, co
     realpath: checked((value: unknown, options?: unknown) => pathResult("realpath", value, options), 1, 2),
     readdir: checked(function* (value: unknown, options?: unknown): FileOperation<string[] | Dirent[]> {
       const directory = path(value);
-      const typed = directoryOptions(options);
+      const { typed, recursive } = directoryOptions(options);
+      if (recursive) {
+        // As Node's: a directory's own entries, then the entries of each directory in the order it was found.
+        // A link to a directory is followed, as Node does in both forms.
+        const names: string[] = [], entries: Dirent[] = [];
+        const queue = [{ path: directory, relative: "" }];
+        for (let index = 0; index < queue.length; index += 1) {
+          const current = queue[index]; if (current === undefined) throw mismatch();
+          const listed = yield* perform({ kind: "readdir-entries", path: current.path });
+          if (listed.kind !== "entries") throw mismatch();
+          for (const entry of [...listed.entries].sort((a, b) => compareNames(a.name, b.name))) {
+            if (entry.name === "" || entry.name === "." || entry.name === ".." || entry.name.includes("/") || entry.name.includes("\0")) throw mismatch();
+            const child = { path: `${current.path.replace(/\/$/u, "")}/${entry.name}`, relative: current.relative === "" ? entry.name : `${current.relative}/${entry.name}` };
+            const type = entry.mode >>> 12;
+            names.push(child.relative); entries.push(new Dirent(entry.name, type, current.path));
+            let descend = type === 4;
+            if (type === 10) {
+              try { const target = yield* perform({ kind: "stat", path: child.path }); descend = target.kind === "stat" && (target.stat.mode & 0o170000) === 0o040000; } catch { descend = false; }
+            }
+            if (descend) queue.push(child);
+          }
+        }
+        return typed ? entries : names;
+      }
       const result = yield* perform({ kind: typed ? "readdir-entries" : "readdir", path: directory });
       if (typed) {
         if (result.kind !== "entries") throw mismatch();
@@ -364,20 +396,23 @@ export class Dirent {
   isSocket(): boolean { return this.#type === 12; }
 }
 
-function directoryOptions(options: unknown): boolean {
+/** The failures after which Node tries a recursive removal again (lib/internal/fs/rimraf.js). */
+const RM_RETRIED: ReadonlySet<string> = new Set(["EBUSY", "EMFILE", "ENFILE", "ENOTEMPTY", "EPERM"]);
+
+function directoryOptions(options: unknown): { readonly typed: boolean; readonly recursive: boolean } {
   let encoding: unknown;
-  let typed = false;
+  let typed = false, deep = false;
   if (typeof options === "string") encoding = options;
   else if (options !== undefined && options !== null) {
     if (typeof options !== "object") throw Object.assign(new TypeError("Invalid readdir options"), { code: "ERR_INVALID_ARG_TYPE" });
     const recursive = "recursive" in options ? options.recursive : undefined;
     if (recursive !== undefined && typeof recursive !== "boolean") throw Object.assign(new TypeError("recursive must be a boolean"), { code: "ERR_INVALID_ARG_TYPE" });
-    if (recursive === true) throw new TypeError("Unsupported recursive readdir");
+    deep = recursive === true;
     encoding = "encoding" in options ? options.encoding : undefined;
     typed = "withFileTypes" in options && Boolean(options.withFileTypes);
   }
   checkEncoding(encoding);
-  return typed;
+  return { typed, recursive: deep };
 }
 function compareNames(left: string, right: string): number { return Buffer.compare(Buffer.from(left), Buffer.from(right)); }
 

@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { WASI } from "./errno.js";
+import { LIMITS } from "./limits.js";
 import { GuestMemory } from "./memory.js";
 import { encodeDirent } from "./directories.js";
 import { timesOf } from "./fd.js";
@@ -124,6 +125,38 @@ describe("directories (OBL-DIRECTORIES)", () => {
     expect(memory.u32(OUT)).toBe(30);
     expect(files.calls.filter(entry => entry.op === "seek").map(entry => entry.args[1])).toEqual([0n, 3n]);
     expect(encodeDirent({ name: Uint8Array.of(0xff), inode: 2n ** 63n, type: 10, next: 7n }).subarray(0, 21)).toEqual(Uint8Array.of(7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x80, 1, 0, 0, 0, 7));
+  });
+});
+
+describe("requests larger than one call may move (OBL-IO-BOUNDS)", () => {
+  // A program that reads a whole file into one buffer, as Rust's fs::read does, asks for more than 1 MiB at once.
+  it("answers a read of more than 1 MiB with a short count, and the next read continues", () => {
+    const size = LIMITS.ioBytes + 17_122;
+    const content = Uint8Array.from({ length: size }, (_, index) => index % 251);
+    const files = new FakeFiles({ "/workspace/big.js": "" }, ["/workspace"]);
+    const entry = files.tree.get("/workspace/big.js");
+    if (entry === undefined) throw new Error("no file");
+    files.tree.set("/workspace/big.js", { ...entry, data: content });
+    const { call, open, memory } = setup(undefined, files, 24);
+    const fd = open(ROOT, "workspace/big.js", 0, RIGHT.fdRead, 0n);
+    memory.setU32(OUT, BUFFER); memory.setU32(OUT + 4, size);
+    expect(call("fd_read", fd, OUT, 1, OUT + 64)).toBe(WASI.success);
+    expect(memory.u32(OUT + 64)).toBe(LIMITS.ioBytes);
+    expect(memory.read(BUFFER, LIMITS.ioBytes)).toEqual(content.subarray(0, LIMITS.ioBytes));
+    expect(call("fd_read", fd, OUT, 1, OUT + 64)).toBe(WASI.success);
+    expect(memory.u32(OUT + 64)).toBe(17_122);
+    expect(memory.read(BUFFER, 17_122)).toEqual(content.subarray(LIMITS.ioBytes));
+  });
+
+  it("answers a write of more than 1 MiB with a short count", () => {
+    const size = LIMITS.ioBytes + 5;
+    const { call, open, memory, files } = setup(undefined, undefined, 24);
+    const fd = open(ROOT, "workspace/a.txt", 0, RIGHT.fdWrite, 0n);
+    memory.write(BUFFER, new Uint8Array(size).fill(9));
+    memory.setU32(OUT, BUFFER); memory.setU32(OUT + 4, size);
+    expect(call("fd_write", fd, OUT, 1, OUT + 64)).toBe(WASI.success);
+    expect(memory.u32(OUT + 64)).toBe(LIMITS.ioBytes);
+    expect(files.tree.get("/workspace/a.txt")?.data.byteLength).toBe(LIMITS.ioBytes);
   });
 });
 

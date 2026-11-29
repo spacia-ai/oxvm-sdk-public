@@ -47,8 +47,10 @@ export class GuestMemory {
     new Uint8Array(this.#memory.buffer, pointer, bytes.byteLength).set(bytes);
   }
   /**
-   * Decodes an iovec/ciovec list: at most LIMITS.iovecs entries, every buffer inside memory, and at most LIMITS.ioBytes
-   * in total. All of it is checked before the caller performs any IO.
+   * Decodes an iovec/ciovec list: at most LIMITS.iovecs entries, every buffer inside memory. One call moves at most
+   * LIMITS.ioBytes: a longer request is cut there, so the caller reports a short count, as readv and writev may.
+   * (It used to be refused as a fault, which a program reading a whole file of more than 1 MiB into one buffer
+   * cannot recover from.) All of it is checked before the caller performs any IO.
    */
   ioVectors(list: number, count: number): readonly IoVector[] {
     if (!Number.isInteger(count) || count < 0 || count > LIMITS.iovecs) throw new GuestFault(`iovec count ${String(count)} exceeds ${String(LIMITS.iovecs)}`);
@@ -58,9 +60,11 @@ export class GuestMemory {
     for (let index = 0; index < count; index += 1) {
       const pointer = this.u32(list + index * 8), length = this.u32(list + index * 8 + 4);
       this.check(pointer, length);
-      total += length;
-      if (total > LIMITS.ioBytes) throw new GuestFault(`iovec total exceeds ${String(LIMITS.ioBytes)} bytes`);
-      vectors.push({ pointer, length });
+      const taken = Math.min(length, LIMITS.ioBytes - total);
+      // a buffer wholly past the bound is still checked above, but takes no part in this call
+      if (taken === 0 && length !== 0) continue;
+      total += taken;
+      vectors.push({ pointer, length: taken });
     }
     return vectors;
   }
