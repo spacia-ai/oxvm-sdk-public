@@ -7,7 +7,7 @@ export const LIMITS = Object.freeze({
   launchBytes: 64 * 1024,
   /** Entries in one fd_read/fd_write iovec list. */
   iovecs: 128,
-  /** Bytes one fd_read/fd_write call may move in total. */
+  /** Bytes one fd_read/fd_write call may move in total. A longer request moves this many and reports a short count. */
   ioBytes: 1024 * 1024,
   /** Default bytes per host read or write. Larger requests are chunked and may return a partial count. */
   ioChunk: 64 * 1024,

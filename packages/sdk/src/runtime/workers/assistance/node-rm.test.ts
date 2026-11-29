@@ -39,6 +39,30 @@ it("removes a real tree without following symlinks and preserves force/error beh
     await expect(async.promises.rm(join(root, "absent"))).rejects.toMatchObject({ code: "ENOENT" });
     expect(failure(() => sync.rmSync(outside))).toMatchObject({ code: "ERR_FS_EISDIR", errno: 21 });
     await expect(async.promises.rm(join(outside, "keep/child"), { force: true })).rejects.toMatchObject({ code: "ENOTDIR" });
-    expect(() => sync.rmSync(outside, { recursive: true, maxRetries: 1 })).toThrow(/not qualified/u);
+    // retry options are accepted, as React Router's tools pass them
+    sync.rmSync(outside, { recursive: true, maxRetries: 1, retryDelay: 10 }); expect(native.existsSync(outside)).toBe(false);
+  } finally { native.rmSync(root, { recursive: true, force: true }); }
+});
+
+it("tries a recursive removal again when Linux reports a transient failure, as many times as maxRetries allows", () => {
+  const root = native.mkdtempSync(join(tmpdir(), "oxidevm-rm-retry-"));
+  try {
+    for (const [maxRetries, removed] of [[0, false], [1, false], [2, true]] as const) {
+      const tree = join(root, `tree-${String(maxRetries)}`); native.mkdirSync(tree); native.writeFileSync(join(tree, "file"), "data");
+      // another writer keeps the directory non-empty for the first two attempts
+      let busy = 2;
+      const sync = createSyncFiles(operation => {
+        if (operation.kind === "rmdir" && "path" in operation && operation.path === tree && busy > 0) { busy -= 1; return { kind: "error", code: "ENOTEMPTY", errno: 39, syscall: "rmdir", path: tree, destination: null }; }
+        return linux(operation);
+      }, () => root);
+      if (removed) sync.rmSync(tree, { recursive: true, maxRetries });
+      else expect(failure(() => { sync.rmSync(tree, { recursive: true, maxRetries }); })).toMatchObject({ code: "ENOTEMPTY" });
+      expect(native.existsSync(tree)).toBe(!removed);
+    }
+    // a failure that is not transient is not tried again
+    let asked = 0;
+    const sync = createSyncFiles(operation => { if (operation.kind === "lstat") { asked += 1; return { kind: "error", code: "EACCES", errno: 13, syscall: "lstat", path: "x", destination: null }; } return linux(operation); }, () => root);
+    expect(failure(() => { sync.rmSync(join(root, "x"), { recursive: true, maxRetries: 3 }); })).toMatchObject({ code: "EACCES" });
+    expect(asked).toBe(1);
   } finally { native.rmSync(root, { recursive: true, force: true }); }
 });

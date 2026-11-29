@@ -57,12 +57,25 @@ describe("iovec lists (OBL-IO-BOUNDS)", () => {
     expect(() => list(Array.from({ length: 129 }, () => 0)).ioVectors(0, 129)).toThrow(/iovec count 129/u);
   });
 
-  it("accepts an aggregate of exactly 1 MiB and refuses one byte more", () => {
-    const memory = new WebAssembly.Memory({ initial: 32, maximum: 32 }), view = new GuestMemory(memory);
+  it("accepts an aggregate of exactly 1 MiB and shortens a longer request to it", () => {
+    const memory = new WebAssembly.Memory({ initial: 40, maximum: 40 }), view = new GuestMemory(memory);
     view.setU32(0, 4096); view.setU32(4, LIMITS.ioBytes);
     expect(view.ioVectors(0, 1)).toEqual([{ pointer: 4096, length: LIMITS.ioBytes }]);
+    // one byte more in a second buffer: the call moves the first megabyte and reports a short count, as readv and writev may
     view.setU32(8, 4096); view.setU32(12, 1);
-    expect(() => view.ioVectors(0, 2)).toThrow(/total exceeds/u);
+    expect(view.ioVectors(0, 2)).toEqual([{ pointer: 4096, length: LIMITS.ioBytes }]);
+    // one buffer longer than the bound is cut, and buffers after the bound are left out
+    view.setU32(0, 8192); view.setU32(4, LIMITS.ioBytes + 17_122);
+    expect(view.ioVectors(0, 2)).toEqual([{ pointer: 8192, length: LIMITS.ioBytes }]);
+    view.setU32(0, 8192); view.setU32(4, LIMITS.ioBytes - 10); view.setU32(8, 4096); view.setU32(12, 100);
+    expect(view.ioVectors(0, 2)).toEqual([{ pointer: 8192, length: LIMITS.ioBytes - 10 }, { pointer: 4096, length: 10 }]);
+  });
+
+  it("still refuses a buffer outside memory that lies beyond the bound", () => {
+    const memory = new WebAssembly.Memory({ initial: 40, maximum: 40 }), view = new GuestMemory(memory);
+    view.setU32(0, 4096); view.setU32(4, LIMITS.ioBytes);
+    view.setU32(8, 40 * PAGE - 4); view.setU32(12, 8);
+    expect(() => view.ioVectors(0, 2)).toThrow(GuestFault);
   });
 
   it("refuses a buffer outside memory", () => {
