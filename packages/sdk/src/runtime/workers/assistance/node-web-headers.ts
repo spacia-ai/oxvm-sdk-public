@@ -43,12 +43,14 @@ export function installNodeHeaders(target: unknown): () => void {
     return made;
   };
   /** `copied` is the kept list of the object `made` copies or clones: it carries over exactly, so a header deleted
-   * from it stays deleted. Otherwise what the platform added itself joins what the object was given. */
-  const dress = (made: unknown, given: unknown, copied?: Headers): object => {
+   * from it stays deleted, and only the content type the platform made for a new body (`newBody`) joins it. Otherwise
+   * what the platform added itself joins what the object was given. */
+  const dress = (made: unknown, given: unknown, copied?: Headers, newBody = false): object => {
     if (!isObject(made)) throw new TypeError("The constructor returned no object");
     const own = list(copied ?? given), platform: unknown = Reflect.get(made, "headers"), clone: unknown = Reflect.get(made, "clone");
     if (platform instanceof Headers) {
       if (copied === undefined) platform.forEach((value, name) => { if (!own.has(name)) own.set(name, value); });
+      else if (newBody) { const type = platform.get("content-type"); if (type !== null && !own.has("content-type")) own.set("content-type", type); }
       writeThrough(own, platform);
     }
     kept.set(made, own);
@@ -57,21 +59,38 @@ export function installNodeHeaders(target: unknown): () => void {
     return made;
   };
   const headersOf = (init: unknown): unknown => isObject(init) ? Reflect.get(init, "headers") : undefined;
+  /** Reads the headers of the init at `index` once, before the platform does: a one-time iterable (a generator) would
+   * otherwise reach the platform, which drops what a page may not set, and leave nothing for the kept list. The platform
+   * then gets a copy through an init that inherits every other member. Headers that can be read twice (a `Headers`, a
+   * record, a plain array) reach the platform with the init as given, which may itself be a `Request`. */
+  const snapshot = (args: unknown[], index: number): { readonly args: unknown[]; readonly given: unknown } => {
+    const init = args[index], headers = headersOf(init);
+    if (!isObject(init) || !isObject(headers) || headers instanceof Headers || !(Symbol.iterator in headers)
+      || Array.isArray(headers) && Reflect.get(headers, Symbol.iterator) === Reflect.get(Array.prototype, Symbol.iterator)) return { args, given: headers };
+    const given = list(headers), copy = [...args];
+    copy[index] = Object.create(init, { headers: { configurable: true, enumerable: true, writable: true, value: list(given) } });
+    return { args: copy, given };
+  };
   const restore: (() => void)[] = [];
   const replace = (name: "Request" | "Response"): void => {
     const native: unknown = Reflect.get(target, name), previous = Object.getOwnPropertyDescriptor(target, name);
     if (!isConstructor(native) || previous === undefined || previous.configurable !== true) return;
     const proxy: unknown = new Proxy(native, {
       construct(constructor, args: unknown[], newTarget) {
-        const made: unknown = Reflect.construct(constructor, args, newTarget === proxy ? constructor : newTarget);
+        const { args: passed, given } = snapshot(args, 1);
+        const made: unknown = Reflect.construct(constructor, passed, newTarget === proxy ? constructor : newTarget);
         // A request made from another one takes that one's headers unless it is given its own.
-        const given = headersOf(args[1]);
-        return dress(made, given, given === undefined && name === "Request" && isObject(args[0]) ? kept.get(args[0]) : undefined);
+        const copied = given === undefined && name === "Request" && isObject(args[0]) ? kept.get(args[0]) : undefined;
+        const body: unknown = isObject(args[1]) ? Reflect.get(args[1], "body") : undefined;
+        return dress(made, given, copied, body !== undefined && body !== null);
       },
       get(constructor, key, receiver) {
         const value: unknown = Reflect.get(constructor, key, receiver === proxy ? constructor : receiver);
         if (name !== "Response" || typeof value !== "function" || (key !== "json" && key !== "redirect" && key !== "error")) return value;
-        return (...args: unknown[]): unknown => dress(Reflect.apply(value, constructor, args), key === "json" ? headersOf(args[1]) : undefined);
+        return (...args: unknown[]): unknown => {
+          const { args: passed, given } = key === "json" ? snapshot(args, 1) : { args, given: undefined };
+          return dress(Reflect.apply(value, constructor, passed), given);
+        };
       },
     });
     Object.defineProperty(target, name, { ...previous, value: proxy });

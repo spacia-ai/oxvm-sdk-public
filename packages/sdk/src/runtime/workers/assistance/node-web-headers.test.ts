@@ -98,3 +98,41 @@ it("a header set after construction reaches the platform's own readers of the bo
   answer.headers.append("set-cookie", "a=1");
   expect(answer.headers.getSetCookie()).toEqual(["a=1"]);
 });
+
+it("a copy given a new body keeps the content type the platform made for that body", async () => {
+  const realm = installed();
+  const copy = new realm.Request(new realm.Request("http://localhost/submit", { method: "POST", headers: { cookie: "a=1" } }), { body: new URLSearchParams({ name: "ada" }) });
+  expect(copy.headers.get("content-type")).toBe("application/x-www-form-urlencoded;charset=UTF-8");
+  expect(copy.headers.get("cookie")).toBe("a=1");
+  expect((await copy.formData()).get("name")).toBe("ada");
+  // A plain copy or clone still carries the kept list exactly.
+  const plain = new realm.Request("http://localhost/", { method: "POST", body: "x" });
+  plain.headers.delete("content-type");
+  expect(new realm.Request(plain).headers.has("content-type")).toBe(false);
+});
+
+/** Header pairs a constructor can read once, as from a generator, typed as the pair list `HeadersInit` names. */
+class OneShot extends Array<[string, string]> {
+  #read = false;
+  override [Symbol.iterator](): ArrayIterator<[string, string]> { const pairs = this.#read ? [] : [...this.values()]; this.#read = true; return pairs.values(); }
+}
+const once = (...pairs: [string, string][]): OneShot => { const list = new OneShot(); list.push(...pairs); return list; };
+
+it("headers given as a one-time iterable are kept in full", () => {
+  const realm = installed();
+  const response = new realm.Response(null, { status: 302, headers: once(["set-cookie", "a=1"], ["location", "/me"]) });
+  expect(response.headers.getSetCookie()).toEqual(["a=1"]);
+  expect(response.headers.get("location")).toBe("/me");
+  expect(realm.Response.json({ ok: true }, { headers: once(["set-cookie", "b=2"]) }).headers.getSetCookie()).toEqual(["b=2"]);
+  expect(new realm.Request("http://localhost/", { headers: once(["cookie", "c=3"]) }).headers.get("cookie")).toBe("c=3");
+});
+
+it("a request given as the init of another one, to change its address, keeps working", async () => {
+  const realm = installed();
+  const original = new realm.Request("http://localhost/old", { method: "POST", body: "name=ada", headers: { cookie: "a=1", "content-type": "application/x-www-form-urlencoded" } });
+  const moved = new realm.Request("http://localhost/new", original);
+  expect(moved.url).toBe("http://localhost/new");
+  expect(moved.method).toBe("POST");
+  expect(moved.headers.get("cookie")).toBe("a=1");
+  expect((await moved.formData()).get("name")).toBe("ada");
+});
