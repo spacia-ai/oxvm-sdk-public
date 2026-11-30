@@ -38,7 +38,7 @@ export function servePreviewSession(session: MessagePort, guestPort: number, run
     const controller = new AbortController();
     controllers.add(controller);
     const operation = "protocols" in request
-      ? proxyWebSocket(request, guestPort, runtime, controller.signal, options)
+      ? proxyWebSocket(request, guestPort, runtime, controller.signal)
       : proxy(request, guestPort, runtime, controller.signal, options);
     void operation.finally(() => controllers.delete(controller));
   };
@@ -104,7 +104,7 @@ async function proxy(request: PreviewRequest, guestPort: number, runtime: Previe
   }
 }
 
-async function proxyWebSocket(request: PreviewWebSocketRequest, guestPort: number, runtime: PreviewRuntimePort, signal: AbortSignal, options: PreviewSessionOptions): Promise<void> {
+async function proxyWebSocket(request: PreviewWebSocketRequest, guestPort: number, runtime: PreviewRuntimePort, signal: AbortSignal): Promise<void> {
   const done = new AbortController();
   const operationSignal = AbortSignal.any([signal, done.signal]);
   const inbox = new WebSocketInbox(request.port, operationSignal);
@@ -114,7 +114,7 @@ async function proxyWebSocket(request: PreviewWebSocketRequest, guestPort: numbe
     target = await open(runtime, guestPort, operationSignal);
     const keyBytes = crypto.getRandomValues(new Uint8Array(16));
     const key = btoa(String.fromCharCode(...keyBytes));
-    await writeAll(runtime, target, encodeUpgradeHead(request, guestPort, key, options), operationSignal);
+    await writeAll(runtime, target, encodeUpgradeHead(request, guestPort, key), operationSignal);
     const guest = new GuestBytes(runtime, target, operationSignal);
     const response = parseHead(await guest.until(new Uint8Array([13, 10, 13, 10]), MAX_HEADER_BYTES));
     const selected = response.headers.find(([name]) => name === "sec-websocket-protocol")?.[1] ?? "";

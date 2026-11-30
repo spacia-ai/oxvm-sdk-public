@@ -18,8 +18,9 @@ interface Session {
 export class PreviewSessions {
   readonly #sessions = new Map<string, Session>();
 
-  expose(session: string, guestPort: number, sessionPort: MessagePort, runtime: PreviewRuntimePort, origin: URL): void {
-    const state = this.#sessions.get(session) ?? { origin, jar: new PreviewCookieJar(origin.hostname), transports: new Set<() => void>() };
+  /** `hostPage`: asks for the origin of the page that owns the VM and frames the preview. */
+  expose(session: string, guestPort: number, sessionPort: MessagePort, runtime: PreviewRuntimePort, origin: URL, hostPage?: () => string | undefined): void {
+    const state = this.#sessions.get(session) ?? { origin, jar: new PreviewCookieJar(origin.hostname, undefined, hostPage), transports: new Set<() => void>() };
     if (state.transports.size >= MAX_PREVIEW_TRANSPORTS) {
       const oldest = state.transports.values().next().value;
       if (oldest !== undefined) { oldest(); state.transports.delete(oldest); }

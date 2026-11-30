@@ -83,6 +83,7 @@ import type { FileSystemStats } from "../../js-process/filesystem-stat.js";
 import { createProcessBinding } from "./node-process-binding.js";
 import { installNodeFetch } from "./node-fetch.js";
 import { installNodeBodies } from "./node-web-bodies.js";
+import { installNodeHeaders } from "./node-web-headers.js";
 import { installGeneratedFunctions } from "./generated-functions.js";
 import { Console, context as consoleContext, createNodeConsole, createTask } from "./node-console.ts";
 import { createProcessTimers } from "./process-timers.js";
@@ -421,6 +422,8 @@ export async function runLocalProcess(start: LocalProcessStart, io: ProcessRunti
     restore.push(installFunctionSources(globalThis, loader.functionSources));
     // Node's Request and Response read a Node stream given as a body; the browser's would stringify it.
     restore.push(installNodeBodies(globalThis));
+    // Node's Request and Response keep cookie, host, origin and set-cookie; the browser's would drop them.
+    restore.push(installNodeHeaders(globalThis));
     // Node's fetch goes through the process's own HTTP clients, so it reaches what the VM reaches; the worker's does not.
     // Node's WebSocket goes through the process's own sockets; the worker's would connect from the page's network.
     restore.push(webSocket.install(globalThis));

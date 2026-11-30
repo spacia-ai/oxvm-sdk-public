@@ -18,14 +18,16 @@ export function createNodeWatchers(
 ): { readonly watch: (path: unknown, options?: unknown, listener?: unknown) => FilesystemWatcher; dispose(): void } {
   const groups = new Map<number, Set<Watcher>>();
   const watchers = new Set<Watcher>();
-  const retired = new Set<number>();
+  /** Closed watches whose last notes are still to come. Linux ends every removed or dropped watch with one
+   * retirement note; it arrives in the read under way or, in a burst of changes, in a later one. */
+  const closing = new Set<number>();
   let disposed = false; let reading = false; let sequence = 0n;
   const basename = createNodePath(() => "/").basename;
 
   function dispose(): void {
     disposed = true;
     for (const watcher of watchers) watcher.finish(false);
-    groups.clear(); retired.clear();
+    groups.clear(); closing.clear();
   }
   function fail(error: unknown): void { if (!disposed) { dispose(); io.fail(error); } }
   function pump(): void {
@@ -43,7 +45,7 @@ export function createNodeWatchers(
           if (reply.kind !== "watch-events") throw new VMError("PROTOCOL_ERROR", "Invalid watcher reply");
           for (const event of reply.events) receive(event);
         } catch (error) { fail(error); }
-        finally { reading = false; retired.clear(); pump(); }
+        finally { reading = false; pump(); }
       });
     }, fail);
   }
@@ -54,7 +56,7 @@ export function createNodeWatchers(
     if (event.watch === null) throw new VMError("PROTOCOL_ERROR", "Watcher event has no inode identity");
     const group = groups.get(event.watch);
     if (group === undefined) {
-      if (retired.has(event.watch)) return;
+      if (closing.has(event.watch)) { if (event.change === "retired") closing.delete(event.watch); return; }
       throw new VMError("PROTOCOL_ERROR", "Unknown watcher event identity");
     }
     const recipients = [...group];
@@ -82,8 +84,13 @@ export function createNodeWatchers(
     close(): void {
       if (this.closed) return;
       if (this.native) {
-        const result = nodeResult(io.callSync({ kind: "watch-remove", watch: this.handle }));
-        if (result.kind !== "unit") throw new VMError("PROTOCOL_ERROR", "Invalid watcher close reply");
+        const reply = io.callSync({ kind: "watch-remove", watch: this.handle });
+        // EINVAL: Linux dropped the watch already (its file was removed or replaced) and the note of that has not
+        // arrived yet. Node's FSWatcher.close() succeeds then, and Vite's watcher relies on it.
+        if (!(reply.kind === "error" && reply.code === "EINVAL")) {
+          const result = nodeResult(reply);
+          if (result.kind !== "unit") throw new VMError("PROTOCOL_ERROR", "Invalid watcher close reply");
+        }
       }
       this.finish(true);
     }
@@ -95,7 +102,8 @@ export function createNodeWatchers(
       group?.delete(this);
       if (group?.size === 0) {
         groups.delete(this.handle);
-        if (reading) retired.add(this.handle);
+        // `native` is cleared once the retirement was read; until then it is still to come.
+        if (this.native) closing.add(this.handle);
       }
       if (notify) scheduler.enqueue(() => this.run(() => { this.emit("close"); }));
     }

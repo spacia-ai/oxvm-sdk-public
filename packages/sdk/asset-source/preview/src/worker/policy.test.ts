@@ -144,3 +144,10 @@ describe("preview worker policy", () => {
     expect(isParentOrigin(value)).toBe(expected);
   });
 });
+
+// A browser sends `Origin: null` on a form post from a page whose policy is `no-referrer`, and servers that check a
+// post's origin refuse it. `same-origin` keeps the page's own origin on its own requests and tells other origins nothing.
+it("serves pages with a referrer policy that keeps their own form posts' origin", async () => {
+  const { PAGE_REFERRER_POLICY } = await import("./policy");
+  expect(PAGE_REFERRER_POLICY).toBe("same-origin");
+});

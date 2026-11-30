@@ -108,21 +108,31 @@ export function pathMatches(cookiePath: string, requestPath: string): boolean {
 }
 
 /** Whether a request from this client counts as same-site for the session
- * host. A frame under a foreign or unknown embedder is cross-site. */
-export function sameSiteRequest(context: ClientContext, host: string): boolean {
+ * host. `hostPage` is the origin of the page that owns the VM and shows the
+ * preview: that page is this site's browser, as a top-level tab would be, so a
+ * frame under it is same-site. A frame under a foreign or unnamed embedder is
+ * cross-site: the preview's Service Worker names the embedder only for a
+ * request that is positively one of the session's own (its
+ * `worker/client-context`). */
+export function sameSiteRequest(context: ClientContext, host: string, hostPage?: string): boolean {
   if (context.frame !== "nested") return true;
   if (context.ancestor === null || !URL.canParse(context.ancestor)) return false;
-  return new URL(context.ancestor).hostname.toLowerCase() === host.toLowerCase();
+  const ancestor = new URL(context.ancestor);
+  return ancestor.hostname.toLowerCase() === host.toLowerCase() || (hostPage !== undefined && ancestor.origin === hostPage);
 }
 
 export class PreviewCookieJar {
   readonly #host: string;
   readonly #now: () => number;
   readonly #cookies = new Map<string, JarCookie>();
+  readonly #hostPage: () => string | undefined;
 
-  constructor(host: string, now: () => number = () => Date.now()) {
+  /** `hostPage`: the serialized origin of the page that owns the VM, or how to ask for it: the network worker
+   * learns it with the VM's first network request, which may come after the preview opens. */
+  constructor(host: string, now: () => number = () => Date.now(), hostPage?: string | (() => string | undefined)) {
     this.#host = host.toLowerCase();
     this.#now = now;
+    this.#hostPage = typeof hostPage === "function" ? hostPage : () => hostPage;
   }
 
   get size(): number { return this.#cookies.size; }
@@ -156,7 +166,7 @@ export class PreviewCookieJar {
    * jar owns. Undefined when nothing applies. */
   cookieHeader(requestPath: string, context: ClientContext, browserCookies: string | undefined): string | undefined {
     const now = this.#now();
-    const sameSite = sameSiteRequest(context, this.#host);
+    const sameSite = sameSiteRequest(context, this.#host, this.#hostPage());
     const topLevelNavigation = context.navigate && context.frame !== "nested";
     const sent: JarCookie[] = [];
     for (const [key, cookie] of this.#cookies) {

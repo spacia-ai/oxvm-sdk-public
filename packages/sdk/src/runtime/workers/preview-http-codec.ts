@@ -15,7 +15,7 @@ export interface PreviewRequest {
 }
 
 /** What a forwarded request carries besides the browser's headers: the session
- * origin (named only in X-Forwarded headers, and mapped to and from the guest
+ * origin (named in no request header, and mapped to and from the guest
  * listener in Origin, Referer and response URLs) and the cookie header the
  * session jar assembled; the browser's own cookie header is never forwarded. */
 export interface ForwardingOptions {
@@ -82,14 +82,16 @@ export function decodeWebSocketRequest(value: unknown): PreviewWebSocketRequest 
  * `Host: localhost:<port>`, and Origin/Referer on `http://localhost:<port>` when
  * they name the session origin. Development servers trust only localhost-like
  * hosts and origins by default (Vite's allowedHosts, Next.js allowedDevOrigins,
- * webpack-dev-server), so a session host would be refused. X-Forwarded-Proto
- * and X-Forwarded-Host still name the session origin for proxy-aware servers;
- * those checks read Host and Origin only. */
+ * webpack-dev-server), so a session host would be refused. No X-Forwarded
+ * header is sent: frameworks check a form post's Origin against the forwarded
+ * host and protocol when those are present (React Router's and Next.js's
+ * cross-site checks), and Origin names localhost here, so a forwarded session
+ * origin contradicted it and such a post was refused. */
 export function encodeHead(request: PreviewRequest, port: number, options: ForwardingOptions = {}): Uint8Array {
   const headers: Array<readonly [string, string]> = request.headers
     .filter(([name]) => !HOP_HEADERS.has(name) && name !== "host" && name !== "cookie")
     .map(([name, value]) => [name, towardGuest(name, value, port, options.origin)] as const);
-  headers.push(["host", guestHost(port)], ["connection", "close"], ...forwarded(options.origin));
+  headers.push(["host", guestHost(port)], ["connection", "close"]);
   if (options.cookie !== undefined) headers.push(["cookie", options.cookie]);
   headers.push(request.hasBody ? ["transfer-encoding", "chunked"] : ["content-length", "0"]);
   return encodeRequestHead(request.method, request.path, headers);
@@ -97,10 +99,10 @@ export function encodeHead(request: PreviewRequest, port: number, options: Forwa
 
 /** A WebSocket upgrade as a browser on localhost opens it: browsers always send
  * Origin, and Vite then requires the token its client puts in the path. */
-export function encodeUpgradeHead(request: PreviewWebSocketRequest, port: number, key: string, options: Pick<ForwardingOptions, "origin"> = {}): Uint8Array {
+export function encodeUpgradeHead(request: PreviewWebSocketRequest, port: number, key: string): Uint8Array {
   const headers: Array<readonly [string, string]> = [
     ["host", guestHost(port)], ["origin", guestOrigin(port)], ["connection", "Upgrade"], ["upgrade", "websocket"],
-    ["sec-websocket-version", "13"], ["sec-websocket-key", key], ...forwarded(options.origin),
+    ["sec-websocket-version", "13"], ["sec-websocket-key", key],
   ];
   if (request.protocols.length !== 0) headers.push(["sec-websocket-protocol", request.protocols.join(", ")]);
   return encodeRequestHead("GET", request.path, headers);
@@ -145,10 +147,6 @@ function guestHost(port: number): string {
 
 function guestOrigin(port: number): string {
   return `http://${guestHost(port)}`;
-}
-
-function forwarded(origin: URL | undefined): Array<readonly [string, string]> {
-  return origin === undefined ? [] : [["x-forwarded-proto", origin.protocol.slice(0, -1)], ["x-forwarded-host", origin.host]];
 }
 
 function encodeRequestHead(method: string, path: string, headers: ReadonlyArray<readonly [string, string]>): Uint8Array {

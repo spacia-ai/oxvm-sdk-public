@@ -22,6 +22,8 @@ let previewRuntime: PreviewRuntimeClient | undefined;
 let linuxNetwork: UserspaceNetworkServer | undefined;
 let internet: RelayConnectionOwner | undefined;
 const previewSessions = new PreviewSessions();
+/** The origin of the page that owns the VM: the embedder of a hosted runtime frame, else this document's page. */
+let previewHostPage: string | undefined;
 let systemNetwork: SystemNetworkChannel | undefined;
 /** The full-system network link's router while it starts or runs. */
 let netstackStarting: Promise<NetstackConnections> | undefined;
@@ -73,6 +75,7 @@ self.addEventListener("message", (event: MessageEvent<unknown>) => {
   }
   if (message["type"] === "connect-network-control") {
     const control = decodeNetworkControlConnection(message);
+    previewHostPage = control.scope.embedderOrigin ?? control.scope.origin;
     if (internet !== undefined) throw new TypeError("invalid network control port");
     internet = new RelayConnectionOwner(control.scope, {setRelay: async (connection, generation) => {
       if (linuxNetwork !== undefined) await linuxNetwork.setRelay(connection, generation);
@@ -92,7 +95,7 @@ self.addEventListener("message", (event: MessageEvent<unknown>) => {
     const transport = exposure.runtime === "userspace" ? previewRuntime
       : routerPreview.available || systemNetwork?.preview !== undefined ? systemPreview : undefined;
     if (transport === undefined) { exposure.sessionPort.close(); return; }
-    previewSessions.expose(exposure.session, exposure.port, exposure.sessionPort, transport, exposure.origin);
+    previewSessions.expose(exposure.session, exposure.port, exposure.sessionPort, transport, exposure.origin, () => previewHostPage);
     return;
   }
   if (message["type"] === "close-preview-session") {

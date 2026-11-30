@@ -2,6 +2,7 @@ import { exactKeys, integer, record } from "../decode.js";
 import { VMError } from "../errors.js";
 import { postCounted, type AttentionCounter } from "../host-attention.js";
 import { JS_MAILBOX_BYTES, JS_PROCESS_PROTOCOL_VERSION, jsMailboxAttention, LinuxError, Reader, Writer, copyBytes, postOwnedPayload, viewBytes, type LinuxOperation, type LinuxResult, protocol } from "./codec.js";
+import { THREAD_WAIT_OPERATION, threadAllowance } from "./operation-budget.js";
 import { interruptView, isTrappableSignal, signalBuffer, takeArrivals, type SignalArrival, type SignalBuffer, type TrappableSignalNumber } from "./signals.js";
 
 const Uint8Array = globalThis.Uint8Array;
@@ -18,6 +19,8 @@ export class LinuxClient {
   readonly #attention: AttentionCounter;
   readonly #pending = new Map<number, Pending>();
   readonly #cancellations = new Set<number>();
+  /** The thread waits this process sent in its life: each raises every in-flight limit below for good (`threadAllowance`). */
+  #threadWaits = 0;
   readonly #queue: Queued[] = [];
   #queuedBytes = 0;
   #cancelling = false;
@@ -73,17 +76,21 @@ export class LinuxClient {
   }
   #flush(): void {
     while (!this.#closed) {
-      const index = this.#queue.findIndex(entry => this.#pending.size < 32 || this.#pending.size < (entry.operation.number === 65539 ? 35 : 34) && (entry.operation.number === 65539 || WAKE_OPERATIONS.has(entry.operation.number)));
+      const index = this.#queue.findIndex(entry => {
+        const inFlight = this.#pending.size - threadAllowance(this.#threadWaits + (entry.operation.number === THREAD_WAIT_OPERATION ? 1 : 0));
+        return inFlight < 32 || inFlight < (entry.operation.number === 65539 ? 35 : 34) && (entry.operation.number === 65539 || WAKE_OPERATIONS.has(entry.operation.number));
+      });
       if (index < 0) return;
       const entry = this.#queue.splice(index, 1)[0]; if (entry === undefined) protocol("Missing queued Linux request");
       this.#queuedBytes -= entry.operation.payload.byteLength;
       const sequence = this.#next(); entry.sequence = sequence; this.#pending.set(sequence, entry);
+      if (entry.operation.number === THREAD_WAIT_OPERATION) this.#threadWaits++;
       try { postCounted(this.#attention, () => { this.port.postMessage({ version: JS_PROCESS_PROTOCOL_VERSION, type: "request", sequence, sync: false, operation: entry.operation.number, payload: entry.operation.payload }); }); }
       catch (error) { this.dispose(error instanceof Error ? error : new VMError("PROTOCOL_ERROR", "Linux request delivery failed")); }
     }
   }
   #drainCancellation(): void {
-    if (this.#closed || this.#cancelling || this.#pending.size >= 35) return;
+    if (this.#closed || this.#cancelling || this.#pending.size - threadAllowance(this.#threadWaits) >= 35) return;
     const sequence = this.#cancellations.values().next().value;
     if (sequence === undefined) return;
     this.#cancellations.delete(sequence); this.#cancelling = true;
