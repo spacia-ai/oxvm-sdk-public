@@ -1,4 +1,6 @@
 import { afterEach, expect, it } from "vitest";
+import { Readable } from "node:stream";
+import { installNodeBodies } from "./node-web-bodies.js";
 import { installNodeHeaders } from "./node-web-headers.js";
 
 /** A browser's Request and Response drop the header names a page may not set: `cookie`, `host`, `origin` and
@@ -135,4 +137,30 @@ it("a request given as the init of another one, to change its address, keeps wor
   expect(moved.method).toBe("POST");
   expect(moved.headers.get("cookie")).toBe("a=1");
   expect((await moved.formData()).get("name")).toBe("ada");
+});
+
+it("headers given once and a Node stream body go through both adapters, as the fast path installs them", async () => {
+  const realm = { ...browserRealm(), ReadableStream }, bodies = installNodeBodies(realm), headers = installNodeHeaders(realm);
+  try {
+    // A Node stream is no BodyInit to the DOM types, so the request is built as a program on the fast path builds it.
+    const request: unknown = Reflect.construct(realm.Request, ["http://localhost/login", { method: "POST", duplex: "half", body: Readable.from([new TextEncoder().encode("name=ada")]), headers: once(["cookie", "a=1"], ["content-type", "application/x-www-form-urlencoded"]) }]);
+    if (!(request instanceof realm.Request)) throw new Error("No request");
+    expect(request.method).toBe("POST");
+    expect(request.headers.get("cookie")).toBe("a=1");
+    expect(await request.text()).toBe("name=ada");
+  } finally { headers(); bodies(); }
+});
+
+it("behaves like the platform's own headers at the edges", () => {
+  const realm = installed();
+  // An immutable list stays immutable.
+  expect(() => { realm.Response.redirect("http://localhost/", 302).headers.set("set-cookie", "a=1"); }).toThrow(TypeError);
+  expect(() => { realm.Response.error().headers.append("x-a", "1"); }).toThrow(TypeError);
+  // Missing arguments are refused, not stored as "undefined".
+  const headers = new realm.Response("x").headers;
+  expect(() => { Reflect.apply(headers.set.bind(headers), undefined, ["x-a"]); }).toThrow(TypeError);
+  expect(() => { Reflect.apply(headers.delete.bind(headers), undefined, []); }).toThrow(TypeError);
+  // `headers` is no enumerable own member.
+  expect(Object.keys(new realm.Response("x"))).toEqual([]);
+  expect(JSON.stringify(new realm.Request("http://localhost/"))).toBe("{}");
 });

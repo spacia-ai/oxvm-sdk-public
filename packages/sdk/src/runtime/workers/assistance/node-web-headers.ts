@@ -18,16 +18,23 @@ type Constructor = abstract new (...args: never[]) => unknown;
 const isObject = (value: unknown): value is object => (typeof value === "object" || typeof value === "function") && value !== null;
 const isConstructor = (value: unknown): value is Constructor => typeof value === "function";
 
+/** The members of `RequestInit` and `ResponseInit` besides `headers`. */
+const INIT_MEMBERS = ["body", "cache", "credentials", "duplex", "integrity", "keepalive", "method", "mode", "priority", "redirect", "referrer", "referrerPolicy", "signal", "window", "status", "statusText"] as const;
+
 /** A change to the kept list reaches the platform's own list as well, which the platform's body readers consult (a
- * content type set before `formData()`). The platform keeps out the names a page may not set without complaint, and
- * refuses every change once its list is immutable; the kept list takes the change either way. */
-function writeThrough(own: Headers, platform: Headers): void {
-  const set = own.set.bind(own), append = own.append.bind(own), remove = own.delete.bind(own);
-  const mirror = (change: () => void): void => { try { change(); } catch { /* The platform's list is immutable. */ } };
+ * content type set before `formData()`). The platform keeps out the names a page may not set without complaint. The
+ * list of a redirect or an error response (`immutable`) refuses every change, as the platform's does. Arguments pass
+ * through unchanged, so a missing one is refused as the platform refuses it. */
+function writeThrough(own: Headers, platform: Headers, immutable: boolean): void {
+  const change = (mine: (...args: never[]) => void, theirs: (...args: never[]) => void) => (...args: unknown[]): void => {
+    if (immutable) throw new TypeError("Headers are immutable");
+    Reflect.apply(mine, undefined, args);
+    try { Reflect.apply(theirs, undefined, args); } catch { /* The platform's list refuses the change. */ }
+  };
   Object.defineProperties(own, {
-    set: { configurable: true, writable: true, value: (name: string, value: string): void => { set(name, value); mirror(() => { platform.set(name, value); }); } },
-    append: { configurable: true, writable: true, value: (name: string, value: string): void => { append(name, value); mirror(() => { platform.append(name, value); }); } },
-    delete: { configurable: true, writable: true, value: (name: string): void => { remove(name); mirror(() => { platform.delete(name); }); } },
+    set: { configurable: true, writable: true, value: change(own.set.bind(own), platform.set.bind(platform)) },
+    append: { configurable: true, writable: true, value: change(own.append.bind(own), platform.append.bind(platform)) },
+    delete: { configurable: true, writable: true, value: change(own.delete.bind(own), platform.delete.bind(platform)) },
   });
 }
 
@@ -45,30 +52,41 @@ export function installNodeHeaders(target: unknown): () => void {
   /** `copied` is the kept list of the object `made` copies or clones: it carries over exactly, so a header deleted
    * from it stays deleted, and only the content type the platform made for a new body (`newBody`) joins it. Otherwise
    * what the platform added itself joins what the object was given. */
-  const dress = (made: unknown, given: unknown, copied?: Headers, newBody = false): object => {
+  const immutable = new WeakSet<Headers>();
+  const dress = (made: unknown, given: unknown, copied?: Headers, newBody = false, frozen = false): object => {
     if (!isObject(made)) throw new TypeError("The constructor returned no object");
     const own = list(copied ?? given), platform: unknown = Reflect.get(made, "headers"), clone: unknown = Reflect.get(made, "clone");
     if (platform instanceof Headers) {
       if (copied === undefined) platform.forEach((value, name) => { if (!own.has(name)) own.set(name, value); });
       else if (newBody) { const type = platform.get("content-type"); if (type !== null && !own.has("content-type")) own.set("content-type", type); }
-      writeThrough(own, platform);
+      const locked = frozen || copied !== undefined && immutable.has(copied);
+      if (locked) immutable.add(own);
+      writeThrough(own, platform, locked);
     }
     kept.set(made, own);
-    Object.defineProperty(made, "headers", { configurable: true, enumerable: true, get: () => own });
+    Object.defineProperty(made, "headers", { configurable: true, enumerable: false, get: () => own });
     if (typeof clone === "function") Object.defineProperty(made, "clone", { configurable: true, writable: true, value: (): unknown => dress(Reflect.apply(clone, made, []), undefined, own) });
     return made;
   };
   const headersOf = (init: unknown): unknown => isObject(init) ? Reflect.get(init, "headers") : undefined;
   /** Reads the headers of the init at `index` once, before the platform does: a one-time iterable (a generator) would
    * otherwise reach the platform, which drops what a page may not set, and leave nothing for the kept list. The platform
-   * then gets a copy through an init that inherits every other member. Headers that can be read twice (a `Headers`, a
-   * record, a plain array) reach the platform with the init as given, which may itself be a `Request`. */
+   * then gets a copy in an init of its own that holds every other member as its own property, inherited ones included,
+   * as the platform reads a dictionary; the body adapter in front of it copies own properties only. Headers that can be
+   * read twice (a `Headers`, a record, a plain array) reach the platform with the init as given, which may itself be a
+   * `Request`. */
   const snapshot = (args: unknown[], index: number): { readonly args: unknown[]; readonly given: unknown } => {
     const init = args[index], headers = headersOf(init);
     if (!isObject(init) || !isObject(headers) || headers instanceof Headers || !(Symbol.iterator in headers)
       || Array.isArray(headers) && Reflect.get(headers, Symbol.iterator) === Reflect.get(Array.prototype, Symbol.iterator)) return { args, given: headers };
     const given = list(headers), copy = [...args];
-    copy[index] = Object.create(init, { headers: { configurable: true, enumerable: true, writable: true, value: list(given) } });
+    const members = Object.getOwnPropertyDescriptors(init);
+    for (const key of INIT_MEMBERS) {
+      const value: unknown = key in members ? undefined : Reflect.get(init, key);
+      if (value !== undefined) members[key] = { configurable: true, enumerable: true, writable: true, value };
+    }
+    members["headers"] = { configurable: true, enumerable: true, writable: true, value: list(given) };
+    copy[index] = Object.defineProperties({}, members);
     return { args: copy, given };
   };
   const restore: (() => void)[] = [];
@@ -89,7 +107,7 @@ export function installNodeHeaders(target: unknown): () => void {
         if (name !== "Response" || typeof value !== "function" || (key !== "json" && key !== "redirect" && key !== "error")) return value;
         return (...args: unknown[]): unknown => {
           const { args: passed, given } = key === "json" ? snapshot(args, 1) : { args, given: undefined };
-          return dress(Reflect.apply(value, constructor, passed), given);
+          return dress(Reflect.apply(value, constructor, passed), given, undefined, false, key !== "json");
         };
       },
     });
