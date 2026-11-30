@@ -18,6 +18,19 @@ type Constructor = abstract new (...args: never[]) => unknown;
 const isObject = (value: unknown): value is object => (typeof value === "object" || typeof value === "function") && value !== null;
 const isConstructor = (value: unknown): value is Constructor => typeof value === "function";
 
+/** A change to the kept list reaches the platform's own list as well, which the platform's body readers consult (a
+ * content type set before `formData()`). The platform keeps out the names a page may not set without complaint, and
+ * refuses every change once its list is immutable; the kept list takes the change either way. */
+function writeThrough(own: Headers, platform: Headers): void {
+  const set = own.set.bind(own), append = own.append.bind(own), remove = own.delete.bind(own);
+  const mirror = (change: () => void): void => { try { change(); } catch { /* The platform's list is immutable. */ } };
+  Object.defineProperties(own, {
+    set: { configurable: true, writable: true, value: (name: string, value: string): void => { set(name, value); mirror(() => { platform.set(name, value); }); } },
+    append: { configurable: true, writable: true, value: (name: string, value: string): void => { append(name, value); mirror(() => { platform.append(name, value); }); } },
+    delete: { configurable: true, writable: true, value: (name: string): void => { remove(name); mirror(() => { platform.delete(name); }); } },
+  });
+}
+
 /** Makes the realm's `Request` and `Response` keep all their headers; returns the undo. */
 export function installNodeHeaders(target: unknown): () => void {
   if (!isObject(target)) throw new TypeError("Invalid realm");
@@ -34,7 +47,10 @@ export function installNodeHeaders(target: unknown): () => void {
   const dress = (made: unknown, given: unknown, copied?: Headers): object => {
     if (!isObject(made)) throw new TypeError("The constructor returned no object");
     const own = list(copied ?? given), platform: unknown = Reflect.get(made, "headers"), clone: unknown = Reflect.get(made, "clone");
-    if (copied === undefined && platform instanceof Headers) platform.forEach((value, name) => { if (!own.has(name)) own.set(name, value); });
+    if (platform instanceof Headers) {
+      if (copied === undefined) platform.forEach((value, name) => { if (!own.has(name)) own.set(name, value); });
+      writeThrough(own, platform);
+    }
     kept.set(made, own);
     Object.defineProperty(made, "headers", { configurable: true, enumerable: true, get: () => own });
     if (typeof clone === "function") Object.defineProperty(made, "clone", { configurable: true, writable: true, value: (): unknown => dress(Reflect.apply(clone, made, []), undefined, own) });

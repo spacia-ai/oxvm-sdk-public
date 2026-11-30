@@ -84,3 +84,17 @@ it("a header deleted after construction stays deleted in a clone and a copy", ()
   response.headers.delete("content-encoding"); response.headers.delete("content-type");
   expect(Object.fromEntries(response.clone().headers)).toEqual({});
 });
+
+it("a header set after construction reaches the platform's own readers of the body", async () => {
+  const realm = installed();
+  const request = new realm.Request("http://localhost/login", { method: "POST", body: "name=ada" });
+  request.headers.set("content-type", "application/x-www-form-urlencoded");
+  expect((await request.formData()).get("name")).toBe("ada");
+  const response = new realm.Response("name=ada");
+  response.headers.set("content-type", "application/x-www-form-urlencoded");
+  expect((await response.formData()).get("name")).toBe("ada");
+  // A name the platform keeps out of its own list stays in the kept one only.
+  const answer = new realm.Response(null);
+  answer.headers.append("set-cookie", "a=1");
+  expect(answer.headers.getSetCookie()).toEqual(["a=1"]);
+});
