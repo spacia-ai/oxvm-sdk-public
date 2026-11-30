@@ -1,5 +1,6 @@
 import { exactKeys, integer, record } from "../decode.js";
 import { JS_MAILBOX_BYTES, JS_MAX_OPERATION, JS_PROCESS_PROTOCOL_VERSION, postOwnedPayload, protocol } from "./codec.js";
+import { THREAD_WAIT_OPERATION, threadAllowance } from "./operation-budget.js";
 import { writeWorkerMailbox } from "./worker-mailbox.js";
 
 /**
@@ -7,7 +8,7 @@ import { writeWorkerMailbox } from "./worker-mailbox.js";
  * ADR 0028). A process worker's Linux requests arrive on a local channel; shared memory stays on the broker's side, so
  * each request goes upstream to the execution worker as an asynchronous message, with one notice to the attention port,
  * and a synchronous request's reply is written back into the broker's own mailbox. Every message from the process
- * worker is hostile input: exact keys, bounded payloads, at most 38 pending requests; a malformed one fails only its
+ * worker is hostile input: exact keys, bounded payloads, at most 38 pending requests and three more per thread wait at the peak; a malformed one fails only its
  * own process.
  */
 export interface BrokerRelayOptions {
@@ -46,6 +47,8 @@ export function createBrokerRelay(options: BrokerRelayOptions): BrokerRelay {
   // requests skip one), so each request the broker answers itself shifts every later one down by one; replies are mapped
   // back to the process's own sequence.
   const pending = new Map<number, { readonly sequence: number; readonly sync: boolean }>();
+  /** The thread waits the process sent in its life, as the transport counts them: the limit never comes down. */
+  let threadWaits = 0;
   let upstream: MessagePort | undefined, attention: MessagePort | null = null, last = 0, refusals = 0, closed = false;
   local.port1.onmessage = (event: MessageEvent<unknown>) => {
     try {
@@ -54,11 +57,11 @@ export function createBrokerRelay(options: BrokerRelayOptions): BrokerRelay {
       if (request["type"] !== "request" && options.local?.(request) === true) { attention?.postMessage(null); upstream.postMessage(request); return; }
       exactKeys(request, ["version", "type", "sequence", "sync", "operation", "payload"]);
       const sequence = integer(request["sequence"], "Linux request sequence", 1, 0x7fff_ffff);
-      if (request["version"] !== JS_PROCESS_PROTOCOL_VERSION || request["type"] !== "request" || typeof request["sync"] !== "boolean" || !(request["payload"] instanceof Uint8Array) || request["payload"].byteLength > JS_MAILBOX_BYTES || pending.has(sequence - refusals) || pending.size >= MAX_PENDING) protocol("Malformed relayed Linux request");
+      const operation = integer(request["operation"], "Linux request operation", 0, JS_MAX_OPERATION), waits = threadWaits + (operation === THREAD_WAIT_OPERATION ? 1 : 0);
+      if (request["version"] !== JS_PROCESS_PROTOCOL_VERSION || request["type"] !== "request" || typeof request["sync"] !== "boolean" || !(request["payload"] instanceof Uint8Array) || request["payload"].byteLength > JS_MAILBOX_BYTES || pending.has(sequence - refusals) || pending.size >= MAX_PENDING + threadAllowance(waits)) protocol("Malformed relayed Linux request");
       if (options.sequential === true && sequence !== last + 1) protocol("Relayed Linux request out of sequence");
-      integer(request["operation"], "Linux request operation", 0, JS_MAX_OPERATION);
-      last = sequence;
-      const refused = options.refuse?.(integer(request["operation"], "Linux request operation", 0, JS_MAX_OPERATION), request["payload"]);
+      last = sequence; threadWaits = waits;
+      const refused = options.refuse?.(operation, request["payload"]);
       if (refused !== undefined) {
         refusals++;
         if (request["sync"]) writeWorkerMailbox(header, body, sequence, refused, 0n, new Uint8Array());

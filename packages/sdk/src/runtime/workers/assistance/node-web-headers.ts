@@ -1,0 +1,66 @@
+/**
+ * Node's `Request` and `Response` (undici) keep every header they are given. A browser's drop the names a page may
+ * not set: `cookie`, `host`, `origin`, `referer` and others on a request, `set-cookie` on a response. A server written
+ * against the web classes, which run here as the browser's own, then never sees a visitor's cookies and can never set
+ * one: React Router, Remix and Hono build the `Request` of a handler from the incoming Node message and answer with a
+ * `Response`, so a login set no cookie.
+ *
+ * The realm keeps the browser's classes. Each `Request` and `Response` made through them carries a `Headers` of its
+ * own that holds everything it was given, plus what the platform added itself (the content type of a text body), and
+ * its `headers` and `clone` members answer from that. A `Headers` that belongs to no request or response drops
+ * nothing in a browser either, so that class is the platform's. Prototypes, subclasses and `instanceof` are the
+ * browser's own, because the replacement is a proxy over the same constructor.
+ *
+ * Not covered: a browser API that reads the platform's own header list of such an object (`cache.put`) sees the
+ * shortened one.
+ */
+type Constructor = abstract new (...args: never[]) => unknown;
+const isObject = (value: unknown): value is object => (typeof value === "object" || typeof value === "function") && value !== null;
+const isConstructor = (value: unknown): value is Constructor => typeof value === "function";
+
+/** Makes the realm's `Request` and `Response` keep all their headers; returns the undo. */
+export function installNodeHeaders(target: unknown): () => void {
+  if (!isObject(target)) throw new TypeError("Invalid realm");
+  const HeadersClass: unknown = Reflect.get(target, "Headers");
+  if (!isConstructor(HeadersClass)) return () => undefined;
+  const kept = new WeakMap<object, Headers>();
+  const list = (source: unknown): Headers => {
+    const made: unknown = Reflect.construct(HeadersClass, source === undefined || source === null ? [] : [source]);
+    if (!(made instanceof Headers)) throw new TypeError("The realm's Headers is not the platform's");
+    return made;
+  };
+  /** `copied` is the kept list of the object `made` copies or clones: it carries over exactly, so a header deleted
+   * from it stays deleted. Otherwise what the platform added itself joins what the object was given. */
+  const dress = (made: unknown, given: unknown, copied?: Headers): object => {
+    if (!isObject(made)) throw new TypeError("The constructor returned no object");
+    const own = list(copied ?? given), platform: unknown = Reflect.get(made, "headers"), clone: unknown = Reflect.get(made, "clone");
+    if (copied === undefined && platform instanceof Headers) platform.forEach((value, name) => { if (!own.has(name)) own.set(name, value); });
+    kept.set(made, own);
+    Object.defineProperty(made, "headers", { configurable: true, enumerable: true, get: () => own });
+    if (typeof clone === "function") Object.defineProperty(made, "clone", { configurable: true, writable: true, value: (): unknown => dress(Reflect.apply(clone, made, []), undefined, own) });
+    return made;
+  };
+  const headersOf = (init: unknown): unknown => isObject(init) ? Reflect.get(init, "headers") : undefined;
+  const restore: (() => void)[] = [];
+  const replace = (name: "Request" | "Response"): void => {
+    const native: unknown = Reflect.get(target, name), previous = Object.getOwnPropertyDescriptor(target, name);
+    if (!isConstructor(native) || previous === undefined || previous.configurable !== true) return;
+    const proxy: unknown = new Proxy(native, {
+      construct(constructor, args: unknown[], newTarget) {
+        const made: unknown = Reflect.construct(constructor, args, newTarget === proxy ? constructor : newTarget);
+        // A request made from another one takes that one's headers unless it is given its own.
+        const given = headersOf(args[1]);
+        return dress(made, given, given === undefined && name === "Request" && isObject(args[0]) ? kept.get(args[0]) : undefined);
+      },
+      get(constructor, key, receiver) {
+        const value: unknown = Reflect.get(constructor, key, receiver === proxy ? constructor : receiver);
+        if (name !== "Response" || typeof value !== "function" || (key !== "json" && key !== "redirect" && key !== "error")) return value;
+        return (...args: unknown[]): unknown => dress(Reflect.apply(value, constructor, args), key === "json" ? headersOf(args[1]) : undefined);
+      },
+    });
+    Object.defineProperty(target, name, { ...previous, value: proxy });
+    restore.push(() => { Object.defineProperty(target, name, previous); });
+  };
+  replace("Request"); replace("Response");
+  return () => { for (const reset of restore.reverse()) reset(); restore.length = 0; };
+}

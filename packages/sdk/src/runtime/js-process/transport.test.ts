@@ -1,4 +1,4 @@
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { LinuxClient } from "./transport.js";
 import { JS_MAILBOX_BYTES, JS_PROCESS_PROTOCOL_VERSION, LinuxError, descriptor, jsMailboxAttention, operation, Writer } from "./codec.js";
 import { record, integer } from "../decode.js";
@@ -63,6 +63,42 @@ it("backpressures a filesystem burst and reserves progress for a pipe write", as
     await expect(client.call(operation(1, new Writer().u64(1).blob(new Uint8Array([1])), result => result.value))).resolves.toBe(1n);
     expect(reads).toBe(32);
   } finally { client.dispose(); channel.port2.close(); await Promise.all(readsPending); }
+});
+
+it("lets three more operations be in flight for each worker thread the process waited for", async () => {
+  const channel = new MessageChannel(), client = new LinuxClient(channel.port1, new SharedArrayBuffer(JS_MAILBOX_BYTES)), abort = new AbortController();
+  const sent: { readonly number: number; readonly sequence: number }[] = [], count = (number: number) => sent.filter(entry => entry.number === number).length;
+  const reply = (sequence: number | undefined) => { if (sequence === undefined) throw new Error("Missing request"); channel.port2.postMessage({ version: JS_PROCESS_PROTOCOL_VERSION, type: "reply", sequence, errno: 0, value: 1n, payload: new Uint8Array() }); };
+  channel.port2.onmessage = (event: MessageEvent<unknown>) => {
+    const request = record(event.data, "request"), number = integer(request["operation"], "operation"), sequence = integer(request["sequence"], "sequence");
+    sent.push({ number, sequence }); if (number === 1 || number === 79) reply(sequence);
+  }; channel.port2.start();
+  const blocked = (number: number, signal?: AbortSignal) => client.call(operation(number, new Writer().u64(0).u64(1), () => undefined), signal).catch((error: unknown) => error);
+  // A pipe write is a progress operation the reserve admits; once it resolves, every request the client sent before it
+  // has reached the port in order, so it doubles as a delivery barrier.
+  const write = () => client.call(operation(1, new Writer().u64(1).blob(new Uint8Array([1])), result => result.value));
+  // Three threads: each holds one thread wait (65543) and two pipe reads, as node:worker_threads does.
+  const pending = [...Array.from({ length: 3 }, () => blocked(65543)), blocked(0, abort.signal), ...Array.from({ length: 6 + 22 }, () => blocked(0))];
+  try {
+    await vi.waitFor(() => expect(sent).toHaveLength(32));
+    // 32 are in flight, the limit of a process without threads; the nine the threads hold do not count against it.
+    await expect(client.call(operation(79, new Writer(), () => "sent"))).resolves.toBe("sent");
+    pending.push(...Array.from({ length: 12 }, () => blocked(0)));
+    await vi.waitFor(() => expect(sent).toHaveLength(42));
+    // The reserve above the limit still belongs to operations that make another one finish.
+    await expect(write()).resolves.toBe(1n);
+    expect(count(0)).toBe(38);
+    // A thread that ended leaves its allowance: its three slots go to the three queued reads.
+    reply(sent[0]?.sequence); reply(sent[4]?.sequence); reply(sent[5]?.sequence);
+    await vi.waitFor(() => expect(count(0)).toBe(41));
+    await expect(write()).resolves.toBe(1n);
+    expect(count(0)).toBe(41);
+    // The other two threads end while 39 reads stay blocked: a write and a cancellation still go out.
+    reply(sent[1]?.sequence); reply(sent[2]?.sequence);
+    await expect(write()).resolves.toBe(1n);
+    abort.abort();
+    await vi.waitFor(() => expect(count(65539)).toBe(1));
+  } finally { client.dispose(); channel.port2.close(); await Promise.all(pending); }
 });
 
 it("cancels eight blocked operations with one signal without closing the transport", async () => {

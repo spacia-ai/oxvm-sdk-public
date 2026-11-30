@@ -57,15 +57,17 @@ describe("preview session forwarding", () => {
     } finally { channel.port1.close(); channel.port2.close(); }
   });
 
-  it("forwards Host as the guest's own localhost listener, keeps X-Forwarded with the session origin, and replaces the browser's cookie", () => {
+  // Frameworks check a form post against the forwarded host and protocol when those are present (React Router's
+  // and Next.js's cross-site checks). Origin names localhost here, so a forwarded session host would contradict it.
+  it("forwards Host as the guest's own localhost listener, names the session origin in no header, and replaces the browser's cookie", () => {
     const channel = new MessageChannel();
     try {
       const request = decodeRequest({ kind: "request", port: channel.port1, method: "GET", path: "/api", headers: [["cookie", "forged=1"], ["accept", "*/*"], ["host", "abc.oxidevm-preview.test:4573"]], hasBody: false });
       const session = new TextDecoder().decode(encodeHead(request, 3000, { origin: SESSION, cookie: "secret=1; visible=2" }));
       expect(session).toContain("host: localhost:3000\r\n");
       expect(session).not.toMatch(/^host: abc/mu);
-      expect(session).toContain("x-forwarded-proto: https\r\n");
-      expect(session).toContain("x-forwarded-host: abc.oxidevm-preview.test:4573\r\n");
+      expect(session).not.toContain("x-forwarded");
+      expect(session).not.toContain("abc.oxidevm-preview.test");
       expect(session).toContain("cookie: secret=1; visible=2\r\n");
       expect(session).not.toContain("forged");
       const loopback = new TextDecoder().decode(encodeHead(request, 3000));
@@ -95,11 +97,11 @@ describe("preview session forwarding", () => {
     const channel = new MessageChannel();
     try {
       const request = decodeWebSocketRequest({ kind: "websocket", port: channel.port1, path: "/?token=abc", protocols: ["vite-hmr"] });
-      const head = new TextDecoder().decode(encodeUpgradeHead(request, 5173, "a2V5", { origin: SESSION }));
+      const head = new TextDecoder().decode(encodeUpgradeHead(request, 5173, "a2V5"));
       expect(head.startsWith("GET /?token=abc HTTP/1.1\r\n")).toBe(true);
       expect(head).toContain("host: localhost:5173\r\n");
       expect(head).toContain("origin: http://localhost:5173\r\n");
-      expect(head).toContain("x-forwarded-host: abc.oxidevm-preview.test:4573\r\n");
+      expect(head).not.toContain("x-forwarded");
       expect(head).toContain("sec-websocket-key: a2V5\r\n");
       expect(head).toContain("sec-websocket-protocol: vite-hmr\r\n");
       expect(head.endsWith("\r\n\r\n")).toBe(true);

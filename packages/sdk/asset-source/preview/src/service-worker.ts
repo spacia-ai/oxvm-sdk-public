@@ -3,9 +3,10 @@
 // its one session; the shared address (ADR 0015) serves the session that attached last. Keeper
 // documents attach the network transport; every same-origin request outside /__oxidevm/ is
 // proxied to the guest listener through the transport of its page's session.
+import { requestClient, type RequestClient } from "./worker/client-context";
 import { HtmlInjector, pageScripts } from "./worker/html-injector";
 import {
-  cookieRefusalHeader, disconnectedPage, isParentOrigin, movedPage, pageContentSecurityPolicy, startingPage, unavailableResponse,
+  cookieRefusalHeader, disconnectedPage, isParentOrigin, movedPage, PAGE_REFERRER_POLICY, pageContentSecurityPolicy, startingPage, unavailableResponse,
   upstreamFailure, upstreamLateResponse, unsupportedRequestBodyResponse,
 } from "./worker/policy";
 import { decodeSiteAccess } from "./site-access";
@@ -104,7 +105,7 @@ async function serve(event: FetchEvent, url: URL): Promise<Response> {
       const port = await route.transport.acquire();
       if ((await registry.status(route.session)).retired) return unavailable("retired");
       if (port === null) return withoutTransport(request);
-      return proxy(request, `${url.pathname}${url.search}`, port, route.transport);
+      return proxy(event, `${url.pathname}${url.search}`, port, route.transport);
     }
   }
 }
@@ -153,7 +154,8 @@ function sessionStore(): SessionStore {
   };
 }
 
-async function proxy(request: Request, path: string, port: MessagePort, transport: SessionTransport): Promise<Response> {
+async function proxy(event: FetchEvent, path: string, port: MessagePort, transport: SessionTransport): Promise<Response> {
+  const request = event.request;
   let requestBody: ReadableStream<Uint8Array> | null;
   try { requestBody = previewRequestBody(request); }
   catch { return unsupportedRequestBodyResponse(await registry.parent()); }
@@ -161,7 +163,7 @@ async function proxy(request: Request, path: string, port: MessagePort, transpor
   const signal = request.mode === "navigate" ? new AbortController().signal : request.signal;
   const inbox = new RequestInbox(channel.port1, signal);
   const headers = [...request.headers].filter(([name]) => name.toLowerCase() !== "host");
-  const client = await requestContext(request);
+  const client = await requestContext(event);
   port.postMessage({ kind: "request", port: channel.port2, method: request.method, path, headers, hasBody: requestBody !== null, client }, [channel.port2]);
   const responseHead = inbox.responseHead(sendBody(requestBody, channel.port1, inbox));
   // A guest server may take long to answer (a first Next.js compile). The wait ends when the
@@ -218,26 +220,21 @@ async function proxy(request: Request, path: string, port: MessagePort, transpor
   responseHeaders.set("Cross-Origin-Opener-Policy", "same-origin-allow-popups");
   responseHeaders.set("Cross-Origin-Resource-Policy", "cross-origin");
   responseHeaders.set("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=(), usb=()");
-  responseHeaders.set("Referrer-Policy", "no-referrer");
+  responseHeaders.set("Referrer-Policy", PAGE_REFERRER_POLICY);
   responseHeaders.set("X-Content-Type-Options", "nosniff");
   return new Response(request.method === "HEAD" ? null : body, { status: head.status, statusText: head.statusText, headers: responseHeaders });
 }
 
 const STRIPPED_RESPONSE_HEADERS = new Set(["set-cookie", "set-cookie2", "clear-site-data", "strict-transport-security", "x-frame-options", "alt-svc", "report-to", "content-security-policy", "content-security-policy-report-only", "cross-origin-embedder-policy", "cross-origin-opener-policy", "cross-origin-resource-policy", "permissions-policy", "referrer-policy", "connection", "keep-alive", "transfer-encoding"]);
 
-/** Where the request comes from, for SameSite evaluation in the network jar:
- * a top-level document, an embedded frame (with its embedder's origin), or a
- * worker. Decoded from the client, never from the request. */
-async function requestContext(request: Request): Promise<{ readonly frame: "top" | "nested" | "none"; readonly ancestor: string | null; readonly navigate: boolean }> {
-  const navigate = request.mode === "navigate";
-  const clients = await scope.clients.matchAll({ type: "window", includeUncontrolled: true });
-  const url = request.referrer !== "" && URL.canParse(request.referrer) ? new URL(request.referrer) : undefined;
-  const client = clients.find((candidate) => url !== undefined && candidate.url === url.href) ?? clients[0];
-  if (client === undefined) return { frame: "none", ancestor: null, navigate };
-  const frame = client.frameType === "nested" ? "nested" : client.frameType === "top-level" || client.frameType === "auxiliary" ? "top" : "none";
-  const ancestors: unknown = Reflect.get(client, "ancestorOrigins");
-  const ancestor = Array.isArray(ancestors) && typeof ancestors[0] === "string" ? ancestors[0] : null;
-  return { frame, ancestor, navigate };
+/** Where the request comes from, for SameSite evaluation in the network jar (`worker/client-context`). Decoded from
+ * the request's own client and the browser's referrer, never from what the request says. */
+async function requestContext(event: FetchEvent): Promise<RequestClient> {
+  const request = event.request, navigate = request.mode === "navigate";
+  const client = navigate || event.clientId === "" ? undefined : await scope.clients.get(event.clientId);
+  const ancestorOrigins: unknown = client === undefined ? undefined : Reflect.get(client, "ancestorOrigins");
+  const facts = { navigate, destination: request.destination, referrer: request.referrer, client: client === undefined ? undefined : { frameType: client.frameType, ancestorOrigins } };
+  return requestClient(facts, scope.location.origin, await registry.parent());
 }
 
 /** Non-HttpOnly cookies live only in the browser's store: the network jar

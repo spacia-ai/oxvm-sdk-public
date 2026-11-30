@@ -213,8 +213,11 @@ servers work without `allowedHosts`, `allowedDevOrigins` or similar settings:
 - `Origin` and `Referer` naming the session origin become `http://localhost:<port>`
   (Referer keeps its path and query); other origins pass unchanged, and a WebSocket
   upgrade always carries `Origin: http://localhost:<port>`;
-- `X-Forwarded-Proto` and `X-Forwarded-Host` name the session origin, for servers that
-  build public URLs behind a proxy;
+- no `X-Forwarded-*` header is sent. A server that checks a form post against the forwarded
+  host and protocol (React Router, Next.js server actions) would find them contradicting
+  `Origin`, which names localhost, and refuse the post;
+- a page's own form posts and requests carry its origin (`Referrer-Policy: same-origin` on
+  every served page), so the server sees `Origin: http://localhost:<port>` for them;
 - in responses, absolute `http://localhost:<port>`, `http://127.0.0.1:<port>` and
   `http://[::1]:<port>` URLs in `Location`, `Content-Location`, `Refresh` and
   `Access-Control-Allow-Origin` point back at the session origin. Other ports and

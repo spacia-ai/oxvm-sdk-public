@@ -144,3 +144,11 @@ function workerPageHeaders(parent: string | null): Record<string, string> {
     "Cross-Origin-Resource-Policy": "cross-origin",
   };
 }
+
+/**
+ * The referrer policy of every page the preview serves. `same-origin`: a page's own form posts and requests carry
+ * its real `Origin` and `Referer`, which the runtime maps to the guest's localhost, as a browser on localhost sends
+ * them; nothing about the session reaches another origin. Under `no-referrer` a page's own form post carried
+ * `Origin: null`, and servers that check a post's origin (React Router, Next.js) refused it.
+ */
+export const PAGE_REFERRER_POLICY = "same-origin";

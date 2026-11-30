@@ -3,13 +3,13 @@
 // verifies: engineReleaseId is the SHA-256 of release.json's exact bytes, which are
 // JSON.stringify(engineRelease, null, 2) followed by one newline. engineLicense identifies the
 // release's LICENSE, which release.json does not cover.
-export const engineReleaseId = "b98c127c35c0e2ec5c68cc4e62f2ccbba083bb0648df03358500e0dd1fccc68c";
+export const engineReleaseId = "32b17ba8bb76442cccde3804f2b844f411d03c65704105b11c1933fa62563b04";
 export const engineRelease = {
   "schemaVersion": 5,
   "engineSource": {
-    "commit": "d0c34b0a841eb3613fd3ed397cf05e0ab7d8b441",
+    "commit": "c6519fb6261c5b75816ccd7da6baf2a87c854cf3",
     "dirty": false,
-    "nativeInputsSHA256": "faa501aa46d71a29d5bd60e4afe12c712d3681d372fb984ff09880d512e696e0"
+    "nativeInputsSHA256": "a93a810cdd19a5654fea58b7dfa4cc1dbfacc01f6735fdf17dbdf96fd803f1cd"
   },
   "identities": {
     "coreApi": 19,
@@ -45,8 +45,8 @@ export const engineRelease = {
     {
       "name": "oxidevm_userspace.wasm",
       "mode": "userspace",
-      "bytes": 31749816,
-      "sha256": "275d5efbb8781feda3fb533ff424369adcfeb140d61c2a883b1e17dcaf365bc6"
+      "bytes": 31756053,
+      "sha256": "f6fd629e15b5d3266e7f301f6fa0bb9c81a4fab9a8462d4e7c21be411f877b22"
     },
     {
       "name": "oxidevm_tls.wasm",
@@ -62,11 +62,11 @@ export const engineLicense = {
 } as const;
 export const engineDownload = {
   "kind": "cdn",
-  "release": "engine-b98c127c35c0e2ec5c68cc4e62f2ccbba083bb0648df03358500e0dd1fccc68c",
-  "baseUrl": "https://cdn.oxvm.dev/engine/b98c127c35c0e2ec5c68cc4e62f2ccbba083bb0648df03358500e0dd1fccc68c/"
+  "release": "engine-32b17ba8bb76442cccde3804f2b844f411d03c65704105b11c1933fa62563b04",
+  "baseUrl": "https://cdn.oxvm.dev/engine/32b17ba8bb76442cccde3804f2b844f411d03c65704105b11c1933fa62563b04/"
 } as const;
 export const engineCompliance: unknown = {
-  "url": "https://cdn.oxvm.dev/engine/b98c127c35c0e2ec5c68cc4e62f2ccbba083bb0648df03358500e0dd1fccc68c/compliance/c2c255321c4a0b8dc593955d422591108f70f5e6d893bf95769aa4571e19e9e7/compliance.json",
+  "url": "https://cdn.oxvm.dev/engine/32b17ba8bb76442cccde3804f2b844f411d03c65704105b11c1933fa62563b04/compliance/fa1a7ebb7882032d9c8b6ceffd922771b0ff7432cc7b210d9ef0ceef010311da/compliance.json",
   "bytes": 746,
-  "sha256": "c2c255321c4a0b8dc593955d422591108f70f5e6d893bf95769aa4571e19e9e7"
+  "sha256": "fa1a7ebb7882032d9c8b6ceffd922771b0ff7432cc7b210d9ef0ceef010311da"
 };

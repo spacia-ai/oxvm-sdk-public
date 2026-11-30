@@ -114,6 +114,31 @@ it("forwards metadata, mask, PATH and signal-disposition operations, then reject
   } finally { native.retire(); driver.reconcile(); await running; }
 });
 
+it("accepts three more pending requests for each worker thread the process waits for", async () => {
+  vi.stubGlobal("Worker", TestWorker);
+  for (const threads of [0, 2]) {
+    const completions: Uint8Array[] = [], native = runtime({ completions }), driver = new JsProcessWorkers({ runtime: native, interceptor: "https://example.test/tsc.js", active: () => true, wake: () => {} });
+    const running = driver.run(request, new AbortController().signal);
+    const port = TestWorker.latest?.port;
+    if (port === undefined) throw new Error("Missing worker service port");
+    try {
+      const limit = 38 + 3 * threads, send = (sequence: number) => { port.postMessage({ version: JS_PROCESS_PROTOCOL_VERSION, type: "request", sequence, sync: false, operation: sequence <= threads ? 65543 : 0, payload: new Writer().u64(0).u64(1).finish() }); };
+      for (let sequence = 1; sequence <= limit; sequence++) send(sequence);
+      await vi.waitFor(() => expect(native.submitted).toHaveLength(limit));
+      // The threads end. The worker may not have read those replies yet, so the limit stays at its peak.
+      for (let sequence = 1; sequence <= threads; sequence++) completions.push(completion(sequence, 0));
+      driver.reconcile(); expect(completions).toEqual([]);
+      for (let sequence = limit + 1; sequence <= limit + threads; sequence++) send(sequence);
+      await vi.waitFor(() => expect(native.submitted).toHaveLength(limit + threads));
+      expect(native.exits()).toBe(0);
+      send(limit + threads + 1);
+      await running;
+      // The refused request never reaches Rust; the last submission is the diagnostic line.
+      expect(native.submitted).toHaveLength(limit + threads + 1); expect(native.submitted.at(-1)).toBe(1); expect(native.exits()).toBe(1);
+    } finally { native.retire(); driver.reconcile(); await running; }
+  }
+});
+
 it("exits an admitted native command when its isolated execution capability is absent", async () => {
   const native = runtime(), driver = new JsProcessWorkers({ runtime: native, active: () => true, wake: () => {} });
   await expect(driver.run({ ...request, cwd: "/workspace/swc", program: { kind: "native-node", entry: "/workspace/swc/build.cjs", source: { kind: "file" }, input: 3, output: 4, context: { kind: "main" }, profile: { runtime: "node", executable: "/usr/bin/node", runtimeSHA256: "af89883ff1f2dbe825aa7fd55004276e752da3c84391f2709692759bbb61a7ab", identity: "node24-bun1-v1", roots: [{ kind: "dependencies", path: "/workspace/swc/node_modules" }], basis: "no-addons", dependencyGeneration: 11n, artifacts: [], moduleSearchPaths: [], requiredCapabilities: 0, bridgeVersion: 16, operationSet: 0, sharedBufferBudget: 134217728, runtimeBuild: null } } }, new AbortController().signal)).resolves.toBeUndefined();

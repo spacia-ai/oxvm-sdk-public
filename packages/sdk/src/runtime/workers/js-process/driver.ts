@@ -9,6 +9,7 @@ import { callUserspaceU32 as call } from "../userspace-exports.js";
 import { callUserspaceRecord } from "../userspace-record.js";
 import { localWorkerProcess, isolatedWorkerProcess, type WorkerProcess } from "./worker-process.js";
 import { writeWorkerMailbox } from "../../js-process/worker-mailbox.js";
+import { THREAD_WAIT_OPERATION, threadAllowance } from "../../js-process/operation-budget.js";
 import { decodeLateFailure, decodeLateFailureNotice, decodeTrialFailure, encodeLateFailureReport, encodeTrialDeadline, encodeTrialReport, encodeTrialSuspend, lateFailureOf, lateFailureSentence, type LateFailure, type LateFailureNotice, type TrialFailure } from "../../js-process/late-failure.js";
 import type { RunnerCommandLaunch, RunnerHostLaunch, RunnerLaunch, RunnerVerifiedFile } from "../../js-process/launch.js";
 import { MODULE_BROKER_VERSION } from "../../protocol/module-frame.js";
@@ -51,7 +52,11 @@ interface Running {
   readonly maxOperation: number;
   /** JS process protocol 5: the signal buffer of a local process (engine ADR 0027); a broker owns an isolated one's. */
   readonly signals: TaskSignals | undefined;
-  readonly pending: Map<number, boolean>; sequence: number; closing: boolean; stop(): void;
+  readonly pending: Map<number, boolean>;
+  /** The thread waits the process sent in its life, as its transport counts them: each lets three more requests be
+   * pending (`threadAllowance`), and the limit never comes down while the process lives. */
+  threadWaits: number;
+  sequence: number; closing: boolean; stop(): void;
   /** Ends the process with status 125 and a diagnostic line, as a failed worker does. */
   fail(error: unknown): void;
 }
@@ -246,8 +251,9 @@ export class JsProcessWorkers {
     if (value["version"] !== JS_PROCESS_PROTOCOL_VERSION || value["type"] !== "request" || typeof value["sync"] !== "boolean" || !(value["payload"] instanceof Uint8Array) || value["payload"].byteLength > 16 * 1024 ** 2 + 128) protocol("Malformed JS Linux request");
     if (task.isolation !== "local" && value["sync"]) protocol(task.isolation === "native" ? "Native shared memory must remain on its execution origin" : "Module shared memory must remain in the module frame");
     const sequence = integer(value["sequence"], "JS request sequence", 1, 0x7fff_ffff), operation = integer(value["operation"], "JS operation", 0, task.maxOperation);
-    if (sequence !== task.sequence + 1 || task.closing || task.pending.size >= 38) protocol("Invalid JS operation sequence or lifecycle");
+    if (sequence !== task.sequence + 1 || task.closing || task.pending.size >= 38 + threadAllowance(task.threadWaits + (operation === THREAD_WAIT_OPERATION ? 1 : 0))) protocol("Invalid JS operation sequence or lifecycle");
     task.sequence = sequence; task.pending.set(sequence, value["sync"]);
+    if (operation === THREAD_WAIT_OPERATION) task.threadWaits++;
     const response = callUserspaceRecord(this.ports.runtime, "oxidevm_userspace_js_submit", encodeJSRequest(task.request, sequence, operation, value["payload"]));
     if (response.byteLength !== 4) protocol("Invalid JS admission result");
     const errno = new DataView(response.buffer).getUint32(0, true);
@@ -323,7 +329,7 @@ export class JsProcessWorkers {
       };
       const task: Running = { request, worker, port: channel.port1, isolation, header: new Int32Array(mailbox, 0, 4), body: new Uint8Array(mailbox, 16),
         maxOperation: fileServicesVersion === undefined ? JS_LEGACY_MAX_OPERATION : JS_MAX_OPERATION,
-        signals, pending: new Map(), sequence: 0, closing: false, stop, fail: error => { fail(error); } };
+        signals, pending: new Map(), threadWaits: 0, sequence: 0, closing: false, stop, fail: error => { fail(error); } };
       channel.port1.onmessage = event => {
         attention.delivered();
         // A signal exit closes the task first, so its failure is the VM's, like a failed exit.

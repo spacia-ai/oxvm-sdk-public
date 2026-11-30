@@ -115,3 +115,28 @@ it("accepts the guest's own localhost Domain as host-only and keeps Secure cooki
   expect(cookies.receive(["sid=1; Domain=localhost; Path=/; Secure; HttpOnly; SameSite=None"], "/")).toEqual([{ name: "sid", value: null, path: "/", sameSite: "none", expires: null }]);
   expect(cookies.cookieHeader("/", EMBEDDED, undefined)).toBe("sid=1");
 });
+
+// The page that owns the VM shows the preview in a frame: it is this site's browser, not another site.
+it("sends Lax and Strict cookies to a preview framed by the page that hosts the VM, and to no other embedder", () => {
+  const hosted = new PreviewCookieJar(HOST, () => 1_000_000, "https://oxidevm-ide.test:4473");
+  hosted.receive(["session=1; Path=/; HttpOnly; SameSite=Lax", "strict=2; Path=/; HttpOnly; SameSite=Strict"], "/login");
+  expect(hosted.cookieHeader("/me", EMBEDDED, undefined)).toBe("session=1; strict=2");
+  expect(hosted.cookieHeader("/me", { frame: "nested", ancestor: "https://other.test", navigate: false }, undefined)).toBeUndefined();
+  expect(hosted.cookieHeader("/me", { frame: "nested", ancestor: "https://oxidevm-ide.test", navigate: false }, undefined)).toBeUndefined();
+  // An embedder nobody named stays cross-site: the request may come from a foreign page posting into a frame at the
+  // preview's address, which frame-ancestors refuses to show only after the guest answered.
+  expect(hosted.cookieHeader("/me", UNKNOWN_EMBEDDER, undefined)).toBeUndefined();
+  const plain = jar().jar;
+  plain.receive(["session=1; Path=/; HttpOnly; SameSite=Lax"], "/login");
+  expect(plain.cookieHeader("/me", EMBEDDED, undefined)).toBeUndefined();
+  expect(plain.cookieHeader("/me", UNKNOWN_EMBEDDER, undefined)).toBeUndefined();
+});
+
+it("asks for the hosting page each time, since it can become known after the preview opened", () => {
+  const network: { hostPage?: string } = {};
+  const late = new PreviewCookieJar(HOST, () => 1_000_000, () => network.hostPage);
+  late.receive(["session=1; Path=/; HttpOnly; SameSite=Lax"], "/login");
+  expect(late.cookieHeader("/me", EMBEDDED, undefined)).toBeUndefined();
+  network.hostPage = "https://oxidevm-ide.test:4473";
+  expect(late.cookieHeader("/me", EMBEDDED, undefined)).toBe("session=1");
+});
