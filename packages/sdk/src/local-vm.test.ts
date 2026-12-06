@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { BootProgress } from "./contracts.js";
 import type * as EngineAssets from "./engine-assets.js";
+import type * as EngineGenerated from "./engine.generated.js";
 import type { LoadedEngineAssets } from "./engine-assets.js";
 import { createVM, defineImage } from "./index.js";
 import { VMError } from "./runtime/errors.js";
@@ -8,11 +9,25 @@ import { ScriptedWorker } from "./runtime/system-vm.test-support.js";
 import { canonicalUserspaceRootfsBytes, decodeUserspaceRootfsManifest, userspaceTreeIdentity } from "./runtime/userspace-rootfs.js";
 
 /** The engine load that a test may hold open, and the storage requests that would prepare the image. */
-const state = vi.hoisted(() => ({ engine: Promise.resolve(), prepared: new Array<Record<string, unknown>>() }));
-vi.mock("./license-admission.js", () => ({ admitLicense: () => Promise.resolve({ tier: "development" }) }));
+const state = vi.hoisted(() => ({
+  engine: Promise.resolve(), prepared: new Array<Record<string, unknown>>(),
+  /** Whether the pinned release lists the shared Userspace module (schema 6), and what then reached each owner. */
+  sharedPinned: false, compiled: new Map<string, WebAssembly.Module>(), admitted: new Array<unknown>(), started: new Array<{ readonly wasmUrl: string; readonly wasmModule?: WebAssembly.Module }>(),
+}));
+vi.mock("./license-admission.js", () => ({ admitLicense: (module: unknown) => { state.admitted.push(module); return Promise.resolve({ tier: "development" }); } }));
 vi.mock("./runtime/userspace-process.js", async () => {
   const { startNativeBackend } = await import("./runtime/userspace-vm.test-support.js");
-  return { UserspaceProcessBackend: { start: startNativeBackend } };
+  const start: typeof startNativeBackend = (options, snapshot, after) => { state.started.push(options); return startNativeBackend(options, snapshot, after); };
+  return { UserspaceProcessBackend: { start } };
+});
+vi.mock("./engine.generated.js", async importOriginal => {
+  const pinned = await importOriginal<typeof EngineGenerated>();
+  const shared = { name: "oxidevm_userspace_shared.wasm", mode: "userspace", bytes: 8, sha256: "f".repeat(64) };
+  return { ...pinned, engineRelease: { ...pinned.engineRelease, get artifacts() {
+    // The real pin may or may not list the shared module; each test decides for itself.
+    const others = pinned.engineRelease.artifacts.filter(artifact => artifact.name !== shared.name);
+    return state.sharedPinned ? [...others, shared] : others;
+  } } };
 });
 vi.mock("./engine-assets.js", async importOriginal => ({
   ...await importOriginal<typeof EngineAssets>(),
@@ -20,7 +35,12 @@ vi.mock("./engine-assets.js", async importOriginal => ({
     progress?.({ phase: "download", asset: "engine", completedBytes: 1, totalBytes: 2 });
     await state.engine;
     progress?.({ phase: "download", asset: "engine", completedBytes: 2, totalBytes: 2 });
-    return { urls: new Map([["oxidevm_userspace.wasm", "blob:oxidevm_userspace.wasm"]]), compile: () => Promise.resolve(new WebAssembly.Module(Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0))),
+    // As the real loader, it holds the one Userspace engine build the context runs.
+    const { userspaceEngineName } = await importOriginal<typeof EngineAssets>(), name = userspaceEngineName();
+    return { urls: new Map([[name, `blob:${name}`]]), compile: requested => {
+      if (requested !== name) throw new VMError("CORE_LOAD_FAILED", `SDK release does not contain ${requested}`);
+      const module = new WebAssembly.Module(Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0)); state.compiled.set(requested, module); return Promise.resolve(module);
+    },
       lazy: () => Promise.reject(new Error("unused")), dispose: () => undefined };
   },
 }));
@@ -64,6 +84,7 @@ afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   state.engine = Promise.resolve(); state.prepared.length = 0;
+  state.sharedPinned = false; state.compiled.clear(); state.admitted.length = 0; state.started.length = 0;
 });
 
 it("fetches a cold start's image manifest once and hands the verified bytes to the storage owner", async () => {
@@ -103,4 +124,21 @@ it("reports the image's progress after the engine's while both download at once"
     expect.objectContaining({ phase: "download", asset: "image", completedBytes: served.bytes.length }),
     { phase: "validate" },
   ]);
+});
+
+it.each([
+  ["the shared build when the context is isolated and the release has it", true, true, "oxidevm_userspace_shared.wasm"],
+  ["the ordinary build when the context is not isolated", false, true, "oxidevm_userspace.wasm"],
+  ["the ordinary build when the release has no shared build", true, false, "oxidevm_userspace.wasm"],
+] as const)("compiles, admits and hands the Userspace worker %s", async (_case, isolated, pinned, name) => {
+  vi.stubGlobal("crossOriginIsolated", isolated); state.sharedPinned = pinned;
+  const served = await servedImage();
+  await expect(createVM({ mode: "userspace", image: served.image, commandInterceptors: "off" })).rejects.toMatchObject({ message: STOP });
+  const module = state.compiled.get(name);
+  expect([...state.compiled.keys()]).toEqual([name]);
+  expect(module).toBeInstanceOf(WebAssembly.Module);
+  expect(state.admitted).toEqual([module]);
+  expect(state.started).toHaveLength(1);
+  expect(state.started[0]?.wasmUrl).toBe(`blob:${name}`);
+  expect(state.started[0]?.wasmModule).toBe(module);
 });

@@ -7,8 +7,19 @@ import { SourceMap } from "./node-source-map.ts";
 export type ExecutableRole = "commonjs" | "module-implementation" | "module-registration" | "generated-function" | "script";
 type ExecutableMapping = { readonly path: string; readonly role: ExecutableRole; readonly characters: number } & (
   { readonly kind: "identity"; readonly application: SourceMap | undefined; readonly wrapperLines: number } |
-  { readonly kind: "mapped"; readonly map: SourceMap; readonly application: SourceMap | undefined; readonly wrapperLines: number }
+  { readonly kind: "mapped"; readonly map: SourceMap; readonly application: SourceMap | undefined; readonly wrapperLines: number } |
+  /** A large map kept as text: decoded the first time a stack frame in its body is mapped. */
+  { readonly kind: "deferred"; readonly text: string; readonly application: SourceMap | undefined; readonly wrapperLines: number } |
+  /** A deferred map that did not decode. */
+  { readonly kind: "unmapped"; readonly application: SourceMap | undefined; readonly wrapperLines: number }
 );
+
+/**
+ * A map at least this long is neither decoded nor inlined when its body is emitted. Decoding a bundle's map, then
+ * writing it again as an inline URL, took about 2 s of a phone's start for a 1.5 MB server bundle (2026-12-04), while
+ * only a mapped stack frame reads it. Smaller maps keep the inline URL developer tools read.
+ */
+export const DEFERRED_MAP_CHARACTERS = 256 * 1024;
 
 interface ApplicationMap { readonly map: SourceMap; readonly characters: number }
 
@@ -119,6 +130,13 @@ export class ExecutableSources {
 
   emit(source: TransformedSource, path: string, role: ExecutableRole): string {
     if (source.map.length > this.#budget) throw new VMError("QUOTA_EXCEEDED", "Executable source-map budget exhausted", { path, role });
+    const wrapperLines = role === "script" ? 0 : 2;
+    if (source.map.length >= DEFERRED_MAP_CHARACTERS) {
+      const url = this.#admit(source.map.length, path, role);
+      this.#maps.set(url, { path, role, characters: source.map.length, kind: "deferred", text: source.map, application: this.findSourceMap(path), wrapperLines });
+      this.#mapCharacters += source.map.length;
+      return `${normalizeExecutableSource(source.code)}\n//# sourceURL=${url}`;
+    }
     const payload: unknown = JSON.parse(source.map);
     let map: SourceMap;
     try { map = new SourceMap(payload); }
@@ -127,7 +145,6 @@ export class ExecutableSources {
       throw error;
     }
     const url = this.#admit(source.map.length, path, role);
-    const wrapperLines = role === "script" ? 0 : 2;
     this.#maps.set(url, { path, role, characters: source.map.length, kind: "mapped", map, application: this.findSourceMap(path), wrapperLines });
     this.#mapCharacters += source.map.length;
     // Function's implicit wrapper adds two lines. Keep its map in original
@@ -136,13 +153,24 @@ export class ExecutableSources {
     return `${normalizeExecutableSource(source.code)}\n//# sourceURL=${url}\n//# sourceMappingURL=data:application/json;charset=utf-8,${encodeURIComponent(inlineMap)}`;
   }
 
+  /** A deferred map, decoded once; one that does not decode maps no frame, as an unreadable map would not. */
+  #decoded(url: string, entry: Extract<ExecutableMapping, { readonly kind: "deferred" }>): ExecutableMapping {
+    let map: SourceMap | undefined;
+    try { map = new SourceMap(JSON.parse(entry.text)); } catch { map = undefined; }
+    const rest = { path: entry.path, role: entry.role, characters: entry.characters, application: entry.application, wrapperLines: entry.wrapperLines };
+    const decoded: ExecutableMapping = map === undefined ? { ...rest, kind: "unmapped" } : { ...rest, kind: "mapped", map };
+    this.#maps.set(url, decoded);
+    return decoded;
+  }
+
   find(url: string, line: number, column: number): { readonly path: string; readonly role: ExecutableRole; readonly origin: ReturnType<SourceMap["findEntry"]> } | undefined {
-    const entry = this.#maps.get(url);
-    if (entry === undefined) return undefined;
+    const known = this.#maps.get(url);
+    if (known === undefined) return undefined;
+    const entry = known.kind === "deferred" ? this.#decoded(url, known) : known;
     const originalLine = line - 1 - entry.wrapperLines;
     let origin: ReturnType<SourceMap["findEntry"]> = entry.kind === "identity"
       ? originalLine < 0 ? {} : { originalSource: entry.path, generatedLine: originalLine, generatedColumn: column - 1, originalLine, originalColumn: column - 1 }
-      : entry.map.findEntry(originalLine, column - 1);
+      : entry.kind === "mapped" ? entry.map.findEntry(originalLine, column - 1) : {};
     if (this.#support.enabled && entry.application !== undefined
       && (this.#support.nodeModules || !entry.path.split("/").includes("node_modules"))
       && origin.originalLine !== undefined && origin.originalColumn !== undefined) {

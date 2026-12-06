@@ -8,6 +8,7 @@ import { commonJSView, createModuleRecord, linkModuleGraph, type ModuleRecord } 
 import { instantiateModule } from "./module-execution.ts";
 import { lowerScriptImports } from "./script-imports.ts";
 import { lowerEvaluatedSource } from "./evaluated-sources.ts";
+import type { ModuleTransforms } from "./transform-cache.ts";
 import { createCommonJSLoader, isNodeBuiltin } from "./commonjs.ts";
 import { commonJSNames, commonJSSource, commonJSValues } from "./commonjs-namespace.ts";
 import { importAttributes, validateImportAttributes } from "./import-attributes.ts";
@@ -36,6 +37,8 @@ export interface LocalModuleLoaderOptions {
   readonly readSource?: (path: string) => string;
   /** Set by the loader itself for its second instance, the one `module.register()` hooks modules load in. */
   readonly hooksRealm?: HooksRealm;
+  /** Lowered ES modules of earlier runs, and where new ones go (transform-cache.ts). Without it every module is lowered. */
+  readonly transforms?: ModuleTransforms;
 }
 /** What the hooks' own loader shares with the program's: the registered hooks, and the sources stack traces map. */
 export interface HooksRealm { readonly registry: RegisteredHooks; readonly sources: ExecutableSources; readonly functionSources: FunctionSources }
@@ -65,7 +68,9 @@ export function createLocalModuleLoader(
   cwd: string | (() => string) = "/",
   options: LocalModuleLoaderOptions = {},
 ) {
-  const { onNextMemoryException, realExports, process: owner, readSource, hooksRealm } = options;
+  const { onNextMemoryException, realExports, process: owner, readSource, hooksRealm, transforms } = options;
+  /** Each lowered module's cache key; a module without one is lowered as before. */
+  const transformKeys = new WeakMap<ModuleRecord, string>();
   const builtins: Record<string, object> = { ...builtinValues };
   const modules = new Map<string, ModuleRecord>();
   /** Identities with a query or fragment that `resolve` answered with: SystemJS hands them back to be resolved again. */
@@ -254,8 +259,12 @@ export function createLocalModuleLoader(
       : input.format === "json" ? commonJSSource(["default"]) : input.source;
     // Only a module's own text is kept: the wrappers written here for CommonJS, JSON and built-ins have no functions to report.
     const marker = input.format === "module" && !path.startsWith("node:") ? functionSources.register(source) : undefined;
-    const module = createModuleRecord(path, lowerModuleBindings(source, file, marker), input.format,
+    // Lowering reads only this text, so the wrappers written above for built-ins, CommonJS and JSON are kept too.
+    const key = transforms?.key(file, marker, source);
+    const bindings = key === undefined || transforms === undefined ? lowerModuleBindings(source, file, marker) : transforms.bindings(key, () => lowerModuleBindings(source, file, marker));
+    const module = createModuleRecord(path, bindings, input.format,
       input.format === "json" ? commonjs.importJSON(file, input.source) : undefined);
+    if (key !== undefined) transformKeys.set(module, key);
     scope.set(path, module);
     for (const dependency of module.definition.dependencies) {
       const target = yield* ask(awaited => awaited ? loading.resolve(dependency.source, path, dependency.attributes) : hooks.resolve(dependency.source, path, "import"));
@@ -326,9 +335,13 @@ export function createLocalModuleLoader(
     const known = declarations.get(module);
     if (known !== undefined) return known;
     const { path, suffix } = moduleLocation(module.path);
-    const source = transformSource(compiler, module.definition.code, "module", path, module.definition.map);
-    const implementation = module.definition.implementation;
-    const loweredImplementation = transformSource(compiler, implementation.code, "commonjs", path, implementation.map);
+    const lowerParts = (definition: ModuleRecord["definition"]) => ({
+      registration: transformSource(compiler, definition.code, "module", path, definition.map),
+      implementation: transformSource(compiler, definition.implementation.code, "commonjs", path, definition.implementation.map),
+    });
+    const key = transformKeys.get(module);
+    const { registration: source, implementation: loweredImplementation } = key === undefined || transforms === undefined
+      ? lowerParts(module.definition) : transforms.lower(key, module.definition, lowerParts);
     const evaluateImplementation = new Evaluator("__oxidevm_builtin", "__oxidevm_commonjs", `${sources.emit(loweredImplementation, path, "module-implementation")}\nreturn ${module.definition.factoryName};`);
     const implementationFactory = callable(Reflect.apply(evaluateImplementation, undefined,
       [path.startsWith("node:") ? builtins[path.slice(5)] : undefined,

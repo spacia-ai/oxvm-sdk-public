@@ -1,4 +1,5 @@
 import { VMError } from "../errors.js";
+import { localBytes } from "./control/core.js";
 import { callUserspaceU32 as call } from "./userspace-exports.js";
 import type { IoUringCallSource } from "../userspace-abi.js";
 import { decodeUserspaceWorkerFailure } from "./userspace-worker-failure.js";
@@ -13,7 +14,8 @@ export function throwIfUserspaceKernelFailed(runtime: {
   const length = call(runtime.instance, "oxidevm_userspace_kernel_failure_len");
   if (length === 0) return;
   if ((length !== 64 && length !== 256) || pointer + length > runtime.memory.buffer.byteLength) throw malformed();
-  const bytes = new Uint8Array(runtime.memory.buffer, pointer, length);
+  // The decoders below read the record's magic with TextDecoder, which refuses a shared engine memory.
+  const bytes = localBytes(new Uint8Array(runtime.memory.buffer, pointer, length));
   if (length === 64) {
     const failure = decodeUserspaceWorkerFailure(bytes);
     throw new VMError("VM_FAULT", "Userspace I/O worker failed", {

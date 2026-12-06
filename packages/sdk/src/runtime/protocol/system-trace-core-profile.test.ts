@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { VMError } from "../errors.js";
+import { CORE_JIT_TRANSLATION_KEYS } from "./core-jit-translation.js";
 import {
   coreRecordVersionForTrace,
   decodeCoreRuntimeProfile,
@@ -296,4 +297,26 @@ it("decodes record33 with the file size limit count in trace56 and record32 in t
   expect(archived.recordVersion).toBe(32);
   expect(archived.plainSyscallDeclinedFileSizeLimit).toBe(0n);
   expect(() => decodeCoreRuntimeProfile({ ...record32, plainSyscallDeclinedFileSizeLimit: 1n }, 55)).toThrow("historical");
+});
+
+it("decodes record34 with the translator counters in trace58 and record33 in trace57", () => {
+  const current = {
+    ...EMPTY_CORE_RUNTIME_PROFILE, recordVersion: 34,
+    jitTranslationSubmitted: 5n, jitTranslationCached: 2n, jitTranslationOutstanding: 1n,
+    jitTranslationDiscardedCodeChanged: 2n, jitTranslationQueueFull: 7n, jitTranslationPendingInterprets: 9n,
+  };
+  const decoded = decodeCoreRuntimeProfile(current, 58);
+  expect(decoded.recordVersion).toBe(34);
+  expect(CORE_JIT_TRANSLATION_KEYS.map(key => decoded[key])).toEqual([5n, 7n, 2n, 9n, 1n, 0n, 0n, 0n, 2n, 0n, 0n]);
+  expect(() => decodeCoreRuntimeProfile({ ...current, jitTranslationSubmitted: 6n }, 58)).toThrow("reconcile");
+  expect(() => decodeCoreRuntimeProfile(current, 57)).toThrow();
+  const record33 = Object.fromEntries(Object.entries({ ...EMPTY_CORE_RUNTIME_PROFILE, recordVersion: 33, plainSyscallsQuiet: 2n })
+    .filter(([key]) => !CORE_JIT_TRANSLATION_KEYS.some(translation => translation === key)));
+  for (const schema of [56, 57] as const) {
+    const archived = decodeCoreRuntimeProfile(record33, schema);
+    expect(archived.recordVersion).toBe(33);
+    expect(CORE_JIT_TRANSLATION_KEYS.map(key => archived[key])).toEqual(Array<bigint>(11).fill(0n));
+    expect(() => decodeCoreRuntimeProfile({ ...record33, jitTranslationSubmitted: 1n, jitTranslationOutstanding: 1n }, schema)).toThrow("historical");
+  }
+  expect(() => decodeCoreRuntimeProfile(record33, 58)).toThrow();
 });

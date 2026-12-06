@@ -5,7 +5,7 @@ import { admitLicense } from "./license-admission.js";
 import { defineImage, imagePublicKeyBytes, type ImageInfo } from "./image.js";
 import { resolveProcessLimit } from "./vm-options.js";
 import type { ValidatedVMOptions } from "./vm-options.js";
-import { loadEngineAssets, requireEngineUrl, abortIfRequested } from "./engine-assets.js";
+import { loadEngineAssets, requireEngineUrl, abortIfRequested, userspaceEngineName } from "./engine-assets.js";
 import { defaultImage } from "./default-image.js";
 import { inspectRetainedStart } from "./retained-start.js";
 import { verifyImage } from "./verified-image.js";
@@ -66,9 +66,11 @@ async function openLocalVM(options: ValidatedVMOptions, baseUrl: string, hosting
   // The engine admits this use before anything runs (ADR 0021); a refusal stops here.
   let license: LicenseStatus;
   let userspaceWasmModule: WebAssembly.Module | undefined;
+  // The one Userspace engine build the assets hold: the shared-memory build in an isolated context when the release has it.
+  const userspaceEngine = userspaceEngineName();
   try {
-    const engine = requireEngineUrl(assets, options.mode === "system" ? "oxidevm_core.wasm" : "oxidevm_userspace.wasm");
-    if (options.mode === "userspace") userspaceWasmModule = await assets.compile("oxidevm_userspace.wasm");
+    const engine = requireEngineUrl(assets, options.mode === "system" ? "oxidevm_core.wasm" : userspaceEngine);
+    if (options.mode === "userspace") userspaceWasmModule = await assets.compile(userspaceEngine);
     license = await admitLicense(userspaceWasmModule ?? engine, {
       runtimeOrigin: location.origin, embedderOrigin: hosting.embedderOrigin ?? location.origin,
       ...(options.runtime.license === undefined ? {} : { token: options.runtime.license }), nowSeconds: Date.now() / 1000,
@@ -98,7 +100,7 @@ async function openLocalVM(options: ValidatedVMOptions, baseUrl: string, hosting
         ...(options.acceleration === "off" || options.interceptors === false || options.interceptors === undefined && !globalThis.crossOriginIsolated ? {} : { interceptors: options.interceptors ?? [{ command: "tsc", worker: typescriptInterceptor().worker.href }] }),
         ...(options.initialUser === undefined ? {} : { initialUser: options.initialUser }), ...(options.rootPersistence === undefined ? {} : { rootPersistence: options.rootPersistence }),
         ...(userspaceWasmModule === undefined ? {} : { userspaceWasmModule }),
-        userspaceWasmUrl: requireEngineUrl(assets, "oxidevm_userspace.wasm"), userspaceSharedWasmUrl: requireEngineUrl(assets, "oxidevm_userspace.wasm") });
+        userspaceWasmUrl: requireEngineUrl(assets, userspaceEngine), userspaceSharedWasmUrl: requireEngineUrl(assets, userspaceEngine) });
     if (nativeExecution !== undefined) {
       const disposeRuntime = runtime.dispose.bind(runtime), execution = nativeExecution;
       runtime.dispose = async () => { try { await disposeRuntime(); } finally { execution.dispose(); } };

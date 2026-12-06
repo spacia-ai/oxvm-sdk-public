@@ -101,21 +101,15 @@ describe("worker-local JIT compilation", () => {
   it("uses the Rust-owned dispatch generation after registration", () => {
     const memory = new WebAssembly.Memory({ initial: CONTEXT_PAGES });
     const registered = block(emptyInstance(), "registered", 7);
-    new DataView(memory.buffer).setUint32(
-      JIT_DISPATCH_SLOT_GENERATIONS_OFFSET + registered.slot * 4,
-      91,
-      true,
-    );
-
-    synchronizeJitDispatchGeneration(
-      {
-        memory,
-        exports: { oxidevm_jit_context_ptr: () => 0 },
-      },
-      registered,
-    );
-
+    const view = new DataView(memory.buffer);
+    const offset = JIT_DISPATCH_SLOT_GENERATIONS_OFFSET + registered.slot * 4;
+    const core = { memory, exports: { oxidevm_jit_context_ptr: () => 0 } };
+    view.setUint32(offset, 0x8000_005b, true);
+    synchronizeJitDispatchGeneration(core, registered);
     expect(registered.dispatchGeneration).toBe(91);
+    view.setUint32(offset, 91, true);
+    expect(() => synchronizeJitDispatchGeneration(core, registered))
+      .toThrow("registered JIT dispatch slot has no authoritative generation");
   });
 
   it("distinguishes released bytes from malformed module lengths", () => {

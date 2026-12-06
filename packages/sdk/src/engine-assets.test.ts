@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { fetchPinnedBytes, loadEngineAssets } from "./engine-assets.js";
+import { fetchPinnedBytes, loadEngineAssets, userspaceEngineName } from "./engine-assets.js";
 import { sha256Hex } from "./runtime/workers/snapshot-content.js";
 
 /** Stand-in modules for a pinned release, so a test can serve the exact bytes the pin names. */
@@ -10,17 +10,26 @@ const modules = vi.hoisted(() => new Map([
   ["oxidevm_userspace.wasm", Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0, 4)],
   ["oxidevm_tls.wasm", Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0, 5)],
 ]));
+/** What a schema-6 release adds: a test pushes `artifact` onto `listed` to pin the shared Userspace module too. */
+const sharedUserspace = vi.hoisted(() => ({
+  // A valid module: the header and one empty custom section named "s".
+  bytes: Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0, 0, 2, 1, 115),
+  artifact: { name: "oxidevm_userspace_shared.wasm", mode: "userspace", bytes: 12, sha256: "" },
+  listed: new Array<{ readonly name: string; readonly mode: string; readonly bytes: number; readonly sha256: string }>(),
+}));
 vi.mock("./engine.generated.js", async () => {
   const { sha256Hex: digest } = await import("./runtime/workers/snapshot-content.js");
-  const artifacts = [];
+  const artifacts: typeof sharedUserspace.listed = [];
   for (const [name, bytes] of modules) artifacts.push({ name, mode: name === "oxidevm_userspace.wasm" || name === "oxidevm_tls.wasm" ? "userspace" : "system", bytes: bytes.length, sha256: await digest(bytes) });
+  sharedUserspace.artifact.sha256 = await digest(sharedUserspace.bytes);
   return {
     engineReleaseId: "e".repeat(64), engineDownload: null, engineCompliance: null,
-    engineRelease: { schemaVersion: 3, engineSource: { commit: "c".repeat(40), dirty: false, nativeInputsSHA256: "d".repeat(64) }, identities: { coreApi: 16, jitAbi: 59, userspaceApi: 29, netstackApi: 2 }, artifacts },
+    engineRelease: { schemaVersion: 3, engineSource: { commit: "c".repeat(40), dirty: false, nativeInputsSHA256: "d".repeat(64) }, identities: { coreApi: 16, jitAbi: 59, userspaceApi: 29, netstackApi: 2 },
+      get artifacts() { return [...artifacts, ...sharedUserspace.listed]; } },
   };
 });
 
-afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); });
+afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); sharedUserspace.listed.length = 0; });
 
 function cached(initial?: Uint8Array) {
   const bodies = new Map<string, Response>();
@@ -159,6 +168,61 @@ describe("modules served from the runtime base URL", () => {
     expect(second).toBe(first);
     expect(requested().filter(name => name === "oxidevm_tls.wasm")).toHaveLength(1);
     await expect(assets.lazy("oxidevm_userspace.wasm")).rejects.toMatchObject({ code: "CORE_LOAD_FAILED" });
+    assets.dispose();
+  });
+});
+
+describe("the Userspace engine build a context runs", () => {
+  const plain = "oxidevm_userspace.wasm", shared = "oxidevm_userspace_shared.wasm";
+  const serveBoth = () => serve(new Map([[shared, sharedUserspace.bytes]]));
+
+  it("downloads only the shared-memory build when the context is isolated and the release has it", async () => {
+    sharedUserspace.listed.push(sharedUserspace.artifact); vi.stubGlobal("crossOriginIsolated", true);
+    const requested = serveBoth();
+    expect(userspaceEngineName()).toBe(shared);
+    const assets = await loadEngineAssets("userspace", "https://assets.test/oxidevm/runtime/");
+    expect([...assets.urls.keys()]).toEqual([shared]);
+    expect(requested()).toEqual([shared]);
+    await expect(assets.compile(shared)).resolves.toBeInstanceOf(WebAssembly.Module);
+    expect(() => assets.compile(plain)).toThrow(/does not contain/u);
+    assets.dispose();
+  });
+
+  it("verifies the shared build against its pin like any module", async () => {
+    sharedUserspace.listed.push(sharedUserspace.artifact); vi.stubGlobal("crossOriginIsolated", true);
+    serve(new Map([[shared, Uint8Array.of(...sharedUserspace.bytes.subarray(0, 11), 116)]]));
+    await expect(loadEngineAssets("userspace", "https://assets.test/oxidevm/runtime/")).rejects.toMatchObject({ code: "CORE_LOAD_FAILED", detail: { asset: shared } });
+  });
+
+  it.each([
+    ["is not cross-origin isolated", false, true],
+    ["has no SharedArrayBuffer", true, false],
+  ] as const)("keeps the ordinary build and never requests the shared one when the context %s", async (_case, isolated, buffers) => {
+    sharedUserspace.listed.push(sharedUserspace.artifact); vi.stubGlobal("crossOriginIsolated", isolated);
+    if (!buffers) vi.stubGlobal("SharedArrayBuffer", undefined);
+    const requested = serveBoth();
+    expect(userspaceEngineName()).toBe(plain);
+    const assets = await loadEngineAssets("userspace", "https://assets.test/oxidevm/runtime/");
+    expect([...assets.urls.keys()]).toEqual([plain]);
+    expect(requested()).toEqual([plain]);
+    assets.dispose();
+  });
+
+  it("keeps the ordinary build in an isolated context when the release has no shared build (schema 5 and older)", async () => {
+    vi.stubGlobal("crossOriginIsolated", true);
+    const requested = serveBoth();
+    expect(userspaceEngineName()).toBe(plain);
+    const assets = await loadEngineAssets("userspace", "https://assets.test/oxidevm/runtime/");
+    expect([...assets.urls.keys()]).toEqual([plain]);
+    expect(requested()).toEqual([plain]);
+    assets.dispose();
+  });
+
+  it("leaves the System modules alone in a release with the shared Userspace build", async () => {
+    sharedUserspace.listed.push(sharedUserspace.artifact); vi.stubGlobal("crossOriginIsolated", true);
+    serveBoth();
+    const assets = await loadEngineAssets("system", "https://assets.test/oxidevm/runtime/");
+    expect([...assets.urls.keys()]).toEqual(["oxidevm_core.wasm", "oxidevm_core_shared.wasm", "oxidevm_netstack.wasm"]);
     assets.dispose();
   });
 });

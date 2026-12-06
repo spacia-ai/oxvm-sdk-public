@@ -180,6 +180,8 @@ function instantiateJitDispatcher(): { readonly run: CallableFunction; readonly 
       memory: requireMemory(),
       dispatch_table: requireDispatchTable(),
       record_dispatch_table: requireRecordingDispatchTable(),
+      memory_access: indexedBoundary("oxidevm_vcpu_jit_memory_access"),
+      side_exit: indexedBoundary("oxidevm_vcpu_jit_chain"),
     },
   });
   const run = dispatcher.exports["run"];

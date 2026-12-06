@@ -35,3 +35,18 @@ it("rejects missing, unknown or out-of-range artifact and binding fields", () =>
     { id: 8n, originBindingId: 3n }, { id: 7n, originBindingId: 3n, unknown: true },
   ]) expect(() => decodeJitModules([{ ...module, ...binding, bindingIdentity }], 53)).toThrow();
 });
+
+it("decodes a module recorded with compact maps from schema 58", () => {
+  const compact = { ...module, ...binding, instructions: [], instructionCount: 12, operationCounts: { emitted: 30, folded: 2, elided: 1 } };
+  expect(decodeJitModules([compact], 58)).toMatchObject([{ instructionCount: 12, instructions: [], operationCounts: { emitted: 30, folded: 2, elided: 1 } }]);
+  // A detailed module still decodes, and may carry its counts beside its maps.
+  expect(decodeJitModules([{ ...module, ...binding }], 58)).toMatchObject([{ instructions: [{ rip: 16n }] }]);
+  // Expected failures: an older schema has no such fields, and a module is either compact or detailed.
+  expect(() => decodeJitModules([compact], 57)).toThrow();
+  expect(() => decodeJitModules([{ ...compact, instructions: module.instructions }], 58)).toThrow("inconsistent");
+  expect(() => decodeJitModules([{ ...module, ...binding, instructions: [] }], 58)).toThrow("inconsistent");
+  // Boundaries: the count and the operation counts stay within the region's limits.
+  expect(() => decodeJitModules([{ ...compact, instructionCount: 0 }], 58)).toThrow();
+  expect(() => decodeJitModules([{ ...compact, operationCounts: { emitted: 12 * 24 * 16, folded: 1, elided: 0 } }], 58)).toThrow("inconsistent");
+  expect(() => decodeJitModules([{ ...compact, operationCounts: { emitted: 1, folded: 1 } }], 58)).toThrow();
+});

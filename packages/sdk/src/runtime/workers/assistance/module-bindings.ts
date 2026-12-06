@@ -41,7 +41,8 @@ export interface ModuleBindings {
  */
 export function lowerModuleBindings(source: string, filename: string, sourceMarker?: string): ModuleBindings {
   const tree = parseModule(source, filename);
-  lowerAsyncSuper(tree);
+  // A keyword cannot be written with escapes, so a module whose text never says `super` has nothing for this walk.
+  if (/\bsuper\b/u.test(source)) lowerAsyncSuper(tree);
   const imports: ModuleImport[] = [];
   const exports: ModuleExport[] = [];
   const forwards: ModuleForward[] = [];
@@ -50,7 +51,11 @@ export function lowerModuleBindings(source: string, filename: string, sourceMark
   let runtimeName = "";
   let factoryName = "";
   let defaultLocalName = "";
+  // Only a module that awaits outside every function needs the top-level await pass, a whole walk of its own.
+  const seen = { awaitAtTopLevel: false };
   traverseModule(tree, {
+    AwaitExpression(path) { if (path.getFunctionParent() === null) seen.awaitAtTopLevel = true; },
+    ForOfStatement(path) { if (path.node.await && path.getFunctionParent() === null) seen.awaitAtTopLevel = true; },
     Program(path) {
       runtimeName = path.scope.generateUidIdentifier("moduleRuntime").name;
       factoryName = path.scope.generateUidIdentifier("instantiateModule").name;
@@ -185,7 +190,7 @@ export function lowerModuleBindings(source: string, filename: string, sourceMark
     t.blockStatement([t.returnStatement(t.callExpression(generator, []))]));
   tree.program.body = [...dependencyImports, t.exportNamedDeclaration(factory)];
   tree.program.interpreter = null;
-  const topLevelAwait = lowerTopLevelAwait(tree, runtimeName);
+  const topLevelAwait = seen.awaitAtTopLevel && lowerTopLevelAwait(tree, runtimeName);
   // SystemJS owns graph ordering, while the generator owns native lexical
   // semantics. Keep application syntax out of SWC's SystemJS pass: its
   // destructuring lowering changes observable iterator/default ordering.

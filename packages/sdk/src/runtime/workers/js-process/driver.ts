@@ -1,3 +1,5 @@
+import { decodeTransformCacheEntries, type TransformCacheBatch, type TransformCacheEntry } from "../assistance/transform-cache.js";
+import type { TransformStore } from "../transform-store.js";
 import { exactKeys, integer, record } from "../../decode.js";
 import { decodeSerializedError, deserializeError, VMError } from "../../errors.js";
 import { decodeCommandNotice, encodeCommandExit, encodeCommandIo, encodeCommandNoticeRequest, encodeCommandSignalExit, type ModuleCommandProgram, type UserspaceCommandHostRequest } from "../../userspace-command-abi.js";
@@ -39,6 +41,8 @@ interface Ports {
   readonly knowledge?: { remember(notice: LateFailureNotice, failure: LateFailure): void };
   /** ADR 0027: the VM's registration owner, which resolves a module command to the copies its registration verified. */
   readonly commands?: { launch(program: ModuleCommandProgram): RunnerCommandLaunch | undefined };
+  /** The workspace's lowered ES modules of fast-path programs (transform-store.ts); without it every start lowers them. */
+  readonly transforms?: Pick<TransformStore, "load" | "keep">;
   active(): boolean; wake(outputPid?: number): void;
 }
 /** How the execution worker learns that one process posted Linux requests it has not received yet. */
@@ -345,6 +349,11 @@ export class JsProcessWorkers {
           // The process printed its own explanation and exits; Rust remembers the program.
           if (value["type"] === "late-failure") { exactKeys(value, ["version", "type", "failure"]); this.#remember(request, decodeLateFailure(value["failure"])); return; }
           if (value["type"] === "trial-failure" && probe(request)) { exactKeys(value, ["version", "type", "failure"]); this.#reportTrial(request, decodeTrialFailure(value["failure"])); return; }
+          if (value["type"] === "transform-cache" && request.program.kind === "native-node") {
+            exactKeys(value, ["version", "type", "entries", "used"]);
+            this.ports.transforms?.keep(request.program, decodeTransformCacheBatch(value["entries"], value["used"]));
+            return;
+          }
           exactKeys(value, ["version", "type", "code"]); if (value["type"] !== "exit") protocol("Unknown JS process result");
           const code = integer(value["code"], "JS exit status", 0, 255);
           task.closing = true; this.#exit(request, code); this.reconcile();
@@ -360,11 +369,30 @@ export class JsProcessWorkers {
           };
           worker.send({ version: JS_PROCESS_PROTOCOL_VERSION, type: "start", ...crossing(prepared) }, [channel.port2]);
         }
-        else worker.send({ version: JS_PROCESS_PROTOCOL_VERSION, type: "start", port: channel.port2,
-          ...(signals === undefined ? {} : { mailbox, signals: signals.buffer }),
-          ...(request.program.kind === "native-node" ? { program: request.program, generation: request.generation, id: request.id } : {}) }, [channel.port2]);
+        else {
+          const start = (transforms?: readonly TransformCacheEntry[]): void => {
+            if (finished || task.closing) return;
+            try {
+              worker.send({ version: JS_PROCESS_PROTOCOL_VERSION, type: "start", port: channel.port2,
+                ...(signals === undefined ? {} : { mailbox, signals: signals.buffer }),
+                ...(request.program.kind === "native-node" ? { program: request.program, generation: request.generation, id: request.id } : {}),
+                ...(transforms === undefined ? {} : { transforms }) }, [channel.port2]);
+            } catch (error) { fail(error); }
+          };
+          // A trial load runs no application code, so it neither needs nor feeds the transform cache (ADR 0026).
+          const store = this.ports.transforms;
+          // An empty list still asks the process to report what it lowers: the first run is the one that fills the cache.
+          if (request.program.kind === "native-node" && store !== undefined && !probe(request)) void store.load(request.program).then(entries => { start(entries ?? []); }, () => { start([]); });
+          else start();
+        }
       }
       catch (error) { fail(error); }
     });
   }
+}
+
+/** A process's report of what it lowered; a malformed one fails the process like any other malformed result. */
+function decodeTransformCacheBatch(entries: unknown, used: unknown): TransformCacheBatch {
+  if (!Array.isArray(used) || !used.every((key: unknown) => typeof key === "string" && /^[0-9a-f]{64}$/u.test(key))) protocol("Invalid transform cache keys");
+  return { entries: decodeTransformCacheEntries(entries), used: used.filter((key: unknown): key is string => typeof key === "string") };
 }

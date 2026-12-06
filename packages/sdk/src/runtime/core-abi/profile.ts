@@ -1,5 +1,11 @@
 import { CORE_JIT_REUSE_KEYS, jitReuseFromValues } from "../protocol/core-jit-reuse.js";
 import { CORE_SYSCALL_PATH_KEYS, CORE_SYSCALL_PATH_KEYS_V32, syscallPathsFromValues } from "../protocol/core-syscall-paths.js";
+import {
+  CORE_JIT_TRANSLATION_KEYS,
+  CORE_JIT_TRANSLATION_RECORD,
+  jitTranslationFromValues,
+  jitTranslationReconciles,
+} from "../protocol/core-jit-translation.js";
 import { CoreAbiError } from "../core-abi.ts";
 import { decodeCodeSegmentContext, type CodeSegmentContext } from "../protocol/code-segment-context.ts";
 import {
@@ -44,6 +50,7 @@ const CORE_FIELD_COUNT_V30 = 259;
 const CORE_FIELD_COUNT_V31 = 287;
 const CORE_FIELD_COUNT_V32 = 309;
 const CORE_FIELD_COUNT_V33 = 310;
+const CORE_FIELD_COUNT_V34 = 321;
 const LEGACY_WORKLOAD_HEADER_LENGTH = 64;
 const WORKLOAD_HEADER_LENGTH_V11 = 80;
 const WORKLOAD_HEADER_LENGTH_V12 = 96;
@@ -84,7 +91,9 @@ export function decodeCoreRuntimeProfile(
     throw fault("runtime profile has an invalid payload length");
   }
   const corePayloadLength = (
-    recordVersion >= 33
+    recordVersion >= CORE_JIT_TRANSLATION_RECORD
+      ? CORE_FIELD_COUNT_V34
+      : recordVersion >= 33
       ? CORE_FIELD_COUNT_V33
       : recordVersion >= 32
       ? CORE_FIELD_COUNT_V32
@@ -146,6 +155,10 @@ export function decodeCoreRuntimeProfile(
     ...jitReuseFromValues(recordVersion >= 31 ? CORE_JIT_REUSE_KEYS.map((_, index) => field(CORE_FIELD_COUNT_V30 + index)) : []),
     ...syscallPathsFromValues(recordVersion >= 32
       ? (recordVersion >= 33 ? CORE_SYSCALL_PATH_KEYS : CORE_SYSCALL_PATH_KEYS_V32).map((_, index) => field(CORE_FIELD_COUNT_V31 + index))
+      : []),
+    // Record v34 appends the translator counters at fields 310-320.
+    ...jitTranslationFromValues(recordVersion >= CORE_JIT_TRANSLATION_RECORD
+      ? CORE_JIT_TRANSLATION_KEYS.map((_, index) => field(CORE_FIELD_COUNT_V33 + index))
       : []),
     // Record v22 holds the coherence block at fields 210-235; v23 appends field 236.
     ...translationCoherenceFromValues(
@@ -395,6 +408,9 @@ export function decodeCoreRuntimeProfile(
   if (recordVersion >= 29 && !jitDeferralReconciles(decoded)) {
     throw fault("runtime JIT deferral counters do not reconcile");
   }
+  if (recordVersion >= CORE_JIT_TRANSLATION_RECORD && !jitTranslationReconciles(decoded)) {
+    throw fault("runtime JIT translation counters do not reconcile");
+  }
   if (
     recordVersion >= 16 &&
     (decoded.jitTier1Retired !==
@@ -493,7 +509,7 @@ export function decodeCoreRuntimeProfile(
 }
 
 function isRecordVersion(value: number): value is CoreRuntimeProfile["recordVersion"] {
-  return value >= 9 && value <= 33;
+  return value >= 9 && value <= 34;
 }
 
 function decodeCodeSegment(view: DataView, offset: number, version: number, mode: number): CodeSegmentContext {

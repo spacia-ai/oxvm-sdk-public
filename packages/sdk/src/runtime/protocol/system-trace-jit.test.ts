@@ -865,3 +865,136 @@ it("projects a store-shaped base without leaking cache, artifact or training fie
   expect(stored.cacheKey).toBe(123n);
   expect(stored.aotTraining.emissions).toBe(42);
 });
+
+describe("compact oxidevm.meta install metadata", () => {
+  function compactMetaModule(options: Readonly<{
+    version?: number;
+    instructionCount?: number;
+    initialStateMask?: bigint;
+    dirtyStateMask?: bigint;
+    stateMaterializationBoundaries?: number;
+    segmentGuards?: number;
+    tier?: number;
+    reserved?: readonly [number, number, number];
+    emitted?: number;
+    folded?: number;
+    elided?: number;
+    extraBytes?: readonly number[];
+  }> = {}): Uint8Array<ArrayBuffer> {
+    const out: number[] = [0, 97, 115, 109, 1, 0, 0, 0];
+    // Minimal code section with one trace body.
+    section(out, 10, [1, 2, 0, 0x0b]);
+    const meta: number[] = [];
+    name(meta, "oxidevm.meta");
+    littleU32(meta, options.version ?? 1);
+    littleU32(meta, options.instructionCount ?? 4);
+    littleU64(meta, options.initialStateMask ?? 0x0000_0001_0000_0003n);
+    littleU64(meta, options.dirtyStateMask ?? 0x0000_0001_0000_0001n);
+    littleU32(meta, options.stateMaterializationBoundaries ?? 1);
+    littleU32(meta, options.segmentGuards ?? 2);
+    meta.push(options.tier ?? 1);
+    const reserved = options.reserved ?? [0, 0, 0];
+    meta.push(reserved[0], reserved[1], reserved[2]);
+    littleU32(meta, options.emitted ?? 10);
+    littleU32(meta, options.folded ?? 2);
+    littleU32(meta, options.elided ?? 1);
+    littleU64(meta, 0x1234_5678_9abc_def0n);
+    if (options.extraBytes !== undefined) meta.push(...options.extraBytes);
+    section(out, 0, meta);
+    return new Uint8Array(out);
+  }
+
+  function unitRelocPayload(helperCount: number, unitCount: number, relocsPerFn?: readonly (readonly number[])[]): number[] {
+    const payload: number[] = [];
+    name(payload, "oxidevm.unit-reloc");
+    littleU32(payload, 1);
+    littleU32(payload, helperCount);
+    littleU32(payload, unitCount);
+    const lists = relocsPerFn ?? Array.from({ length: 1 + unitCount }, () => []);
+    for (const list of lists) {
+      littleU32(payload, list.length);
+      for (const offset of list) littleU32(payload, offset);
+    }
+    return payload;
+  }
+
+  it("decodes compact oxidevm.meta without per-instruction or per-operation rows", () => {
+    const prefix = compactMetaModule();
+    const bytes = aliasConcat(prefix, aliasSuffix());
+    const prepared = decodeSystemJitModuleForInstall(bytes, prefix.byteLength);
+    expect(prepared.executablePrefixReusable).toBe(true);
+    expect(prepared.moduleMap.tier).toBe("tier1");
+    expect(prepared.moduleMap.instructions).toEqual([]);
+    expect(prepared.moduleMap.operations).toEqual([]);
+    expect(prepared.moduleMap.operationCounts).toEqual({ emitted: 10, folded: 2, elided: 1 });
+    expect(prepared.moduleMap.plan).toEqual({
+      initialStateMask: 0x0000_0001_0000_0003n,
+      dirtyStateMask: 0x0000_0001_0000_0001n,
+      stateMaterializationBoundaries: 1,
+      segmentGuards: 2,
+    });
+    const alias = decodeSystemJitAliasSuffix(aliasSuffix({ bindingId: 9n }), prepared.moduleMap);
+    expect(alias?.operationCounts).toEqual({ emitted: 10, folded: 2, elided: 1 });
+  });
+
+  it("validates oxidevm.unit-reloc with compact metadata and rejects malformed or misplaced ones", () => {
+    const base = Array.from(compactMetaModule());
+    section(base, 0, unitRelocPayload(3, 2, [[8], [12], []]));
+    const valid = new Uint8Array(base);
+    const prepared = decodeSystemJitModuleForInstall(aliasConcat(valid, aliasSuffix()), valid.byteLength);
+    expect(prepared.executablePrefixReusable).toBe(true);
+    expect(prepared.moduleMap.tier).toBe("tier1");
+
+    // Duplicate oxidevm.unit-reloc rejected.
+    const dup = Array.from(valid);
+    section(dup, 0, unitRelocPayload(3, 2));
+    expect(() => decodeSystemJitModuleMap(new Uint8Array(dup))).toThrow(TypeError);
+
+    // oxidevm.unit-reloc mixed with detailed rip-map/ir-map rejected.
+    const mixedDetailed = Array.from(generatedModule(16, false, 1, true));
+    section(mixedDetailed, 0, unitRelocPayload(3, 2));
+    expect(() => decodeSystemJitModuleMap(new Uint8Array(mixedDetailed))).toThrow(TypeError);
+
+    // Invalid unitCount (< 2) rejected.
+    const badCount = Array.from(compactMetaModule());
+    section(badCount, 0, unitRelocPayload(3, 1));
+    expect(() => decodeSystemJitModuleMap(new Uint8Array(badCount))).toThrow(TypeError);
+  });
+
+  it("rejects malformed, out-of-bounds, duplicate, or mixed oxidevm.meta payloads", () => {
+    expect(() => decodeSystemJitModuleMap(compactMetaModule({ version: 2 }))).toThrow(TypeError);
+    expect(() => decodeSystemJitModuleMap(compactMetaModule({ instructionCount: 0 }))).toThrow(TypeError);
+    expect(() => decodeSystemJitModuleMap(compactMetaModule({ instructionCount: 10_000 }))).toThrow(TypeError);
+    expect(() => decodeSystemJitModuleMap(compactMetaModule({ tier: 0 }))).toThrow(TypeError);
+    expect(() => decodeSystemJitModuleMap(compactMetaModule({ tier: 3 }))).toThrow(TypeError);
+    expect(() => decodeSystemJitModuleMap(compactMetaModule({ reserved: [0, 1, 0] }))).toThrow(TypeError);
+    expect(() => decodeSystemJitModuleMap(compactMetaModule({ initialStateMask: 1n << 40n }))).toThrow(TypeError);
+    expect(() => decodeSystemJitModuleMap(compactMetaModule({ emitted: 500, instructionCount: 1 }))).toThrow(TypeError);
+    expect(() => decodeSystemJitModuleMap(compactMetaModule({ extraBytes: [0] }))).toThrow(TypeError);
+    // Duplicate oxidevm.meta rejected.
+    const once = compactMetaModule();
+    const dupMeta: number[] = [];
+    name(dupMeta, "oxidevm.meta");
+    dupMeta.push(...new Uint8Array(56));
+    const dupOut = Array.from(once);
+    section(dupOut, 0, dupMeta);
+    expect(() => decodeSystemJitModuleMap(new Uint8Array(dupOut))).toThrow(TypeError);
+    // Mixing compact oxidevm.meta with oxidevm.rip-map rejected.
+    const mixed = Array.from(generatedModule(16, false, 1, true));
+    const metaPayload: number[] = [];
+    name(metaPayload, "oxidevm.meta");
+    littleU32(metaPayload, 1);
+    littleU32(metaPayload, 1);
+    littleU64(metaPayload, 0n);
+    littleU64(metaPayload, 0n);
+    littleU32(metaPayload, 0);
+    littleU32(metaPayload, 1);
+    metaPayload.push(1, 0, 0, 0);
+    littleU32(metaPayload, 1);
+    littleU32(metaPayload, 0);
+    littleU32(metaPayload, 0);
+    littleU64(metaPayload, 0n);
+    section(mixed, 0, metaPayload);
+    expect(() => decodeSystemJitModuleMap(new Uint8Array(mixed))).toThrow(TypeError);
+  });
+});

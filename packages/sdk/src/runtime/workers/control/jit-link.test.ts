@@ -79,10 +79,47 @@ describe("JIT link signature", () => {
   it("rejects missing, excessive, truncated and trace-shaped helpers", () => {
     for (const bytes of [
       module({ functionTypes: [0, 1], bodies: [[0, 0x0b]] }),
-      module({ functionTypes: [0, 1, 1, 1, 1] }),
+      module({ functionTypes: [0, ...Array.from({ length: 17 }, () => 1)] }),
       module({ functionTypes: [0, 1, 0] }),
       module({ functionTypes: [0, 1] }).subarray(0, -1),
     ]) expect(jitLinkSignature(bytes)).toBeNull();
+  });
+
+  it("matches heterogeneous BlockGroup modules sharing identical helpers while ignoring unit bodies", () => {
+    function blockGroup(unitCount: number, helperBody: readonly number[], unitBody: readonly number[]): Uint8Array<ArrayBuffer> {
+      const types = [3, 0x60, 0, 0, 0x60, 1, 0x7f, 0, 0x60, 1, 0x7e, 0];
+      const functionTypes = [0, 1, ...Array.from({ length: unitCount }, () => 2)];
+      const bodies = [[0, 0x0b], helperBody, ...Array.from({ length: unitCount }, () => unitBody)];
+      const relocName = [...new TextEncoder().encode("oxidevm.unit-reloc")];
+      const u32 = (v: number): number[] => [v & 0xff, (v >> 8) & 0xff, (v >> 16) & 0xff, (v >> 24) & 0xff];
+      const relocPayload = [
+        relocName.length,
+        ...relocName,
+        ...u32(1),
+        ...u32(1),
+        ...u32(unitCount),
+        ...Array.from({ length: 1 + unitCount }, () => u32(0)).flat(),
+      ];
+      return new Uint8Array([
+        ...HEADER,
+        ...section(1, types),
+        ...section(2, [1, 1, 0x6d, 1, 0x66, 0, 0]),
+        ...section(3, [functionTypes.length, ...functionTypes]),
+        ...section(10, [bodies.length, ...bodies.flatMap(body => [body.length, ...body])]),
+        ...section(0, relocPayload),
+      ]);
+    }
+
+    const twoUnits = blockGroup(2, [0, 0x0b], [0, 0x0b]);
+    const fourUnits = blockGroup(4, [0, 0x0b], [0, 0x01, 0x0b]);
+    const differentHelper = blockGroup(2, [0, 0x01, 0x0b], [0, 0x0b]);
+    for (const bytes of [twoUnits, fourUnits, differentHelper]) {
+      expect(WebAssembly.validate(bytes)).toBe(true);
+    }
+    const sig = jitLinkSignature(twoUnits);
+    expect(sig).not.toBeNull();
+    expect(jitLinkSignature(fourUnits)).toBe(sig);
+    expect(jitLinkSignature(differentHelper)).not.toBe(sig);
   });
 });
 

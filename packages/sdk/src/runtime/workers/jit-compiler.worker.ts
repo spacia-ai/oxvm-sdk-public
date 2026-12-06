@@ -32,7 +32,11 @@ self.addEventListener("message", (event: MessageEvent<unknown>) => {
     warmEntries = request.warmEntries;
     return;
   }
-  compile(request).catch(fail);
+  try {
+    compile(request);
+  } catch (error) {
+    fail(error);
+  }
 });
 
 function fail(error: unknown): void {
@@ -44,11 +48,11 @@ function fail(error: unknown): void {
   self.close();
 }
 
-async function compile(request: Extract<JitCompilerRequest, { readonly type: "compile" }>): Promise<void> {
+function compile(request: Extract<JitCompilerRequest, { readonly type: "compile" }>): void {
   const started = performance.now();
   let response: JitCompilerResponse;
   try {
-    const module = await WebAssembly.compile(request.bytes);
+    const module = new WebAssembly.Module(request.bytes);
     if (warmEntries) warmModuleEntries(module);
     response = {
       version: JIT_COMPILER_PROTOCOL_VERSION,

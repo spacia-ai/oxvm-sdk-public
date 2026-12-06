@@ -3,10 +3,11 @@ import { equalBytes } from "../../equal-bytes.js";
 import {
   type CoreRunExit,
   JIT_DISPATCH_SLOT_GENERATIONS_OFFSET,
+  decodeJitDispatchGeneration,
   decodeJitModuleExit,
   type CoreJitModuleExit,
 } from "../../core-abi.js";
-import { type JitModuleTraceMap } from "../../protocol/system-trace-jit.js";
+import { jitModuleInstructionCount, type JitModuleTraceMap } from "../../protocol/system-trace-jit.js";
 import {
   EMPTY_JIT_AOT_TRAINING_STATS,
   type JitAotTrainingStats,
@@ -130,10 +131,11 @@ export function synchronizeJitDispatchGeneration(
   block: JitBlock,
 ): void {
   const contextPointer = callNumber(loaded, "oxidevm_jit_context_ptr");
-  const generation = new DataView(loaded.memory.buffer).getUint32(
+  const word = new DataView(loaded.memory.buffer).getUint32(
     contextPointer + JIT_DISPATCH_SLOT_GENERATIONS_OFFSET + block.slot * 4,
     true,
   );
+  const generation = decodeJitDispatchGeneration(word);
   if (generation === 0) {
     throw new VMError(
       "VM_FAULT",
@@ -150,7 +152,7 @@ export function jitTraceExit(
 }
 
 export function sameModuleMap(left: JitModuleTraceMap, right: JitModuleTraceMap): boolean {
-  if (left.artifactIdentity?.cacheKey !== right.artifactIdentity?.cacheKey || left.artifactIdentity?.moduleLength !== right.artifactIdentity?.moduleLength || left.bindingIdentity?.id !== right.bindingIdentity?.id || left.bindingIdentity?.originBindingId !== right.bindingIdentity?.originBindingId || left.artifactProfileModuleId !== right.artifactProfileModuleId || left.tier !== right.tier || left.recordedProfileGeneration !== right.recordedProfileGeneration || !sameRuntimeIdentity(left.runtimeIdentity, right.runtimeIdentity) || !sameAotTrainingSource(left.aotTrainingSource, right.aotTrainingSource) || left.instructions.length !== right.instructions.length || left.operations.length !== right.operations.length || left.plan.initialStateMask !== right.plan.initialStateMask || left.plan.dirtyStateMask !== right.plan.dirtyStateMask || left.plan.stateMaterializationBoundaries !== right.plan.stateMaterializationBoundaries || left.plan.segmentGuards !== right.plan.segmentGuards) return false;
+  if (left.artifactIdentity?.cacheKey !== right.artifactIdentity?.cacheKey || left.artifactIdentity?.moduleLength !== right.artifactIdentity?.moduleLength || left.bindingIdentity?.id !== right.bindingIdentity?.id || left.bindingIdentity?.originBindingId !== right.bindingIdentity?.originBindingId || left.artifactProfileModuleId !== right.artifactProfileModuleId || left.tier !== right.tier || left.recordedProfileGeneration !== right.recordedProfileGeneration || !sameRuntimeIdentity(left.runtimeIdentity, right.runtimeIdentity) || !sameAotTrainingSource(left.aotTrainingSource, right.aotTrainingSource) || jitModuleInstructionCount(left) !== jitModuleInstructionCount(right) || left.instructions.length !== right.instructions.length || left.operations.length !== right.operations.length || left.plan.initialStateMask !== right.plan.initialStateMask || left.plan.dirtyStateMask !== right.plan.dirtyStateMask || left.plan.stateMaterializationBoundaries !== right.plan.stateMaterializationBoundaries || left.plan.segmentGuards !== right.plan.segmentGuards) return false;
   return left.instructions.every((value, index) => {
     const other = right.instructions[index];
     return other !== undefined && value.rip === other.rip && value.semantic === other.semantic && value.retired === other.retired && value.instructionForm === other.instructionForm;
@@ -257,13 +259,4 @@ export function exactProfileCounter(value: bigint): number {
     throw new VMError("VM_FAULT", "JIT operation sample counter overflowed");
   }
   return Number(value);
-}
-
-export function localJitBytes(
-  view: Uint8Array<ArrayBuffer>,
-): Uint8Array<ArrayBuffer> {
-  return typeof SharedArrayBuffer !== "undefined"
-    && view.buffer instanceof SharedArrayBuffer
-    ? view.slice()
-    : view;
 }

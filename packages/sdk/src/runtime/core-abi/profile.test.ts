@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import { CoreAbiError } from "../core-abi.js";
 import { decodeCoreRuntimeProfile } from "./profile.js";
+import { CORE_JIT_TRANSLATION_KEYS } from "../protocol/core-jit-translation.js";
 
 const HEADER_LENGTH = 12;
 const CORE_PAYLOAD_LENGTH = 87 * 8;
@@ -721,7 +722,7 @@ describe("translation coherence profile", () => {
     1n, 1n, 9n,
   ];
 
-  function coherenceRecord(version: 22 | 23 | 24 | 25 | 26 | 29 | 30 | 31 | 32 | 33, values: readonly bigint[]): Uint8Array {
+  function coherenceRecord(version: 22 | 23 | 24 | 25 | 26 | 29 | 30 | 31 | 32 | 33 | 34, values: readonly bigint[]): Uint8Array {
     const old = profileRecord(20);
     old.fill(0, HEADER_LENGTH + CORE_PAYLOAD_LENGTH_V19, HEADER_LENGTH + CORE_PAYLOAD_LENGTH_V20);
     const offset = HEADER_LENGTH + CORE_PAYLOAD_LENGTH_V20;
@@ -985,6 +986,51 @@ describe("translation coherence profile", () => {
       .toMatchObject({ recordVersion: 32, plainSyscallDeclinedFrozen: 9n, plainSyscallDeclinedFileSizeLimit: 0n });
     expect(() => decodeCoreRuntimeProfile(coherenceRecord(33, [...base, ...paths]))).toThrow();
     expect(() => decodeCoreRuntimeProfile(coherenceRecord(32, [...base, ...paths, 11n]))).toThrow();
+  });
+
+  it("decodes the translator counters record 34 appends and reads record 33 with zeros", () => {
+    const record33 = [...COHERENCE, 0n, 0n, 0n, 0n, ...DEFERRAL, 0n, ...Array<bigint>(28).fill(0n), ...Array<bigint>(23).fill(0n)];
+    // submitted, queue full, cached, pending interprets, outstanding, then the six discards.
+    const translation = [28n, 2n, 3n, 40n, 4n, 1n, 2n, 3n, 4n, 5n, 6n];
+    const decoded = decodeCoreRuntimeProfile(coherenceRecord(34, [...record33, ...translation]));
+    expect(decoded.recordVersion).toBe(34);
+    expect(CORE_JIT_TRANSLATION_KEYS.map(key => decoded[key])).toEqual(translation);
+    expect(decoded).toMatchObject({
+      jitTranslationSubmitted: 28n,
+      jitTranslationQueueFull: 2n,
+      jitTranslationCached: 3n,
+      jitTranslationPendingInterprets: 40n,
+      jitTranslationOutstanding: 4n,
+      jitTranslationDiscardedRuntimeCleared: 1n,
+      jitTranslationDiscardedEmissionFailed: 2n,
+      jitTranslationDiscardedAddressSpaceInactive: 3n,
+      jitTranslationDiscardedCodeChanged: 4n,
+      jitTranslationDiscardedNotCached: 5n,
+      jitTranslationDiscardedInternalError: 6n,
+    });
+    const archived = decodeCoreRuntimeProfile(coherenceRecord(33, record33));
+    expect(archived.recordVersion).toBe(33);
+    expect(CORE_JIT_TRANSLATION_KEYS.map(key => archived[key])).toEqual(Array<bigint>(11).fill(0n));
+    // Each version has exactly its own length.
+    expect(() => decodeCoreRuntimeProfile(coherenceRecord(34, record33))).toThrow();
+    expect(() => decodeCoreRuntimeProfile(coherenceRecord(33, [...record33, ...translation]))).toThrow();
+  });
+
+  it("rejects translator counters that do not reconcile with their outcomes", () => {
+    const record33 = [...COHERENCE, 0n, 0n, 0n, 0n, ...DEFERRAL, 0n, ...Array<bigint>(28).fill(0n), ...Array<bigint>(23).fill(0n)];
+    const reconciled = [28n, 2n, 3n, 40n, 4n, 1n, 2n, 3n, 4n, 5n, 6n];
+    for (const index of [0, 2, 4, 5, 10]) {
+      const values = [...reconciled];
+      values[index] = (values[index] ?? 0n) + 1n;
+      expect(() => decodeCoreRuntimeProfile(coherenceRecord(34, [...record33, ...values])))
+        .toThrow("runtime JIT translation counters do not reconcile");
+    }
+    // Queue-full regions and interpreted actions are not outcomes of a submitted region.
+    for (const index of [1, 3]) {
+      const values = [...reconciled];
+      values[index] = (values[index] ?? 0n) + 1n;
+      expect(decodeCoreRuntimeProfile(coherenceRecord(34, [...record33, ...values])).recordVersion).toBe(34);
+    }
   });
 
   it("rejects deferral counters that do not reconcile with their settles", () => {

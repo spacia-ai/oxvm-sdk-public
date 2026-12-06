@@ -14,7 +14,7 @@ import type { RuntimeState } from "./userspace-worker-state.js";
  * slice sizes each later action by the speed of the one before it (`actionSteps`). */
 export const RUN_STEPS = ACTION_STEPS_MIN;
 /** Bound the work before starting compilation in a newly booted VM. */
-export const COLD_INTERPRETER_WORK = 4_000_000;
+export const COLD_INTERPRETER_WORK = 250_000;
 /** Actions one run slice may take. */
 export const RUN_ACTIONS_PER_SLICE = 4_096;
 
@@ -42,14 +42,18 @@ export interface UserspaceSlicePorts {
  * `INLINE_SERVICE_MILLISECONDS` while it runs. Each slice records exactly one end reason.
  */
 export function runUserspaceSlice(active: RuntimeState, ports: UserspaceSlicePorts): void {
-  active.workerRunTurns += 1;
   const started = ports.now();
-  const slice: SliceClock = { started, now: started };
+  const slice: SliceClock = { started, now: started, endingAttention: undefined };
   let end: UserspaceSliceEnd = "failure";
   try {
     end = runSliceActions(active, ports, slice);
   } finally {
+    // Servicing an exit can capture a profile while this slice is still in progress.
+    active.workerRunTurns += 1;
     active.slices.ends[end] += 1;
+    if (end === "host-attention" && slice.endingAttention !== undefined) {
+      active.slices.hostAttention[slice.endingAttention] += 1;
+    }
     active.fairness.end(slice.now, end !== "boundary" && end !== "failure");
   }
   if (end === "boundary") ports.finishResult(active);
@@ -59,6 +63,7 @@ export function runUserspaceSlice(active: RuntimeState, ports: UserspaceSlicePor
 interface SliceClock {
   readonly started: number;
   now: number;
+  endingAttention: UserspaceAttentionChannel | undefined;
 }
 
 function runSliceActions(active: RuntimeState, ports: UserspaceSlicePorts, slice: SliceClock): UserspaceSliceEnd {
@@ -78,14 +83,16 @@ function runSliceActions(active: RuntimeState, ports: UserspaceSlicePorts, slice
       : undefined);
     const elapsed = slice.now - slice.started;
     // The order and side effects of the first four checks are those of the slice before host attention.
-    const end: UserspaceSliceEnd | undefined = action === RUN_ACTIONS_PER_SLICE ? "action-budget"
+    let end: UserspaceSliceEnd | undefined = action === RUN_ACTIONS_PER_SLICE ? "action-budget"
       : elapsed >= sliceMilliseconds ? "deadline"
       // Native turns bypass the JIT. A ready module can wait for the next x86 action.
       : active.pendingResult.kind !== "native-yield"
         && active.jitRuntime.yieldForCompiledModule(active.core, elapsed) ? "compiled-module"
-      : newOutputEndsSlice(active, interactive) ? "interactive-output"
-      : !trueBoundary && attentionEndsSlice(active, ports.attention, elapsed, quantum) ? "host-attention"
-      : undefined;
+      : newOutputEndsSlice(active, interactive) ? "interactive-output" : undefined;
+    if (end === undefined && !trueBoundary) {
+      slice.endingAttention = attentionEndingSlice(active, ports.attention, elapsed, quantum);
+      if (slice.endingAttention !== undefined) end = "host-attention";
+    }
     if (shouldServicePendingWork(active.pendingResult.kind, end !== undefined)) {
       ports.servicePendingWork(active, trueBoundary);
     } else if (elapsed - inlineServiceAt >= INLINE_SERVICE_MILLISECONDS) {
@@ -98,22 +105,21 @@ function runSliceActions(active: RuntimeState, ports: UserspaceSlicePorts, slice
   }
 }
 
-/** Whether a watched channel's undelivered messages end the slice now. Attention waits until the
+/** Which watched channel's undelivered messages end the slice now. Attention waits until the
  * slice has run its quantum, so continuous host traffic cannot starve the guest. */
-function attentionEndsSlice(
+function attentionEndingSlice(
   active: RuntimeState,
   attention: HostAttention<UserspaceAttentionChannel>,
   elapsed: number,
   quantum: number,
-): boolean {
+): UserspaceAttentionChannel | undefined {
   const channel = attention.pending();
-  if (channel === undefined) return false;
+  if (channel === undefined) return undefined;
   if (elapsed < quantum) {
     active.slices.attentionDeferrals += 1;
-    return false;
+    return undefined;
   }
-  active.slices.hostAttention[channel] += 1;
-  return true;
+  return channel;
 }
 
 /** Serves host requests the runtime raised during the slice: completions for JS processes, I/O

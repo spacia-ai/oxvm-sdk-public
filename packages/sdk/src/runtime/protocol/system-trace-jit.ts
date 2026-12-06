@@ -19,6 +19,12 @@ import { decodeJitLoopPolicy, JIT_LOOP_SPANS, type JitLoopPolicy, type JitLoopSp
 
 const MODULE_HEADER = [0, 97, 115, 109, 1, 0, 0, 0] as const;
 export const JIT_OPERATION_SAMPLE_LIMIT = 16_384;
+const COMPACT_META_VERSION = 1;
+const COMPACT_META_BYTES = 56;
+const UNIT_RELOC_SECTION = "oxidevm.unit-reloc";
+const UNIT_RELOC_VERSION = 1;
+const MAX_UNIT_RELOC_HELPERS = 16;
+const MAX_UNIT_RELOC_UNITS = 256;
 const LEGACY_RIP_MAP_ENTRY_BYTES = 13;
 const RIP_MAP_HEADER_BYTES = 8;
 const RIP_MAP_ENTRY_BYTES = 15;
@@ -104,8 +110,14 @@ export interface JitModuleTraceMap {
   readonly recordedProfileGeneration: bigint | null;
   readonly runtimeIdentity: JitRuntimeIdentity | null;
   readonly aotTrainingSource: JitAotTrainingSource | null;
+  readonly instructionCount?: number;
   readonly instructions: readonly JitTraceInstruction[];
   readonly operations: readonly JitTraceOperation[];
+  readonly operationCounts?: {
+    readonly emitted: number;
+    readonly folded: number;
+    readonly elided: number;
+  };
   readonly plan: {
     readonly initialStateMask: bigint;
     readonly dirtyStateMask: bigint;
@@ -267,6 +279,7 @@ export function decodeSystemJitModuleForInstall(
   }
   let ripMap: Uint8Array | undefined;
   let irMap: Uint8Array | undefined;
+  let compactMeta: Uint8Array | undefined;
   let loopPolicyBytes: Uint8Array | undefined;
   let hasNameSection = false;
   let profileModuleId: string | null = null;
@@ -275,6 +288,7 @@ export function decodeSystemJitModuleForInstall(
   let runtimeIdentity: JitRuntimeIdentity | null = null;
   let aotTrainingSource: JitAotTrainingSource | null = null;
   let hasBranchHints = false;
+  let hasUnitReloc = false;
   let traceBodyStart: number | null = null;
   let lastSection = 0;
   let prefixBoundary = artifactModuleLength === MODULE_HEADER.length;
@@ -299,6 +313,8 @@ export function decodeSystemJitModuleForInstall(
         ripMap = payload.rest();
       } else if (name === "oxidevm.ir-map" && irMap === undefined) {
         irMap = payload.rest();
+      } else if (name === "oxidevm.meta" && compactMeta === undefined) {
+        compactMeta = payload.rest();
       } else if (name === "oxidevm.loop-policy" && loopPolicyBytes === undefined) {
         loopPolicyBytes = payload.rest();
       } else if (name === "name" && !hasNameSection) {
@@ -326,6 +342,10 @@ export function decodeSystemJitModuleForInstall(
         if (lastSection >= 10) throw new TypeError("JIT Wasm branch hints follow the code section");
         hasBranchHints = true;
         validateBranchHints(new Reader(payload.rest()));
+      } else if (name === UNIT_RELOC_SECTION && !hasUnitReloc) {
+        if (lastSection < 10) throw new TypeError("JIT Wasm unit relocations precede the code section");
+        hasUnitReloc = true;
+        validateUnitReloc(payload.rest());
       } else {
         throw new TypeError("unexpected JIT Wasm custom section");
       }
@@ -345,6 +365,43 @@ export function decodeSystemJitModuleForInstall(
     }
     payload.finish("JIT Wasm section");
     if (input.position === artifactModuleLength) prefixBoundary = true;
+  }
+  if (traceBodyStart === null) throw new TypeError("invalid JIT Wasm code section");
+  if (compactMeta !== undefined) {
+    if (
+      ripMap !== undefined ||
+      irMap !== undefined ||
+      loopPolicyBytes !== undefined ||
+      aotTrainingSource !== null
+    ) {
+      throw new TypeError("unexpected JIT Wasm custom section");
+    }
+    const decodedMeta = decodeCompactJitMeta(compactMeta, recordedProfileGeneration);
+    return {
+      executablePrefixReusable:
+        prefixReusable && prefixBoundary && bindingIdentity !== undefined && runtimeIdentity !== null,
+      moduleMap: {
+        loopPolicy: null,
+        profileModuleId,
+        ...(bindingIdentity === undefined ? {} : {
+          artifactProfileModuleId: profileModuleId,
+          profileModuleId: bindingIdentity.id.toString(16).padStart(16, "0"),
+          bindingIdentity,
+        }),
+        tier: decodedMeta.tier,
+        recordedProfileGeneration,
+        runtimeIdentity,
+        aotTrainingSource: null,
+        instructionCount: decodedMeta.instructionCount,
+        instructions: [],
+        operations: [],
+        operationCounts: decodedMeta.operationCounts,
+        plan: decodedMeta.plan,
+      },
+    };
+  }
+  if (hasUnitReloc) {
+    throw new TypeError("JIT Wasm unit relocations require compact metadata");
   }
   if (ripMap === undefined || ripMap.byteLength === 0) {
     throw new TypeError("invalid JIT Wasm RIP map");
@@ -370,7 +427,6 @@ export function decodeSystemJitModuleForInstall(
   if (irMap === undefined || irMap.byteLength < LEGACY_IR_MAP_HEADER_BYTES) {
     throw new TypeError("invalid JIT Wasm IR map");
   }
-  if (traceBodyStart === null) throw new TypeError("invalid JIT Wasm code section");
   const instructions = Array.from(
     { length: instructionCount },
     (_, index): JitTraceInstruction => {
@@ -546,6 +602,31 @@ function validateBranchHints(payload: Reader): void {
   payload.finish("JIT Wasm branch hints");
 }
 
+function validateUnitReloc(bytes: Uint8Array): void {
+  if (bytes.byteLength < 12) throw new TypeError("invalid JIT Wasm unit relocation header");
+  const relocView = view(bytes);
+  if (relocView.getUint32(0, true) !== UNIT_RELOC_VERSION) {
+    throw new TypeError("unsupported JIT Wasm unit relocation version");
+  }
+  const helperCount = relocView.getUint32(4, true);
+  const unitCount = relocView.getUint32(8, true);
+  if (helperCount > MAX_UNIT_RELOC_HELPERS || unitCount < 2 || unitCount > MAX_UNIT_RELOC_UNITS) {
+    throw new TypeError("invalid JIT Wasm unit relocation counts");
+  }
+  let offset = 12;
+  const functionCount = 1 + unitCount;
+  for (let index = 0; index < functionCount; index += 1) {
+    if (offset + 4 > bytes.byteLength) throw new TypeError("truncated JIT Wasm unit relocation list");
+    const count = relocView.getUint32(offset, true);
+    offset += 4;
+    if (count > (bytes.byteLength - offset) / 4) {
+      throw new TypeError("truncated JIT Wasm unit relocation entries");
+    }
+    offset += count * 4;
+  }
+  if (offset !== bytes.byteLength) throw new TypeError("trailing bytes in JIT Wasm unit relocations");
+}
+
 /** The caller owns the certified prefix and its current profile-map lineage. */
 export function decodeSystemJitAliasSuffix(suffix: Uint8Array, base: JitModuleTraceMap): JitModuleTraceMap | undefined {
   if (base.bindingIdentity === undefined || base.runtimeIdentity === null || base.artifactProfileModuleId === undefined) return undefined;
@@ -582,9 +663,67 @@ export function decodeSystemJitAliasSuffix(suffix: Uint8Array, base: JitModuleTr
     recordedProfileGeneration,
     runtimeIdentity,
     aotTrainingSource: base.aotTrainingSource,
+    ...(base.instructionCount === undefined ? {} : { instructionCount: base.instructionCount }),
     instructions: base.instructions,
     operations: base.operations,
+    ...(base.operationCounts === undefined ? {} : { operationCounts: base.operationCounts }),
     plan: base.plan,
+  };
+}
+
+export function jitModuleInstructionCount(
+  map: Pick<JitModuleTraceMap, "instructions" | "instructionCount">,
+): number {
+  return map.instructionCount ?? map.instructions.length;
+}
+
+function decodeCompactJitMeta(
+  bytes: Uint8Array,
+  recordedProfileGeneration: bigint | null,
+): Pick<JitModuleTraceMap, "tier" | "plan"> & {
+  readonly instructionCount: number;
+  readonly operationCounts: NonNullable<JitModuleTraceMap["operationCounts"]>;
+} {
+  if (bytes.byteLength !== COMPACT_META_BYTES) {
+    throw new TypeError("invalid compact JIT metadata length");
+  }
+  const metaView = view(bytes);
+  if (metaView.getUint32(0, true) !== COMPACT_META_VERSION) {
+    throw new TypeError("unsupported compact JIT metadata version");
+  }
+  const instructionCount = metaView.getUint32(4, true);
+  if (instructionCount === 0 || instructionCount > JIT_REGION_MAX_INSTRUCTIONS) {
+    throw new TypeError("compact JIT metadata exceeds the region limit");
+  }
+  const initialStateMask = metaView.getBigUint64(8, true);
+  const dirtyStateMask = metaView.getBigUint64(16, true);
+  const stateMaterializationBoundaries = metaView.getUint32(24, true);
+  const segmentGuards = metaView.getUint32(28, true);
+  if (
+    ((initialStateMask | dirtyStateMask) & ~ARCHITECTURAL_STATE_MASK) !== 0n ||
+    stateMaterializationBoundaries > instructionCount + 2 ||
+    segmentGuards > instructionCount + 1
+  ) {
+    throw new TypeError("invalid compact JIT metadata bounds");
+  }
+  const tier = decodeTier(metaView, 32);
+  validateTierTwoProfileIdentity(tier, recordedProfileGeneration);
+  const emitted = metaView.getUint32(36, true);
+  const folded = metaView.getUint32(40, true);
+  const elided = metaView.getUint32(44, true);
+  if (emitted + folded + elided > instructionCount * MAX_IR_OPERATIONS) {
+    throw new TypeError("invalid compact JIT metadata operation counts");
+  }
+  return {
+    tier,
+    instructionCount,
+    operationCounts: { emitted, folded, elided },
+    plan: {
+      initialStateMask,
+      dirtyStateMask,
+      stateMaterializationBoundaries,
+      segmentGuards,
+    },
   };
 }
 

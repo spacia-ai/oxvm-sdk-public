@@ -2,13 +2,14 @@ import { JIT_CONTEXT_LENGTH, JIT_PROFILE_MODULE_IDS_OFFSET, type CoreJitAction, 
 import { VMError } from "../../errors.js";
 import { findContiguousJitSlots, JIT_DISPATCH_TABLE_ENTRIES } from "../../jit-cache.js";
 import type { SystemJitEvictionReason } from "../../protocol.js";
-import { decodeSystemJitAliasSuffix, decodeSystemJitModuleForInstall, type JitModuleTraceMap } from "../../protocol/system-trace-jit.js";
+import { decodeSystemJitAliasSuffix, decodeSystemJitModuleForInstall, jitModuleInstructionCount, type JitModuleTraceMap } from "../../protocol/system-trace-jit.js";
 import {
   type Core,
   type JitBlock,
   type JitDispatchers,
   assertStatus,
   callNumber,
+  localBytes,
   readExportedView,
 } from "./core.js";
 import {
@@ -21,7 +22,7 @@ import {
 } from "./jit-dormant.js";
 import { type JitCodeUnit, releaseJitCodeMember } from "./jit-code-budget.js";
 import type { SystemJitCodeRefusalReason } from "../../protocol/system-trace-jit-code.js";
-import { assertExecutableArtifactBytes, localJitBytes, retainProfileJitModule } from "./jit-runtime-helpers.js";
+import { assertExecutableArtifactBytes, retainProfileJitModule } from "./jit-runtime-helpers.js";
 import { recordJitDistance } from "./telemetry.js";
 import { engineJitCall } from "./jit-health.js";
 
@@ -39,22 +40,49 @@ const EXECUTABLE_PREFIX_PROOF_BYTES = 16;
  * dispatch tables. Translated modules carry no dispatcher of their own. */
 export function jitDispatchers(loaded: Core): JitDispatchers {
   if (loaded.jitDispatchers !== undefined) return loaded.jitDispatchers;
-  const bytes = localJitBytes(readExportedView(loaded, "oxidevm_jit_dispatcher_module"));
+  const memoryAccess = loaded.exports["oxidevm_jit_memory_access"];
+  const sideExit = loaded.exports["oxidevm_jit_chain"];
+  if (typeof memoryAccess !== "function" || typeof sideExit !== "function") {
+    throw new VMError("CORE_LOAD_FAILED", "the JIT dispatcher host boundaries are missing");
+  }
+  const bytes = localBytes(readExportedView(loaded, "oxidevm_jit_dispatcher_module"));
   const module = engineJitCall("synchronous-compile", () => new WebAssembly.Module(bytes));
   const exports = engineJitCall("instantiation", () => new WebAssembly.Instance(module, {
     oxidevm: {
       memory: loaded.memory,
       dispatch_table: loaded.jitTable,
       record_dispatch_table: loaded.jitRecordingTable,
+      memory_access: memoryAccess,
+      side_exit: sideExit,
     },
   })).exports;
   const run = exports["run"];
   const record = exports["record"];
   const retirePrefix = exports["retire_prefix"];
-  if (typeof run !== "function" || typeof record !== "function" || typeof retirePrefix !== "function") {
+  const rawStatePublication = exports["raw_state_publication"];
+  const rawExitPath = exports["raw_exit_path"];
+  const coldProbeRead = exports["cold_probe_read"];
+  const coldProbeWrite = exports["cold_probe_write"];
+  if (
+    typeof run !== "function" ||
+    typeof record !== "function" ||
+    typeof retirePrefix !== "function" ||
+    typeof rawStatePublication !== "function" ||
+    typeof rawExitPath !== "function" ||
+    typeof coldProbeRead !== "function" ||
+    typeof coldProbeWrite !== "function"
+  ) {
     throw new VMError("CORE_LOAD_FAILED", "the JIT dispatcher module exports are invalid");
   }
-  loaded.jitDispatchers = { run, record, retirePrefix };
+  loaded.jitDispatchers = {
+    run,
+    record,
+    retirePrefix,
+    rawStatePublication,
+    rawExitPath,
+    coldProbeRead,
+    coldProbeWrite,
+  };
   return loaded.jitDispatchers;
 }
 
@@ -246,7 +274,7 @@ export function selectJitBlockBinding(
       // Recover through the core before validating and registering that binding.
       return false;
     }
-    const moduleBytes = localJitBytes(
+    const moduleBytes = localBytes(
       readExportedView(loaded, "oxidevm_jit_module"),
     );
     if (!retainJitBlockAlias(loaded, block, action, bindingKey, moduleBytes)) {
@@ -315,15 +343,20 @@ export function retainJitBlockAliasEvent(
     moduleMap = reused;
     canonical = true;
   }
+  const instructionCount = jitModuleInstructionCount(moduleMap);
   const first = moduleMap.instructions[0];
-  if (moduleMap.bindingIdentity === undefined || moduleMap.runtimeIdentity === null || first === undefined) {
+  if (
+    moduleMap.bindingIdentity === undefined ||
+    moduleMap.runtimeIdentity === null ||
+    instructionCount === 0
+  ) {
     throw new VMError("VM_FAULT", "JIT alias lacks binding, instruction or runtime identity");
   }
   return retainValidatedJitBlockAlias(loaded, block, {
-    kind: "compile", instructionCount: moduleMap.instructions.length, startRip: first.rip,
+    kind: "compile", instructionCount, startRip: first?.rip ?? 0n,
     cacheKey: event.cacheKey, moduleLength: event.moduleLength,
     artifactCacheKey: event.artifactCacheKey, artifactModuleLength: event.artifactModuleLength,
-    contextLength: JIT_CONTEXT_LENGTH, maximumInstructions: moduleMap.instructions.length,
+    contextLength: JIT_CONTEXT_LENGTH, maximumInstructions: instructionCount,
   }, `${event.cacheKey.toString(16)}:${event.moduleLength}`, moduleMap, canonical);
 }
 
@@ -355,7 +388,7 @@ function retainValidatedJitBlockAlias(
   const moduleMap = { ...decoded, artifactIdentity: { cacheKey: action.artifactCacheKey, moduleLength: action.artifactModuleLength } };
   if (
     moduleMap.tier !== block.tier ||
-    moduleMap.instructions.length !== action.instructionCount
+    jitModuleInstructionCount(moduleMap) !== action.instructionCount
   ) {
     throw new VMError("VM_FAULT", "JIT artifact alias has incompatible executable metadata");
   }

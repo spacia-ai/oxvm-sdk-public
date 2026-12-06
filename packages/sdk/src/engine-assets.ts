@@ -24,8 +24,23 @@ export interface LoadedEngineAssets {
  * module with a network reach starts with.
  */
 export const LAZY_ENGINE_ARTIFACTS: ReadonlySet<string> = new Set(["oxidevm_tls.wasm"]);
+const USERSPACE_ENGINE = "oxidevm_userspace.wasm", SHARED_USERSPACE_ENGINE = "oxidevm_userspace_shared.wasm";
+/** The pinned release's modules, by name as release.json gives it: a schema-5 release has no shared Userspace module. */
+function pinnedArtifacts(): readonly { readonly name: string; readonly mode: string; readonly bytes: number; readonly sha256: string }[] { return engineRelease.artifacts; }
+
 /**
- * Fetches the pinned engine release's modules for `mode` from `base` (the application's `runtime.baseUrl`), together
+ * The build of the Userspace engine this context runs, the only one a Userspace VM downloads: the shared-memory build
+ * (`oxidevm_userspace_shared.wasm`, engine release schema 6), whose memory a JIT translator worker joins, when the
+ * context is cross-origin isolated with `SharedArrayBuffer` and the pinned release has it; otherwise
+ * `oxidevm_userspace.wasm`.
+ */
+export function userspaceEngineName(): string {
+  const isolated = globalThis.crossOriginIsolated && typeof SharedArrayBuffer === "function";
+  return isolated && pinnedArtifacts().some(artifact => artifact.name === SHARED_USERSPACE_ENGINE && artifact.mode === "userspace") ? SHARED_USERSPACE_ENGINE : USERSPACE_ENGINE;
+}
+/**
+ * Fetches the pinned engine release's modules for `mode` from `base` (the application's `runtime.baseUrl`), with one
+ * build of the Userspace engine (`userspaceEngineName`), together
  * with its pinned compliance materials (`retainEngineCompliance`): every file downloads at once and is verified
  * against its pinned size and SHA-256 before any Blob URL exists, so a failed load leaves nothing a worker could
  * execute. A failure is reported in a fixed order, the compliance materials first and then the modules in release
@@ -37,7 +52,8 @@ export async function loadEngineAssets(mode: RuntimeMode, base: string, signal?:
   // The compliance manifest goes first: it is small and names four more files, and a server may answer requests of one
   // priority in the order they arrive, so behind the modules it would wait for all of them.
   const retained = retainEngineCompliance(base, compliance, engineReleaseId, load);
-  const modules = engineRelease.artifacts.filter(artifact => artifact.mode === mode && !LAZY_ENGINE_ARTIFACTS.has(artifact.name)).map(artifact =>
+  const engine = userspaceEngineName(), otherEngine = engine === USERSPACE_ENGINE ? SHARED_USERSPACE_ENGINE : USERSPACE_ENGINE;
+  const modules = pinnedArtifacts().filter(artifact => artifact.mode === mode && artifact.name !== otherEngine && !LAZY_ENGINE_ARTIFACTS.has(artifact.name)).map(artifact =>
     load.fetch(new URL(artifact.name, base), artifact.sha256, artifact.bytes).then(bytes => ({ name: artifact.name, bytes }), (error: unknown) => { throw ofArtifact(error, artifact.name); }));
   load.seal();
   try { await inOrder<unknown>([retained, ...modules]); }
@@ -46,7 +62,7 @@ export async function loadEngineAssets(mode: RuntimeMode, base: string, signal?:
   const urls = new Map(verified.map(({ name, bytes }) => [name, URL.createObjectURL(new Blob([bytes], { type: "application/wasm" }))]));
   const compiled = new Map<string, Promise<WebAssembly.Module>>(), lazy = new Map<string, Promise<Uint8Array<ArrayBuffer>>>();
   const fetchLazy = (name: string, signal: AbortSignal | undefined): Promise<Uint8Array<ArrayBuffer>> => {
-    const artifact = engineRelease.artifacts.find(entry => entry.name === name && entry.mode === mode);
+    const artifact = pinnedArtifacts().find(entry => entry.name === name && entry.mode === mode);
     if (artifact === undefined || !LAZY_ENGINE_ARTIFACTS.has(name)) return Promise.reject(new VMError("CORE_LOAD_FAILED", `SDK release does not contain ${name}`));
     let loading = lazy.get(name);
     if (loading === undefined) {

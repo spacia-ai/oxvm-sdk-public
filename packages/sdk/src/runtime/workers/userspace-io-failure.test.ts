@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { throwIfUserspaceKernelFailed } from "./userspace-io-failure.js";
 import { putSource, record } from "./userspace-registration-failure.fixtures.js";
 import { VMError } from "../errors.js";
@@ -47,5 +47,27 @@ describe("canonical kernel I/O failure bridge", () => {
       { ...runtime.instance.exports, oxidevm_userspace_kernel_failure_len: () => 255 },
       { ...runtime.instance.exports, oxidevm_userspace_kernel_failure_read: () => 2 },
     ]) expect(failure(() => throwIfUserspaceKernelFailed({ memory, instance: { exports } })).code).toBe("PROTOCOL_ERROR");
+  });
+
+  it("decodes a failure record from a shared engine memory, whose views a browser's TextDecoder refuses", () => {
+    const memory = new WebAssembly.Memory({ initial: 1, maximum: 1, shared: true });
+    new Uint8Array(memory.buffer, 32, 256).set(record());
+    const runtime = { memory, instance: { exports: {
+      oxidevm_userspace_kernel_failure_read: () => 0,
+      oxidevm_userspace_kernel_failure_ptr: () => 32,
+      oxidevm_userspace_kernel_failure_len: () => 256,
+    } } };
+    // Node decodes a shared view; browsers throw this TypeError. The record's decoders read ASCII magics only.
+    const spy = vi.spyOn(TextDecoder.prototype, "decode").mockImplementation(input => {
+      if (input === undefined) return "";
+      const bytes = ArrayBuffer.isView(input) ? new Uint8Array(input.buffer, input.byteOffset, input.byteLength) : new Uint8Array(input);
+      if (bytes.buffer instanceof SharedArrayBuffer) throw new TypeError("The provided ArrayBufferView value must not be shared.");
+      return String.fromCharCode(...bytes);
+    });
+    try {
+      const error = failure(() => throwIfUserspaceKernelFailed(runtime));
+      expect(error.code).toBe("VM_FAULT");
+      expect(error.detail).toMatchObject({ reason: "io-registration-failure", phase: "mutex", cause: "not-owner", errno: 5 });
+    } finally { spy.mockRestore(); }
   });
 });

@@ -28,7 +28,8 @@ export function decodeNativeUtilitySuite(value: unknown): NativeUtilitySuite {
 export function nativeUtilitiesOf(value: unknown): NativeUtilitySuite | undefined {
   const release = record(value, "engine release");
   if (release["schemaVersion"] === 4 && release["nativeUtilities"] === undefined) return undefined;
-  if (release["schemaVersion"] !== 5) throw protocolError("Unsupported native utility release schema");
+  // Schema 6 adds a module to schema 5 and keeps its native utility record.
+  if (release["schemaVersion"] !== 5 && release["schemaVersion"] !== 6) throw protocolError("Unsupported native utility release schema");
   return decodeNativeUtilitySuite(release["nativeUtilities"]);
 }
 

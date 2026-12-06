@@ -18,7 +18,7 @@ it("pins an engine built for exactly this SDK's ABI identities", () => {
   expect(engineRelease.identities).toEqual({ coreApi: CORE_API_VERSION, jitAbi: JIT_API_VERSION, userspaceApi: USERSPACE_API_VERSION, netstackApi: NETSTACK_API_VERSION, tlsApi: TLS_API_VERSION });
 });
 
-it("records no download location, the CDN directory of release <id>, or its seven release assets", () => {
+it("records no download location, the CDN directory of release <id>, or one release asset per file of the release", () => {
   const download = decodeEngineDownload(engineDownload, engineReleaseId);
   if (download?.kind === "cdn") expect(download.baseUrl.endsWith(`/engine/${engineReleaseId}/`)).toBe(true);
   if (download?.kind === "github-release-assets") expect(Object.keys(download.assets).sort()).toEqual(["LICENSE", ...engineRelease.artifacts.map(artifact => artifact.name), "release.json"].sort());

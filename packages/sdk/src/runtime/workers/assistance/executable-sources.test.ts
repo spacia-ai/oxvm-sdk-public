@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { ExecutableSources } from "./executable-sources.ts";
+import { DEFERRED_MAP_CHARACTERS, ExecutableSources } from "./executable-sources.ts";
 import { SourceMap } from "./node-source-map.ts";
 
 function failure(run: () => unknown): unknown { try { run(); } catch (error) { return error; } throw new Error("Expected failure"); }
@@ -170,4 +170,24 @@ it("does not count a program's own source map again each time the same file is r
   expect(sources.findSourceMap("/app/three.js")).toBeUndefined();
   const kept = url(sources.emitScript("z".repeat(size), "/kept.cjs", "commonjs"));
   expect([sources.find(kept, 3, 1)?.path, sources.findSourceMap("/app/four.js") !== undefined]).toEqual(["/kept.cjs", true]);
+});
+
+it("keeps a large map as text and decodes it only when a frame in its body is mapped", () => {
+  const sources = new ExecutableSources();
+  // Pad with names: valid, and long enough to be deferred.
+  const map = JSON.stringify({ version: 3, sources: ["/bundle.js"], names: Array.from({ length: DEFERRED_MAP_CHARACTERS / 4 }, (_, index) => `n${String(index)}`), mappings: ";AAAA;AACA" });
+  expect(map.length).toBeGreaterThanOrEqual(DEFERRED_MAP_CHARACTERS);
+  const body = sources.emit({ code: "a;\nb;\nthrow 1;", map }, "/bundle.js", "module-registration");
+  expect(body).not.toContain("sourceMappingURL");
+  const url = "oxidevm:compiled/1/%2Fbundle.js";
+  // Line 4 of the body is the map's line 1 after Function's two wrapper lines.
+  expect(sources.find(url, 4, 1)?.origin).toMatchObject({ originalSource: "/bundle.js", originalLine: 0 });
+  expect(sources.find(url, 5, 1)?.origin).toMatchObject({ originalLine: 1 });
+});
+
+it("maps no frame of a large map that does not decode, instead of failing the load", () => {
+  const sources = new ExecutableSources();
+  const broken = `{${" ".repeat(DEFERRED_MAP_CHARACTERS)}`;
+  expect(() => sources.emit({ code: "throw 1;", map: broken }, "/broken.js", "commonjs")).not.toThrow();
+  expect(sources.find("oxidevm:compiled/1/%2Fbroken.js", 3, 1)).toEqual({ path: "/broken.js", role: "commonjs", origin: {} });
 });

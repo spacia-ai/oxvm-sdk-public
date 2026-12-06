@@ -170,7 +170,12 @@ export class WireWriter {
     while (rest >= 128n) { this.#byte(Number(rest & 127n) | 0x80); rest >>= 7n; }
     this.#byte(Number(rest));
   }
-  double(value: number): void { const at = this.#reserve(8); new DataView(this.#bytes.buffer).setFloat64(at, value, true); }
+  double(value: number): void {
+    const at = this.#reserve(8), view = new DataView(this.#bytes.buffer);
+    // Node 24 writes every NaN as the quiet NaN 0x7ff8000000000000. A newer engine can hand over a NaN with other
+    // payload bits (V8 marks the one that stands for `undefined`), which `setFloat64` would copy out.
+    if (Number.isNaN(value)) { view.setUint32(at, 0, true); view.setUint32(at + 4, 0x7ff8_0000, true); } else view.setFloat64(at, value, true);
+  }
   raw(bytes: Uint8Array): void { const at = this.#reserve(bytes.length); this.#bytes.set(bytes, at); }
 
   #string(text: string): void {

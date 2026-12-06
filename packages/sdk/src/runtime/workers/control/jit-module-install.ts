@@ -184,8 +184,14 @@ function installJitModuleMember(
     prepared.entry.instructionCount,
     prepared.moduleLength,
   );
-  for (const operation of moduleMap.operations) {
-    worker[`${operation.disposition}IrOperations`] += 1;
+  if (moduleMap.operationCounts !== undefined) {
+    worker.emittedIrOperations += moduleMap.operationCounts.emitted;
+    worker.foldedIrOperations += moduleMap.operationCounts.folded;
+    worker.elidedIrOperations += moduleMap.operationCounts.elided;
+  } else {
+    for (const operation of moduleMap.operations) {
+      worker[`${operation.disposition}IrOperations`] += 1;
+    }
   }
   worker.initialStateMask |= moduleMap.plan.initialStateMask;
   worker.dirtyStateMask |= moduleMap.plan.dirtyStateMask;
@@ -334,12 +340,17 @@ export function jitImports(loaded: Core): WebAssembly.Imports {
       "compiled JIT boundary is missing",
     );
   }
+  const dispatchers = jitDispatchers(loaded);
   return {
     oxidevm: {
       memory: loaded.memory,
       memory_access: memoryAccess,
       floating_point: floatingPoint,
-      retirement_prefix: jitDispatchers(loaded).retirePrefix,
+      raw_state_publication: dispatchers.rawStatePublication,
+      raw_exit_path: dispatchers.rawExitPath,
+      cold_probe_read: dispatchers.coldProbeRead,
+      cold_probe_write: dispatchers.coldProbeWrite,
+      retirement_prefix: dispatchers.retirePrefix,
       invalidate_page: invalidatePage,
       timestamp_counter: timestampCounter,
       stack_frame: stackFrame,

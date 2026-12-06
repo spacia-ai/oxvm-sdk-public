@@ -100,6 +100,7 @@ import { Stats } from "./node-stats.ts";
 import { NEXT_COMPILER_BUILTIN, NEXT_COMPILER_DIRECTORY, nextCompilerEnvironment, verifyNextCompilerFacade, type NextCompilerBindings } from "./next-compiler.js";
 import { createInputStream, createOutputStream, createNodeStreamModule, EventEmitter, sendBufferedOutput } from "./node-streams.ts";
 import { createLocalModuleLoader } from "./module-loader.js";
+import type { ModuleTransforms } from "./transform-cache.js";
 import { observeRefusals } from "../../errors.js";
 import { lateFailureOf, lateFailureReporter, type LateFailure, type TrialFailure } from "../../js-process/late-failure.js";
 import { probeAddon } from "./trial-load.js";
@@ -134,6 +135,8 @@ export interface ProcessRuntime {
   /** Linux's UDP sockets for `node:dgram`; a process without them has no datagram sockets. */
   readonly dgramSockets?: DgramSockets;
   readonly compiler: AssistanceCompiler;
+  /** Lowered ES modules of earlier runs of this program, and where new ones go (transform-cache.ts). */
+  readonly transforms?: ModuleTransforms;
   readonly systemSource: string;
   readonly httpParser: WebAssembly.Module;
   readonly metadata: {
@@ -390,7 +393,7 @@ export async function runLocalProcess(start: LocalProcessStart, io: ProcessRunti
     };
     const realExports = (runtime.socketRuntime?.runtime ?? "node") === "bun" ? BUN_BUILTIN_EXPORTS : NODE_BUILTIN_EXPORTS;
     touched = guardMissingExports(builtins, realExports);
-    const loader: ReturnType<typeof createLocalModuleLoader> = createLocalModuleLoader(compiler, systemSource, modules, builtins, directory.cwd, { realExports, readSource: path => String(files.readFileSync(path, "utf8")), process: { get env() { return process.env; }, execPath, get argv() { return process.argv; }, emitWarning: (message, type) => { process.emitWarning(message, type); } }, onNextMemoryException: path => writeConsole("stderr", [
+    const loader: ReturnType<typeof createLocalModuleLoader> = createLocalModuleLoader(compiler, systemSource, modules, builtins, directory.cwd, { realExports, ...(runtime.transforms === undefined ? {} : { transforms: runtime.transforms }), readSource: path => String(files.readFileSync(path, "utf8")), process: { get env() { return process.env; }, execPath, get argv() { return process.argv; }, emitWarning: (message, type) => { process.emitWarning(message, type); } }, onNextMemoryException: path => writeConsole("stderr", [
       `[oxidevm experimental ${NEXT_MEMORY_EXCEPTION}] Applied to ${path}; memory tracing, automatic heap overrides and proactive heap-threshold restart are unavailable. Dependency generation: ${start.dependencies?.generation ?? "none"}.`,
     ]) });
     builtinModule = id => loader.require(id);

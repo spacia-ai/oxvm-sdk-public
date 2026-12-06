@@ -1,9 +1,11 @@
 import type { LicenseRejection, LicenseStatus } from "./contracts.js";
 import { VMError } from "./runtime/errors.js";
+import { createSharedEngineMemory, importsSharedMemory, initializeFirstSharedInstance } from "./runtime/workers/userspace-shared-engine.js";
 
 // License admission (ADR 0021). The engine decides: this module stages the input for the engine's
 // `oxidevm_license_admit` export and decodes its record. It instantiates the already verified
-// engine module once with imports that refuse to run, because admission never calls the host.
+// engine module once with imports that refuse to run, because admission never calls the host. The
+// shared Userspace build imports its memory, so admission gives it one of its own, which nothing else joins.
 
 const STATUS_OK = 0;
 const RECORD_VERSION = 2;
@@ -87,12 +89,15 @@ export function decodeAdmissionRecord(record: Uint8Array): LicenseStatus {
 /** Runs the engine's admission on its verified module: its bytes, or the Blob URL that holds them. */
 export async function admitLicense(module: BufferSource | string | WebAssembly.Module, input: AdmissionInput): Promise<LicenseStatus> {
   const compiled = module instanceof WebAssembly.Module ? module : await WebAssembly.compile(typeof module === "string" ? await (await fetch(module)).arrayBuffer() : module);
+  const sharedMemory = importsSharedMemory(compiled) ? createSharedEngineMemory(compiled) : undefined;
   const imports: Record<string, Record<string, WebAssembly.ImportValue>> = {};
   for (const entry of WebAssembly.Module.imports(compiled)) {
+    if (sharedMemory !== undefined && entry.kind === "memory" && entry.module === "env" && entry.name === "memory") { (imports[entry.module] ??= {})[entry.name] = sharedMemory; continue; }
     if (entry.kind !== "function") throw new VMError("CORE_LOAD_FAILED", "the engine module imports more than functions");
     (imports[entry.module] ??= {})[entry.name] = () => { throw new Error("license admission must not call the host"); };
   }
   const instance = await WebAssembly.instantiate(compiled, imports);
+  if (sharedMemory !== undefined) initializeFirstSharedInstance(instance, sharedMemory);
   const call = (name: string, ...args: (number | bigint)[]): number => {
     const value: unknown = instance.exports[name];
     if (typeof value !== "function") throw new VMError("CORE_LOAD_FAILED", `the engine has no ${name}`);

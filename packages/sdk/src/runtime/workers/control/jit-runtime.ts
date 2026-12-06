@@ -24,6 +24,7 @@ import {
   type JitBlock,
   assertStatus,
   callNumber,
+  localBytes,
   memorySlice,
   readExportedView,
   readRecord,
@@ -44,7 +45,6 @@ import {
 import {
   jitCompletionFailures,
   jitTraceExit,
-  localJitBytes,
   synchronizeJitDispatchGeneration,
   TraceRecordingCadence,
   validatePreparedJitModuleLength,
@@ -53,6 +53,7 @@ import {
 } from "./jit-runtime-helpers.js";
 import { drainJitProfileSamples } from "./jit-profile-samples.js";
 import { drainJitAliasBindings } from "./jit-aliases.js";
+import { installTranslatedJitModule, JitTranslatedInstall } from "./jit-translated-install.js";
 import { JitDeferredInstall } from "./jit-deferred-install.js";
 import {
   type JitDegradation,
@@ -109,6 +110,7 @@ export class JitRuntime {
   private timingSamples = 0;
 
   readonly #install: JitDeferredInstall;
+  readonly #translated: JitTranslatedInstall;
   readonly #onDegraded: ((degradation: JitDegradation) => void) | undefined;
 
   /** `onDegraded` hears the JIT leave `active` after a compile or instantiation failure, once
@@ -118,8 +120,10 @@ export class JitRuntime {
     private readonly aotRuntime?: SystemAotRuntime,
     install: JitDeferredInstall = new JitDeferredInstall(),
     onDegraded?: (degradation: JitDegradation) => void,
+    translated: JitTranslatedInstall = new JitTranslatedInstall(),
   ) {
     this.#install = install;
+    this.#translated = translated;
     this.#onDegraded = onDegraded;
   }
 
@@ -134,12 +138,19 @@ export class JitRuntime {
     this.recordingCadence.reset();
     this.invalidate();
     this.#install.dispose();
+    this.#translated.dispose();
     return Promise.resolve();
   }
 
   /** The machine or its JIT state is being replaced: compiles in flight are abandoned. */
   invalidate(): void {
     this.#install.invalidate();
+    this.#translated.invalidate();
+  }
+
+  /** Starts the JIT translator on a shared engine memory (`jit-translated-install.ts`). */
+  startTranslator(module: WebAssembly.Module, memory: WebAssembly.Memory): void {
+    this.#translated.start(module, memory);
   }
 
   /** Selects how Tier-1 modules are installed (diagnostic A/B switch). */
@@ -151,7 +162,7 @@ export class JitRuntime {
    * or, without a shared ready counter, modules are compiling and the slice has run a while.
    * Counts each such early end. */
   yieldForCompiledModule(loaded: Core, sliceMilliseconds: number): boolean {
-    if (!this.#install.shouldYield(sliceMilliseconds)) return false;
+    if (!this.#install.shouldYield(sliceMilliseconds) && !this.#translated.shouldYield()) return false;
     loaded.traceProfile.worker.backgroundCompile.earlyYields += 1;
     return true;
   }
@@ -210,6 +221,7 @@ export class JitRuntime {
     }
     this.#install.record(loaded);
     if (this.#install.hasWork()) this.#reportDegradation(this.#install.settle(loaded));
+    if (this.#translated.hasWork()) this.#reportDegradation(this.#translated.settle(loaded));
     const before =
       systemTraceEnabled(loaded) ? systemTraceCpu(loaded) : undefined;
     const prepareStartedAt = this.startTiming(loaded);
@@ -532,7 +544,7 @@ export class JitRuntime {
     let prepared: PreparedJitModule;
     let moduleBytes: Uint8Array<ArrayBuffer>;
     try {
-      moduleBytes = localJitBytes(readExportedView(loaded, "oxidevm_jit_module"));
+      moduleBytes = localBytes(readExportedView(loaded, "oxidevm_jit_module"));
       if (moduleBytes.byteLength !== moduleLength) {
         throw new VMError(
           "VM_FAULT",
@@ -559,7 +571,10 @@ export class JitRuntime {
     // A Compile miss hands its module to the compiler worker; the guest interprets the site
     // until the compiled module is installed between transactions. The deferred install owns
     // the reservation from here; a join leaves it to the compile already in flight.
-    const deferral = (action.kind === "compile" || !systemBooted && prepared.entry.tier === "tier2") && this.#install.active
+    // A translator compiled this site's module already: it is installed in this transaction.
+    const translated = action.kind === "compile" ? this.#translated.take(artifactKey) : undefined;
+    const deferral = translated === undefined
+      && (action.kind === "compile" || !systemBooted && prepared.entry.tier === "tier2") && this.#install.active
       ? this.#install.defer(loaded, prepared, moduleBytes)
       : "refused";
     if (deferral !== "refused") {
@@ -578,10 +593,15 @@ export class JitRuntime {
     try {
       abortIfCanceled(requestId);
       const compileStarted = this.startArtifactTiming();
-      const compiledModule = compileJitModule(moduleBytes);
-      compileMilliseconds = this.elapsed(compileStarted);
-      abortIfCanceled(requestId);
-      block = installCompiledJitModule(loaded, prepared, compiledModule, compileMilliseconds);
+      if (translated !== undefined) {
+        compileMilliseconds = translated.batch.compileMilliseconds / translated.batch.members;
+        block = installTranslatedJitModule(loaded, prepared, translated);
+      } else {
+        const compiledModule = compileJitModule(moduleBytes);
+        compileMilliseconds = this.elapsed(compileStarted);
+        abortIfCanceled(requestId);
+        block = installCompiledJitModule(loaded, prepared, compiledModule, compileMilliseconds);
+      }
     } catch (error) {
       if (error instanceof VMError && error.code === "ABORTED") {
         throw error;
@@ -609,7 +629,7 @@ export class JitRuntime {
     } finally {
       loaded.jitCode.releaseReservation(prepared.codeBytes);
     }
-    loaded.traceProfile.worker.synchronousCompiles += 1;
+    if (translated === undefined) loaded.traceProfile.worker.synchronousCompiles += 1;
     recordCompileLatency(loaded.runtimeStats, compileMilliseconds);
     loaded.traceProfile.worker.compileMilliseconds += compileMilliseconds;
     return this.executePreparedJitBlock(

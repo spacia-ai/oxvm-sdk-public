@@ -4,7 +4,8 @@
 //
 // usage: pnpm engine:pin <release-dir> [--local-only] [--allow-dirty]
 //
-// <release-dir> holds release.json, LICENSE and the five modules, plus the assets.json that the
+// <release-dir> holds release.json, LICENSE and the modules release.json lists (five, or six in a
+// schema-6 release, which adds the shared Userspace module), plus the assets.json that the
 // engine's `pnpm engine:publish` writes after uploading them. --local-only pins a release that has
 // not been published: the SDK then records no download location and only --engine-dir,
 // OXIDEVM_ENGINE_DIR or the engine cache can supply it. A release built from an engine checkout

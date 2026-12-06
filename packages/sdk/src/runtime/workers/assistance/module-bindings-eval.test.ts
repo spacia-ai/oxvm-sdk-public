@@ -59,3 +59,14 @@ it("exports only what an exported declaration binds in the module scope", async 
   const copy = { ...namespace };
   expect(copy["left"]).toBe(1); expect(copy["renamed"]).toBe(2); expect(copy["head"]).toBe(3);
 });
+
+it.each([
+  ["await Promise.resolve(1); export const x = 1;", true],
+  ["for await (const v of []) {} export {};", true],
+  ["export default await Promise.resolve(2);", true],
+  ["export async function f() { return await 1; }", false],
+  ["export const g = async () => { for await (const v of []) {} };", false],
+  ["export class C { static async m() { await 1; } }", false],
+])("finds top-level await only outside every function: %s", (source, expected) => {
+  expect(lowerModuleBindings(source, "/m.js").topLevelAwait).toBe(expected);
+});

@@ -9,7 +9,7 @@ import { callUserspaceU32 as call, callUserspaceU64 } from "./userspace-exports.
 import { RUN_ACTIONS_PER_SLICE, runJitTurn, runUserspaceSlice, type UserspaceSlicePorts } from "./userspace-run-loop.js";
 import * as ioFailure from "./userspace-io-failure.js";
 import { RUN_SLICE_MILLISECONDS } from "./userspace-run-slices.js";
-import type { UserspaceAttentionChannel } from "../protocol/userspace-slices.js";
+import { decodeUserspaceSliceProfile, type UserspaceAttentionChannel } from "../protocol/userspace-slices.js";
 import { instantiateRuntime } from "./userspace-runtime.js";
 import { mountTestRuntime, spawnRing, traceRingElf, type TestRuntime } from "./userspace-tier2.test-support.js";
 import { newRuntimeState, type RuntimeState } from "./userspace-worker-state.js";
@@ -98,10 +98,27 @@ function slicePorts(attention: HostAttention<UserspaceAttentionChannel>, onActio
     runUserspaceSlice(active, ports);
     return clock.action;
   };
-  return { clock, calls, slice };
+  return { clock, calls, ports, slice };
 }
 
 describe("Userspace run slices with host attention", () => {
+  it("reports settled slice counts while servicing a process exit", async () => {
+    const active = await cpuLoop();
+    const attention = new HostAttention<UserspaceAttentionChannel>(), control = counter();
+    attention.watch("control", control);
+    const { ports, slice } = slicePorts(attention, action => {
+      if (action === 7) postCounted(control, () => undefined);
+    });
+    const service = vi.spyOn(ports, "servicePendingWork").mockImplementation(runtime => {
+      expect(decodeUserspaceSliceProfile(runtime.slices, runtime).hostAttention.control).toBe(0);
+      expect(runtime.workerRunTurns).toBe(0);
+    });
+    expect(slice(active)).toBe(7);
+    expect(service).toHaveBeenCalledOnce();
+    expect(decodeUserspaceSliceProfile(active.slices, active).hostAttention.control).toBe(1);
+    expect(active.workerRunTurns).toBe(1);
+  });
+
   it("ends a guest CPU loop's slice at the first action boundary after a counted host message", async () => {
     const active = await cpuLoop();
     const attention = new HostAttention<UserspaceAttentionChannel>(), control = counter();
