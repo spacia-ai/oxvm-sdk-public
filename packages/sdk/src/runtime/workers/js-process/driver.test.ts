@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { decodeJSIdentity } from "../../js-process/codec.js";
+import { decodeJSIdentity, NATIVE_BROKER_PROCESS_VERSION } from "../../js-process/codec.js";
 import { JsProcessWorkers, TRIAL_DEADLINES } from "./driver.js";
 import { record } from "../../decode.js";
 import { JS_PROCESS_PROTOCOL_VERSION, jsMailboxAttention, Writer } from "../../js-process/codec.js";
@@ -233,6 +233,9 @@ it("holds host attention for a same-origin worker's posted request until the dri
 });
 
 const NATIVE_PROGRAM = { kind: "native-node", entry: "/workspace/swc/build.cjs", source: { kind: "file" }, input: 3, output: 4, context: { kind: "main" }, profile: { runtime: "node", executable: "/usr/bin/node", runtimeSHA256: "af89883ff1f2dbe825aa7fd55004276e752da3c84391f2709692759bbb61a7ab", identity: "node24-bun1-v1", roots: [{ kind: "dependencies", path: "/workspace/swc/node_modules" }], basis: "no-addons", dependencyGeneration: 11n, artifacts: [], moduleSearchPaths: [], requiredCapabilities: 0, bridgeVersion: 16, operationSet: 0, sharedBufferBudget: 134217728, runtimeBuild: null } } as const;
+const TRANSFORM_ENTRY = { key: "c".repeat(64), module: {
+  shape: { imports: [], exports: [], forwards: [], stars: [], dependencies: [], runtimeName: "r", factoryName: "f", topLevelAwait: false },
+  registration: { code: "System.register([], function () {})", map: "{}" }, implementation: { code: "function f() {}", map: "{}" } } };
 
 it("holds host attention for a native process's request from its broker's notice until the driver receives it", async () => {
   vi.stubGlobal("crossOriginIsolated", true);
@@ -271,6 +274,26 @@ it("holds host attention for a native process's request from its broker's notice
   expect(attention.size).toBe(0);
   driver.dispose();
   expect(noticesTerminated).toBe(1);
+});
+
+it.each([[undefined, []], [[TRANSFORM_ENTRY], [TRANSFORM_ENTRY]]])("starts a native process with its stored lowered modules (%j) and keeps what it reports", async (stored, sent) => {
+  vi.stubGlobal("crossOriginIsolated", true);
+  const broker = new MessageChannel(), native = runtime(), kept: unknown[] = [];
+  const startNotices = () => ({ postMessage: () => {}, terminate: () => {}, addEventListener: () => {} });
+  const transforms = { load: vi.fn(() => Promise.resolve(stored)), keep: vi.fn((program: unknown, batch: unknown) => { kept.push({ program, batch }); }) };
+  const driver = new JsProcessWorkers({ runtime: native, nativeExecution: broker.port1, startNotices, transforms, active: () => true, wake: () => {} });
+  const spawn = new Promise<MessagePort>(accept => { broker.port2.onmessage = (event: MessageEvent<unknown>) => { const port = record(event.data, "spawn")["port"]; if (port instanceof MessagePort) accept(port); }; broker.port2.start(); });
+  const running = driver.run({ ...request, cwd: "/workspace/swc", program: NATIVE_PROGRAM }, new AbortController().signal);
+  const connection = await spawn;
+  const start = await new Promise<Readonly<Record<string, unknown>>>(accept => { connection.onmessage = (event: MessageEvent<unknown>) => { accept(record(event.data, "start")); }; connection.start(); });
+  try {
+    // The first run gets an empty list: without one the process would not report what it lowers.
+    expect(record(start["value"], "native start")["transforms"]).toEqual(sent);
+    expect(transforms.load).toHaveBeenCalledWith(NATIVE_PROGRAM);
+    connection.postMessage({ version: NATIVE_BROKER_PROCESS_VERSION, type: "message", value: { version: JS_PROCESS_PROTOCOL_VERSION, type: "transform-cache", entries: [TRANSFORM_ENTRY], used: [TRANSFORM_ENTRY.key] } });
+    await vi.waitFor(() => expect(kept).toEqual([{ program: NATIVE_PROGRAM, batch: { entries: [TRANSFORM_ENTRY], used: [TRANSFORM_ENTRY.key] } }]));
+  } finally { native.retire(); driver.reconcile(); await running; connection.close(); broker.port2.close(); }
+  driver.dispose();
 });
 
 it("reports a classified failure to Rust, remembers it and explains the next run in one sentence", async () => {

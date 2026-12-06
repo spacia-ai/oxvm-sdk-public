@@ -20,6 +20,8 @@ import { UserspaceRuntimeProbes } from "./userspace-runtime-probes.js";
 import { runRuntimeProbeProcess } from "./userspace-runtime-probe-process.js";
 import { callUserspaceRecord } from "./userspace-record.js";
 import { accelerationKnowledgeNamespace } from "./acceleration-knowledge.js";
+import { TransformStore } from "./transform-store.js";
+import { compileFetchedModule } from "./wasm-streaming.js";
 import { engineReleaseId } from "../../engine.generated.js";
 import { sdkVersion } from "../../sdk-version.js";
 import { UserspaceRangedReads } from "./userspace-ranged-reads.js";
@@ -138,6 +140,7 @@ let moduleFrame: MessagePort | undefined;
 let nativeOperationSet = 0;
 /** ADR 0026: remembered fast-path failures, imported before every acceleration enable. */
 let accelerationKnowledge: UserspaceAccelerationKnowledge | undefined;
+let transformStore: TransformStore | undefined;
 let executionTiming: ExecutionTimingMode = { kind: "disabled" };
 let jitInstall: SystemJitInstallMode = DEFAULT_JIT_INSTALL_MODE;
 let storage: UserspaceStorageClient | undefined;
@@ -275,6 +278,9 @@ async function handle(request: UserspaceRequest): Promise<unknown> {
           error => { console.warn("oxidevm: acceleration knowledge", { code: error.code, message: error.message }); });
         await accelerationKnowledge.load();
       }
+      // Lowered ES modules of fast-path programs, kept per workspace (transform-store.ts).
+      transformStore = nativeExecutionPort === undefined || storage === undefined ? undefined
+        : new TransformStore(storage, `${engineReleaseId}-${sdkVersion}`, error => { console.warn("oxidevm: transform cache", { code: error instanceof VMError ? error.code : "STORAGE_ERROR" }); });
       return undefined;
     case "attach-process": {
       const saved = attachments.adopt(request.attachmentKey);
@@ -517,7 +523,7 @@ async function initialize(source: string, compiled?: WebAssembly.Module): Promis
   if (compiled === undefined) {
     const response = await fetch(source);
     if (!response.ok) throw new VMError("CORE_LOAD_FAILED", "Userspace Wasm fetch failed");
-    module = await WebAssembly.compile(await response.arrayBuffer());
+    module = await compileFetchedModule(response);
   } else module = compiled;
   wasmUrl = source;
 }
@@ -674,6 +680,7 @@ function bindRuntimeServices(runtime: RuntimeState, previous?: RuntimeState, ori
     moduleFrame: () => moduleFrame,
     attention: { watch: counter => hostAttention.watch("js-process", counter) },
     knowledge: { remember: (notice, failure) => { void accelerationKnowledge?.remember(notice, failure); } },
+    ...(transformStore === undefined ? {} : { transforms: transformStore }),
     active: () => runtimeState === runtime && !disposing,
     wake: outputPid => {
       // A module can publish output before the next guest slice.

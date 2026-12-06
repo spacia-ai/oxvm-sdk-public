@@ -16,6 +16,61 @@ it("schema 5 binds its native utility suite without changing legacy release deco
   expect(decodeEngineRelease(release.releaseJson)).toEqual(release.manifest);
   expect(() => decodeEngineRelease(new TextEncoder().encode(`${JSON.stringify({ ...manifest, nativeUtilities: undefined }, null, 2)}\n`))).toThrow();
 });
+
+describe("schema 6", () => {
+  const six = syntheticEngineRelease(0, undefined, 6);
+  const urls = (names: Iterable<string>) => Object.fromEntries(["release.json", "LICENSE", ...names].map((name, index) => [name, `https://api.github.com/repos/spacia-ai/oxidevm-sdk/releases/assets/${String(index + 200)}`]));
+  const encode = (manifest: unknown) => new TextEncoder().encode(`${JSON.stringify(manifest, null, 2)}\n`);
+  const shared = "oxidevm_userspace_shared.wasm";
+
+  it("lists the shared Userspace module as its sixth module, after the five of schema 5", () => {
+    const manifest = decodeEngineRelease(six.releaseJson);
+    expect(manifest).toEqual(six.manifest);
+    expect(manifest.artifacts.map(artifact => artifact.name)).toEqual(["oxidevm_core.wasm", "oxidevm_core_shared.wasm", "oxidevm_netstack.wasm", "oxidevm_userspace.wasm", "oxidevm_tls.wasm", shared]);
+    expect(manifest.artifacts.at(-1)).toMatchObject({ name: shared, mode: "userspace" });
+  });
+
+  it("refuses schema 6 without the shared module, with it out of place or for another mode, and without its native utilities", () => {
+    const { artifacts } = six.manifest, last = artifacts.at(-1);
+    if (last === undefined) throw new Error("synthetic release has no modules");
+    for (const manifest of [
+      { ...six.manifest, artifacts: artifacts.slice(0, 5) },
+      { ...six.manifest, artifacts: [last, ...artifacts.slice(0, 5)] },
+      { ...six.manifest, artifacts: [...artifacts.slice(0, 5), { ...last, mode: "system" }] },
+      { ...six.manifest, artifacts: [...artifacts, last] },
+      { schemaVersion: 6, engineSource: six.manifest.engineSource, identities: six.manifest.identities, artifacts },
+      { ...six.manifest, schemaVersion: 7 },
+    ]) expect(thrown(() => decodeEngineRelease(encode(manifest)))).toMatchObject({ code: "CORE_LOAD_FAILED" });
+  });
+
+  it("keeps schemas 4 and 5 at five modules: neither may list the shared module", () => {
+    const five = { schemaVersion: 5, engineSource: six.manifest.engineSource, identities: six.manifest.identities, nativeUtilities: six.manifest.nativeUtilities, artifacts: six.manifest.artifacts.slice(0, 5) };
+    expect(decodeEngineRelease(encode(five))).toEqual(five);
+    expect(thrown(() => decodeEngineRelease(encode({ ...five, artifacts: six.manifest.artifacts })))).toMatchObject({ code: "CORE_LOAD_FAILED" });
+    expect(thrown(() => decodeEngineRelease(encode({ ...release.manifest, artifacts: six.manifest.artifacts })))).toMatchObject({ code: "CORE_LOAD_FAILED" });
+  });
+
+  it("holds a download location to the files of its release: eight for schema 6, seven before it", () => {
+    const eight = decodeEngineAssetUrls(urls(six.modules.keys())), seven = decodeEngineAssetUrls(urls(release.modules.keys()));
+    expect(Object.keys(eight)).toHaveLength(8); expect(Object.keys(seven)).toHaveLength(7);
+    const download = (id: string, assets: typeof eight) => ({ kind: "github-release-assets" as const, release: `engine-${id}`, assets });
+    expect(pinEngineRelease(six.releaseJson, six.licenseIdentity, download(six.id, eight)).download).toEqual(download(six.id, eight));
+    expect(thrown(() => pinEngineRelease(six.releaseJson, six.licenseIdentity, download(six.id, seven)))).toMatchObject({ code: "CORE_LOAD_FAILED" });
+    expect(thrown(() => pinEngineRelease(release.releaseJson, release.licenseIdentity, download(release.id, eight)))).toMatchObject({ code: "CORE_LOAD_FAILED" });
+    expect(thrown(() => decodeEngineAssetUrls({ ...urls(six.modules.keys()), [shared]: "https://example.com/shared.wasm" }))).toMatchObject({ code: "CORE_LOAD_FAILED" });
+  });
+
+  it("verifies, stages and refuses a schema-6 directory by all six modules", async () => {
+    const pin = pinEngineRelease(six.releaseJson, six.licenseIdentity, null);
+    const source = join(root, "six"); await writeSyntheticRelease(source, six);
+    await expect(copyEngineRelease(source, join(root, "staged-six"), pin)).resolves.toBe(8);
+    expect((await readdir(join(root, "staged-six"))).sort()).toEqual(["LICENSE", "release.json", ...six.modules.keys()].sort());
+    await rm(join(source, shared));
+    const failure = resolveEngineDirectory({ engineDir: source }, pin);
+    await expect(failure).rejects.toMatchObject({ code: "CORE_LOAD_FAILED" });
+    await expect(failure).rejects.toThrow(shared);
+  });
+});
 const localOnly = pinEngineRelease(release.releaseJson, release.licenseIdentity, null);
 const assetUrls = Object.fromEntries(["release.json", "LICENSE", ...release.modules.keys()].map((name, index) => [name, `https://api.github.com/repos/spacia-ai/oxidevm-sdk/releases/assets/${String(index + 100)}`]));
 const downloadable = pinEngineRelease(release.releaseJson, release.licenseIdentity, decodeEngineDownload({ kind: "github-release-assets", release: `engine-${release.id}`, assets: assetUrls }, release.id));

@@ -89,7 +89,7 @@ from the verified CDN release, `--engine-dir <release>`, `OXVM_ENGINE_DIR`,
 or the local engine cache (`~/.cache/oxvm/engine/<release id>`). Authenticated
 custom release channels are also supported. Its `release.json` must hash to the pinned release ID, and
 each module and the engine `LICENSE` must match their pinned size and SHA-256, before
-all six files are staged, world-readable, under `runtime/`; the engine keeps its own
+the release's files (`release.json`, the `LICENSE` and every module it lists) are staged, world-readable, under `runtime/`; the engine keeps its own
 license terms. `oxvm.lock.json` records versions, descriptor, digests,
 author anchor and layout. Relocating `runtime.baseUrl` cannot change the expected
 engine bytes: the browser verifies every module again before any worker runs it.

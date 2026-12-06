@@ -476,8 +476,8 @@ describe("core ABI run-result codec", () => {
 describe("core ABI JIT-action codec", () => {
   it("matches the 64K direct-dispatch context layout", () => {
     expect(CORE_API_VERSION).toBe(19);
-    expect(JIT_API_VERSION).toBe(96);
-    expect(JIT_CONTEXT_LENGTH).toBe(6_316_048);
+    expect(JIT_API_VERSION).toBe(105);
+    expect(JIT_CONTEXT_LENGTH).toBe(6_450_816);
   });
 
   it("decodes compile, install-only, and interpreter actions", () => {

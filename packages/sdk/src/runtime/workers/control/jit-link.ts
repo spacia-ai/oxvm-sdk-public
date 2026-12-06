@@ -13,17 +13,24 @@ export const MAX_LINKED_BYTES = MAX_JIT_MODULE_BYTES;
 const WASM_HEADER = [0, 0x61, 0x73, 0x6d, 1, 0, 0, 0] as const;
 /** Sections a member may carry: custom, type, import, function, table, export, element, code. */
 const MEMBER_SECTIONS: ReadonlySet<number> = new Set([0, 1, 2, 3, 4, 7, 9, 10]);
-/** One type-0 trace and at most three private helpers: state publication, the module exit path
- * and the SHA helper. Mirrors the core linker (`jit/emit/link.rs`, `MAX_PRIVATE_HELPERS`); a
- * lower limit silently compiles such members standalone. */
-const MAX_MEMBER_FUNCTIONS = 4;
+/** Mirrors `MAX_PRIVATE_HELPERS` in `jit/emit/link.rs`. */
+const MAX_PRIVATE_HELPERS = 16;
+const MAX_UNIT_RELOC_UNITS = 256;
+const UNIT_RELOC_NAME = new TextEncoder().encode("oxidevm.unit-reloc");
+const UNIT_RELOC_VERSION = 1;
 const HEX = Array.from({ length: 256 }, (_, byte) => byte.toString(16).padStart(2, "0"));
+
+interface UnitRelocHeader {
+  readonly helperCount: number;
+  readonly unitCount: number;
+}
 
 /**
  * The link signature of a standalone Tier-1 module: its type and import sections, which every
- * member of one linked module shares, plus the exact types and bodies of its private helpers.
- * Helpers keep their original indices in the linked module. A profile build's second type-0
- * trace remains ineligible, as required by the core linker (`jit/emit/link.rs`).
+ * member of one linked module shares, plus the exact types and bodies of its shared private
+ * helpers. Multi-unit `BlockGroup` modules (carrying `oxidevm.unit-reloc`) exclude their
+ * per-member unit bodies from the signature so heterogeneous block groups share one batch.
+ * Profile builds with multiple type-0 traces remain ineligible.
  */
 export function jitLinkSignature(module: Uint8Array): string | null {
   if (module.byteLength < WASM_HEADER.length) return null;
@@ -32,6 +39,7 @@ export function jitLinkSignature(module: Uint8Array): string | null {
   let imports: Uint8Array | undefined;
   let functions: Uint8Array | undefined;
   let code: Uint8Array | undefined;
+  let unitReloc: UnitRelocHeader | undefined;
   let offset: number = WASM_HEADER.length;
   while (offset < module.byteLength) {
     const id = module[offset] ?? -1;
@@ -40,7 +48,14 @@ export function jitLinkSignature(module: Uint8Array): string | null {
     const end = size.next + size.value;
     if (end > module.byteLength) return null;
     const payload = module.subarray(size.next, end);
-    if (id === 1) { if (types !== undefined) return null; types = payload; }
+    if (id === 0) {
+      const decodedReloc = decodeUnitRelocHeader(payload);
+      if (decodedReloc === "invalid") return null;
+      if (decodedReloc !== undefined) {
+        if (unitReloc !== undefined) return null;
+        unitReloc = decodedReloc;
+      }
+    } else if (id === 1) { if (types !== undefined) return null; types = payload; }
     else if (id === 2) { if (imports !== undefined) return null; imports = payload; }
     else if (id === 3) { if (functions !== undefined) return null; functions = payload; }
     else if (id === 10) { if (code !== undefined) return null; code = payload; }
@@ -53,29 +68,81 @@ export function jitLinkSignature(module: Uint8Array): string | null {
   ) {
     return null;
   }
-  const helpers = helperSignature(functions, code);
+  const helpers = helperSignature(functions, code, unitReloc);
   return helpers === null ? null : `${hex(types)}:${hex(imports)}:${helpers}`;
 }
 
-function helperSignature(functions: Uint8Array, code: Uint8Array): string | null {
+function decodeUnitRelocHeader(payload: Uint8Array): UnitRelocHeader | undefined | "invalid" {
+  const nameLength = readUnsigned(payload, 0);
+  if (nameLength === undefined) return "invalid";
+  const nameEnd = nameLength.next + nameLength.value;
+  if (nameEnd > payload.byteLength) return "invalid";
+  if (nameLength.value !== UNIT_RELOC_NAME.byteLength) return undefined;
+  for (let index = 0; index < UNIT_RELOC_NAME.byteLength; index += 1) {
+    if (payload[nameLength.next + index] !== UNIT_RELOC_NAME[index]) return undefined;
+  }
+  const body = payload.subarray(nameEnd);
+  if (body.byteLength < 12) return "invalid";
+  const view = new DataView(body.buffer, body.byteOffset, body.byteLength);
+  if (view.getUint32(0, true) !== UNIT_RELOC_VERSION) return "invalid";
+  const helperCount = view.getUint32(4, true);
+  const unitCount = view.getUint32(8, true);
+  if (helperCount > MAX_PRIVATE_HELPERS || unitCount < 2 || unitCount > MAX_UNIT_RELOC_UNITS) {
+    return "invalid";
+  }
+  let offset = 12;
+  for (let index = 0; index < 1 + unitCount; index += 1) {
+    if (offset + 4 > body.byteLength) return "invalid";
+    const count = view.getUint32(offset, true);
+    offset += 4;
+    if (count > (body.byteLength - offset) / 4) return "invalid";
+    offset += count * 4;
+  }
+  return offset === body.byteLength ? { helperCount, unitCount } : "invalid";
+}
+
+function helperSignature(
+  functions: Uint8Array,
+  code: Uint8Array,
+  unitReloc: UnitRelocHeader | undefined,
+): string | null {
   const count = readUnsigned(functions, 0);
   const bodies = readUnsigned(code, 0);
-  if (count === undefined || count.value < 1 || count.value > MAX_MEMBER_FUNCTIONS
-    || bodies?.value !== count.value) return null;
+  if (count === undefined || bodies?.value !== count.value) return null;
+  if (unitReloc === undefined) {
+    if (count.value < 1 || count.value > 1 + MAX_PRIVATE_HELPERS) return null;
+  } else if (count.value !== 1 + unitReloc.helperCount + unitReloc.unitCount) {
+    return null;
+  }
+  const helperLimit = unitReloc === undefined ? count.value : 1 + unitReloc.helperCount;
   let typeOffset = count.next;
   let bodyOffset = bodies.next;
   const helpers: string[] = [];
+  const helperTypes = new Set<number>();
+  let unitType: number | undefined;
   for (let index = 0; index < count.value; index++) {
     const type = readUnsigned(functions, typeOffset);
     const body = readUnsigned(code, bodyOffset);
-    if (type === undefined || body === undefined || (index === 0 ? type.value !== 0 : type.value === 0)) return null;
+    if (type === undefined || body === undefined) return null;
     const end = body.next + body.value;
     if (end > code.byteLength) return null;
-    if (index > 0) helpers.push(`${String(type.value)}:${hex(code.subarray(body.next, end))}`);
+    if (index === 0) {
+      if (type.value !== 0) return null;
+    } else if (index < helperLimit) {
+      if (type.value === 0) return null;
+      helperTypes.add(type.value);
+      helpers.push(`${String(type.value)}:${hex(code.subarray(body.next, end))}`);
+    } else {
+      if (type.value === 0 || helperTypes.has(type.value)) return null;
+      if (unitType === undefined) unitType = type.value;
+      else if (type.value !== unitType) return null;
+    }
     typeOffset = type.next;
     bodyOffset = end;
   }
-  return typeOffset === functions.byteLength && bodyOffset === code.byteLength ? helpers.join(":") : null;
+  if (typeOffset !== functions.byteLength || bodyOffset !== code.byteLength) return null;
+  const base = helpers.join(":");
+  return unitType === undefined ? base : `${base}:bg:${String(unitType)}`;
 }
 
 /**

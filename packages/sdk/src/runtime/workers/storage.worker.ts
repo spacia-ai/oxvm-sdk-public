@@ -64,6 +64,7 @@ import { WorkspaceSelections } from "./workspace-selections.js";
 import { serveUserspaceStorage } from "./userspace-storage-server.js";
 import { UserspaceRootStorage } from "./userspace-root-storage.js";
 import { openAccelerationKnowledgeDatabase, readAccelerationKnowledge, writeAccelerationKnowledge, type AccelerationKnowledgeBackend } from "./acceleration-knowledge.js";
+import { readTransformCache, writeTransformCache } from "./transform-cache-files.js";
 import { retireWorkspaceTransfer } from "./workspace-transfer.js";
 import { descend, parentDirectory, indexedDbWorkspaceStoreBackend, opfsWorkspaceStoreBackend, reserveWorkspaceWrites, indexedDbRead, indexedDbWrite, indexedDbRemove, indexedDbKeys } from "./workspace-backend.js";
 
@@ -672,6 +673,12 @@ async function handleUserspaceStorage(request: UserspaceStorageRequest, signal: 
       await writeAccelerationKnowledge(backend, request.namespace, request.data);
       return undefined;
     }
+    case "read-transform-cache":
+      return storage.kind === "opfs" ? await readTransformCache(storage.oxidevm, storage.workspaceId, request.namespace) : undefined;
+    case "write-transform-cache":
+      // Only OPFS keeps them: the IndexedDB fallback lowers every module again.
+      if (storage.kind === "opfs") await writeTransformCache(storage.oxidevm, storage.workspaceId, request.namespace, request.data);
+      return undefined;
     case "read-workspace-snapshot": {
       const store = workspaceStore;
       if (store === undefined) throw new VMError("STORAGE_ERROR", "workspace overlay store is unavailable");

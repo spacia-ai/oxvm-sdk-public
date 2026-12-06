@@ -24,6 +24,7 @@ import {
   nonnegativeBigint,
 } from "./decoders.js";
 import type { CoreJitDeferralProfile } from "./core-jit-deferral.js";
+import type { CoreJitTranslationProfile } from "./core-jit-translation.js";
 import type { SystemBackgroundCompileProfile } from "./system-trace-background-compile.js";
 import type { SystemJitFailureReason, SystemJitHealthProfile } from "./system-trace-jit-health.js";
 import type { SystemJitCodeProfile } from "./system-trace-jit-code.js";
@@ -249,9 +250,10 @@ export interface CoreCacheConflictDistanceBuckets {
 }
 
 export interface CoreRuntimeProfile
-  extends CoreTranslationCoherenceProfile, CoreJitDeferralProfile, CoreJitReuseProfile, CoreSyscallPathProfile {
+  extends CoreTranslationCoherenceProfile, CoreJitDeferralProfile, CoreJitReuseProfile, CoreSyscallPathProfile,
+    CoreJitTranslationProfile {
   readonly recordVersion:
-    9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 22 | 23 | 24 | 25 | 26 | 27 | 28 | 29 | 30 | 31 | 32 | 33;
+    9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 22 | 23 | 24 | 25 | 26 | 27 | 28 | 29 | 30 | 31 | 32 | 33 | 34;
   readonly enabled: boolean;
   readonly decodeCacheHits: bigint;
   readonly decodeCacheMisses: bigint;
@@ -641,6 +643,8 @@ export interface SystemInterpreterReasonProfile {
  * Schema 49 adds code-page-fault: reached code needs interpreter fault admission.
  * Schema 57 adds no-entry-at-resume: the address lies inside a live translation that has no
  * entry there (a run entered only at its head); such a batch counted as cold admission before.
+ * Schema 58 adds translation-pending: the block belongs to a region a translator instance is
+ * still writing; such a batch counted as compile-pending before.
  * Mirrors `CoreJitInterpretReason` in declaration order. */
 export type SystemInterpretedActionReason = CoreJitInterpretReason;
 
@@ -818,7 +822,8 @@ export interface SystemTraceSnapshot {
     | 54
     | 55
     | 56
-    | 57;
+    | 57
+    | 58;
   readonly executionMode:
     | "unknown"
     | "tiered"

@@ -18,14 +18,23 @@ import { decodeNativeUtilitySuite, type NativeUtilitySuite } from "../runtime/na
 // release.json (the engine may amend its text without a new release), so the pin records its
 // size and SHA-256 separately and every source must carry exactly that text.
 
-/** The modules of an engine release in release.json order, each with the runtime mode it serves. */
-const MODULES = [
+/** The modules of every engine release in release.json order, each with the runtime mode it serves. */
+const BASE_MODULES = [
   { name: "oxidevm_core.wasm", mode: "system" },
   { name: "oxidevm_core_shared.wasm", mode: "system" },
   { name: "oxidevm_netstack.wasm", mode: "system" },
   { name: "oxidevm_userspace.wasm", mode: "userspace" },
   { name: "oxidevm_tls.wasm", mode: "userspace" },
 ] as const;
+/** The shared-memory build of the Userspace engine, which a schema-6 release lists last. */
+const SHARED_USERSPACE_MODULE = { name: "oxidevm_userspace_shared.wasm", mode: "userspace" } as const;
+const SCHEMA_6_MODULES = [...BASE_MODULES, SHARED_USERSPACE_MODULE] as const;
+type EngineModule = (typeof SCHEMA_6_MODULES)[number];
+type SchemaVersion = EngineReleaseManifest["schemaVersion"];
+/** The modules a release of `schemaVersion` lists, in release.json order. */
+function modulesOf(schemaVersion: SchemaVersion): readonly EngineModule[] {
+  return schemaVersion === 6 ? SCHEMA_6_MODULES : BASE_MODULES;
+}
 const SHA256 = /^[0-9a-f]{64}$/u;
 const GIT_COMMIT = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u;
 const RELEASE_ASSET_PATH = /^\/repos\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/releases\/assets\/[1-9][0-9]*$/u;
@@ -33,18 +42,27 @@ const MAX_RELEASE_JSON_BYTES = 64 * 1024;
 const MAX_MODULE_BYTES = 256 * 1024 ** 2;
 const MAX_LICENSE_BYTES = 1024 ** 2;
 
-export type EngineModuleName = (typeof MODULES)[number]["name"];
+export type EngineModuleName = EngineModule["name"];
 export type EngineFileName = "release.json" | "LICENSE" | EngineModuleName;
+/**
+ * A release-asset URL per file of a release: every file of its schema, so the shared Userspace module exactly when the
+ * release is schema 6 (`pinEngineRelease` checks that against the release).
+ */
+export type EngineAssetUrls = Readonly<Record<Exclude<EngineFileName, "oxidevm_userspace_shared.wasm">, string>>
+  & { readonly "oxidevm_userspace_shared.wasm"?: string };
 
-/** Schema 5 adds the native utility identity; schema 4 remains a supported engine release. */
+/**
+ * Schema 5 adds the native utility identity and schema 6 the shared Userspace module; schemas 4 and 5 remain
+ * supported engine releases.
+ */
 interface EngineReleaseCommon {
   readonly engineSource: { readonly commit: string; readonly dirty: boolean; readonly nativeInputsSHA256: string };
   readonly identities: { readonly coreApi: number; readonly jitAbi: number; readonly userspaceApi: number; readonly netstackApi: number; readonly tlsApi: number };
-  readonly artifacts: readonly { readonly name: EngineModuleName; readonly mode: (typeof MODULES)[number]["mode"]; readonly bytes: number; readonly sha256: string }[];
+  readonly artifacts: readonly { readonly name: EngineModuleName; readonly mode: EngineModule["mode"]; readonly bytes: number; readonly sha256: string }[];
 }
 export type EngineReleaseManifest = EngineReleaseCommon & (
   | { readonly schemaVersion: 4; readonly nativeUtilities?: never }
-  | { readonly schemaVersion: 5; readonly nativeUtilities: NativeUtilitySuite }
+  | { readonly schemaVersion: 5 | 6; readonly nativeUtilities: NativeUtilitySuite }
 );
 /**
  * Where a release can be downloaded: Spacia's public CDN (ADR 0021), each file at
@@ -52,7 +70,7 @@ export type EngineReleaseManifest = EngineReleaseCommon & (
  */
 export type EngineDownload =
   | { readonly kind: "cdn"; readonly release: string; readonly baseUrl: string }
-  | { readonly kind: "github-release-assets"; readonly release: string; readonly assets: Readonly<Record<EngineFileName, string>> };
+  | { readonly kind: "github-release-assets"; readonly release: string; readonly assets: EngineAssetUrls };
 /** The engine LICENSE text a pin requires, which release.json does not cover. */
 export interface EngineLicensePin { readonly bytes: number; readonly sha256: string }
 /** One engine release: release.json's SHA-256 (the release ID), its decoded content, its LICENSE and where to download it. */
@@ -90,14 +108,15 @@ function canonicalBytes(manifest: EngineReleaseManifest): Uint8Array {
 function decodeManifest(value: unknown): EngineReleaseManifest {
   const manifest = record(value, "release.json");
   const schemaVersion = manifest["schemaVersion"];
-  if (schemaVersion !== 4 && schemaVersion !== 5) throw new TypeError(`schema version ${String(schemaVersion)} is not 4 or 5`);
-  exactKeys(manifest, ["schemaVersion", "engineSource", "identities", "artifacts", ...(schemaVersion === 5 ? ["nativeUtilities"] : [])]);
+  if (schemaVersion !== 4 && schemaVersion !== 5 && schemaVersion !== 6) throw new TypeError(`schema version ${String(schemaVersion)} is not 4, 5 or 6`);
+  const modules = modulesOf(schemaVersion);
+  exactKeys(manifest, ["schemaVersion", "engineSource", "identities", "artifacts", ...(schemaVersion === 4 ? [] : ["nativeUtilities"])]);
   const source = record(manifest["engineSource"], "engineSource");
   exactKeys(source, ["commit", "dirty", "nativeInputsSHA256"]);
   const identities = record(manifest["identities"], "identities");
   exactKeys(identities, ["coreApi", "jitAbi", "userspaceApi", "netstackApi", "tlsApi"]);
   const rawArtifacts: unknown = manifest["artifacts"];
-  if (!Array.isArray(rawArtifacts) || rawArtifacts.length !== MODULES.length) throw new TypeError(`artifacts must list the ${String(MODULES.length)} engine modules`);
+  if (!Array.isArray(rawArtifacts) || rawArtifacts.length !== modules.length) throw new TypeError(`artifacts must list the ${String(modules.length)} engine modules of schema ${String(schemaVersion)}`);
   const listed: readonly unknown[] = rawArtifacts;
   const identity = (key: string) => integer(identities[key], `identities.${key}`, 0, 0xffff_ffff);
   const common = {
@@ -108,15 +127,15 @@ function decodeManifest(value: unknown): EngineReleaseManifest {
     },
     identities: { coreApi: identity("coreApi"), jitAbi: identity("jitAbi"), userspaceApi: identity("userspaceApi"), netstackApi: identity("netstackApi"), tlsApi: identity("tlsApi") },
   };
-  const artifacts = MODULES.map(({ name, mode }, index) => {
+  const artifacts = modules.map(({ name, mode }, index) => {
       const artifact = record(listed[index], `artifacts[${String(index)}]`);
       exactKeys(artifact, ["name", "mode", "bytes", "sha256"]);
       if (artifact["name"] !== name || artifact["mode"] !== mode) throw new TypeError(`artifacts[${String(index)}] must be ${name} for ${mode}`);
       return { name, mode, bytes: integer(artifact["bytes"], `${name} bytes`, 1, MAX_MODULE_BYTES), sha256: matching(artifact["sha256"], `${name} sha256`, SHA256) };
     });
-  return schemaVersion === 5
-    ? { schemaVersion, ...common, nativeUtilities: decodeNativeUtilitySuite(manifest["nativeUtilities"]), artifacts }
-    : { schemaVersion, ...common, artifacts };
+  return schemaVersion === 4
+    ? { schemaVersion, ...common, artifacts }
+    : { schemaVersion, ...common, nativeUtilities: decodeNativeUtilitySuite(manifest["nativeUtilities"]), artifacts };
 }
 
 /** Decodes an untrusted release.json, which must be byte for byte the canonical form its ID hashes. */
@@ -124,7 +143,7 @@ export function decodeEngineRelease(bytes: Uint8Array): EngineReleaseManifest {
   if (bytes.byteLength > MAX_RELEASE_JSON_BYTES) throw failure(`release.json exceeds ${String(MAX_RELEASE_JSON_BYTES)} bytes`);
   let manifest: EngineReleaseManifest;
   try { manifest = decodeManifest(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes))); }
-  catch (error: unknown) { throw failure(`release.json is not a schema-4 or schema-5 engine release: ${reason(error)}`); }
+  catch (error: unknown) { throw failure(`release.json is not a schema-4, schema-5 or schema-6 engine release: ${reason(error)}`); }
   if (!Buffer.from(canonicalBytes(manifest)).equals(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength))) {
     throw failure("release.json is not in the engine's canonical form (two-space JSON in schema order, then one newline)");
   }
@@ -141,9 +160,10 @@ function assetUrl(value: unknown, name: EngineFileName): string {
   }
   return text;
 }
-function decodeAssetUrls(value: unknown): Readonly<Record<EngineFileName, string>> {
+function decodeAssetUrls(value: unknown): EngineAssetUrls {
   const assets = record(value, "engine release assets");
-  exactKeys(assets, ["release.json", "LICENSE", ...MODULES.map(module => module.name)]);
+  const shared = SHARED_USERSPACE_MODULE.name;
+  exactKeys(assets, ["release.json", "LICENSE", ...BASE_MODULES.map(module => module.name)], [shared]);
   return {
     "release.json": assetUrl(assets["release.json"], "release.json"),
     LICENSE: assetUrl(assets["LICENSE"], "LICENSE"),
@@ -152,11 +172,15 @@ function decodeAssetUrls(value: unknown): Readonly<Record<EngineFileName, string
     "oxidevm_netstack.wasm": assetUrl(assets["oxidevm_netstack.wasm"], "oxidevm_netstack.wasm"),
     "oxidevm_userspace.wasm": assetUrl(assets["oxidevm_userspace.wasm"], "oxidevm_userspace.wasm"),
     "oxidevm_tls.wasm": assetUrl(assets["oxidevm_tls.wasm"], "oxidevm_tls.wasm"),
+    ...(assets[shared] === undefined ? {} : { [shared]: assetUrl(assets[shared], shared) }),
   };
 }
 
-/** Decodes the publisher's assets.json: exactly the release's seven files, each at a release-asset URL. */
-export function decodeEngineAssetUrls(value: unknown): Readonly<Record<EngineFileName, string>> {
+/**
+ * Decodes the publisher's assets.json: release.json, the LICENSE and the modules, each at a release-asset URL. The
+ * shared Userspace module is listed by a schema-6 release only; `pinEngineRelease` holds the list to its release.
+ */
+export function decodeEngineAssetUrls(value: unknown): EngineAssetUrls {
   try { return decodeAssetUrls(value); }
   catch (error: unknown) { throw failure(`engine release assets are invalid: ${reason(error)}`); }
 }
@@ -213,6 +237,9 @@ export function pinEngineRelease(releaseJson: Uint8Array, license: EngineLicense
   const manifest = decodeEngineRelease(releaseJson);
   const id = hash(releaseJson);
   if (download !== null && download.release !== `engine-${id}`) throw failure(`the download location names ${download.release}, not engine-${id}`);
+  if (download?.kind === "github-release-assets" && (download.assets[SHARED_USERSPACE_MODULE.name] !== undefined) !== (manifest.schemaVersion === 6)) {
+    throw failure(`the download location must list ${SHARED_USERSPACE_MODULE.name} exactly when the release is schema 6; this release is schema ${String(manifest.schemaVersion)}`);
+  }
   return { id, manifest, manifestBytes: releaseJson.byteLength, license: decodeEngineLicense(license), download };
 }
 
@@ -281,6 +308,7 @@ async function downloadRelease(pin: EngineReleasePin, download: EngineDownload, 
       for (const file of pinnedFiles(pin)) {
         current.asset = file.name;
         const url = download.kind === "cdn" ? new URL(file.name, download.baseUrl).href : download.assets[file.name];
+        if (url === undefined) throw new TypeError("the download location does not list it");
         await downloadArtifact({ url, bytes: file.bytes, sha256: file.sha256 }, join(staging, file.name), signal);
       }
       await verifyEngineRelease(staging, pin, signal);

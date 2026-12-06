@@ -105,6 +105,7 @@ const CORE_FUNCTIONS = [
   "oxidevm_system_network_give",
   "oxidevm_system_network_counters",
   "oxidevm_jit_api_version",
+  "oxidevm_jit_configure_diagnostics",
   "oxidevm_jit_quarantine_clear",
   "oxidevm_jit_quarantine_add",
   "oxidevm_jit_quarantine_range_add",
@@ -319,6 +320,10 @@ export interface JitDispatchers {
   readonly run: CallableFunction;
   readonly record: CallableFunction;
   readonly retirePrefix: CallableFunction;
+  readonly rawStatePublication: CallableFunction;
+  readonly rawExitPath: CallableFunction;
+  readonly coldProbeRead: CallableFunction;
+  readonly coldProbeWrite: CallableFunction;
 }
 
 export interface JitBlockBinding {
@@ -651,6 +656,21 @@ export function memorySlice(
     );
   }
   return new Uint8Array(memory.buffer, pointer, length);
+}
+
+/**
+ * Bytes a browser API that refuses shared memory can take, and that may outlive the engine's next
+ * write. A view of an ordinary memory is returned as it is; a view of a shared engine memory is
+ * copied, because `TextDecoder`, `WebAssembly.Module`, `Blob`, WebCrypto and the like throw a
+ * `TypeError` on it and a posted view would share the engine's bytes instead of copying them.
+ */
+export function localBytes(
+  view: Uint8Array<ArrayBuffer>,
+): Uint8Array<ArrayBuffer> {
+  return typeof SharedArrayBuffer !== "undefined"
+    && view.buffer instanceof SharedArrayBuffer
+    ? view.slice()
+    : view;
 }
 
 /**

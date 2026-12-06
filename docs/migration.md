@@ -805,3 +805,24 @@ Behaviour that changed for a program already on the fast path:
 Still placed in full Linux on the launch after their first use: `cluster`, `node:test`,
 `node:sea`, inspector sessions, `process.setuid` and the other identity setters,
 `process.dlopen`, `process.execve` and `process.abort`.
+
+## Engine release schema 6: the shared Userspace engine
+
+The SDK accepts engine releases with `release.json` schema 6, which lists a
+sixth module after the five of schema 5: `oxidevm_userspace_shared.wasm`, the
+shared-memory build of the Userspace engine. Schemas 4 and 5 remain supported
+with five modules; a schema 6 release without the sixth module, or an older
+one with it, is refused (`CORE_LOAD_FAILED`), and so is a private-channel
+`assets.json` that does not list exactly the files of its release.
+
+- **One Userspace engine per start.** When the page is cross-origin isolated
+  with `SharedArrayBuffer` and the pinned release has the shared build, a
+  Userspace VM downloads, verifies and runs `oxidevm_userspace_shared.wasm`
+  and does not fetch `oxidevm_userspace.wasm`; otherwise it fetches
+  `oxidevm_userspace.wasm` as before. On the shared build, translated code is
+  prepared by a JIT translator worker that joins the engine's memory.
+- **Self-hosting.** `oxvm assets install` stages every module the pinned
+  release lists, so a schema 6 release adds one file under `runtime/`. Serve
+  it like the other modules (`application/wasm`, immutable).
+- With a schema 5 pin nothing changes: no shared Userspace module exists and
+  none is requested.

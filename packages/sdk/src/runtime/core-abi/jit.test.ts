@@ -1,11 +1,18 @@
 import { describe, expect, it } from "vitest";
-import { decodeJitRetiredInstructions, decodeJitModuleExit, isJitGuardExit, jitInterpretReason, JIT_CONTEXT_LENGTH } from "../core-abi.js";
+import {
+  decodeJitRetiredInstructions,
+  decodeJitModuleExit,
+  isJitGuardExit,
+  jitInterpretReason,
+  JIT_CONTEXT_LENGTH,
+  JIT_CONTEXT_VERSION,
+} from "../core-abi.js";
 
 function context(): Uint8Array {
   const bytes = new Uint8Array(JIT_CONTEXT_LENGTH);
   bytes.set(new TextEncoder().encode("OXJC"));
   const view = new DataView(bytes.buffer);
-  view.setUint16(4, 41, true);
+  view.setUint16(4, JIT_CONTEXT_VERSION, true);
   view.setUint32(8, bytes.byteLength - 12, true);
   view.setBigUint64(208, 0xffff_ffff_ffff_ffffn, true);
   return bytes;
@@ -33,9 +40,9 @@ describe("committed JIT retirement", () => {
     expect(decodeJitRetiredInstructions(padded.subarray(8))).toBe(0xffff_ffff_ffff_ffffn);
   });
   it("rejects the previous context even when its retirement prefix is readable", () => {
-    const old = context().slice(0, 5_725_528);
+    const old = context().slice(0, 6_316_072);
     const view = new DataView(old.buffer);
-    view.setUint16(4, 38, true);
+    view.setUint16(4, 42, true);
     view.setUint32(8, old.length - 12, true);
     expect(() => decodeJitRetiredInstructions(old)).toThrow();
   });

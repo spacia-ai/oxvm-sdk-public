@@ -12,6 +12,9 @@ import { decodeWorkspaceStorageRequest, type WorkspaceStorageRequest,type Worksp
 import type { WorkspaceStorageValue } from "./workspace-publication.js";
 import { retireWorkspaceTransfer } from "./workspace-transfer.js";
 
+/** A transform cache file's name: engine release, SDK version and the program's digest (transform-store.ts). */
+export const TRANSFORM_CACHE_NAMESPACE = /^[0-9a-f]{64}-[0-9A-Za-z][0-9A-Za-z.+-]{0,63}-[0-9a-f]{64}$/u;
+
 export type UserspaceStorageRequest =
   | { readonly type: "workspace"; readonly request: WorkspaceStorageRequest|WorkspaceInspectionRequest }
   | { readonly type: "read-rootfs"; readonly path: string }
@@ -25,7 +28,9 @@ export type UserspaceStorageRequest =
   | { readonly type: "close-root-overlay"; readonly readId: number }
   | { readonly type: "commit-root-overlay"; readonly rootTreeSha256: string; readonly input: WorkspaceTransferDescriptor }
   | { readonly type: "read-acceleration-knowledge"; readonly namespace: string }
-  | { readonly type: "write-acceleration-knowledge"; readonly namespace: string; readonly data: Uint8Array<ArrayBuffer> };
+  | { readonly type: "write-acceleration-knowledge"; readonly namespace: string; readonly data: Uint8Array<ArrayBuffer> }
+  | { readonly type: "read-transform-cache"; readonly namespace: string }
+  | { readonly type: "write-transform-cache"; readonly namespace: string; readonly data: Uint8Array<ArrayBuffer> };
 
 export interface UserspaceRootfsRead {
   readonly sha256: string;
@@ -81,6 +86,15 @@ export class UserspaceStorageClient {
 
   async writeAccelerationKnowledge(namespace: string, data: Uint8Array<ArrayBuffer>, signal?: AbortSignal): Promise<void> {
     requireUndefined(await this.#request({ type: "write-acceleration-knowledge", namespace, data }, signal));
+  }
+
+  /** The lowered ES modules one fast-path program kept in this workspace (transform-store.ts). */
+  readTransformCache(namespace: string, signal?: AbortSignal): Promise<Uint8Array<ArrayBuffer> | undefined> {
+    return this.#request({ type: "read-transform-cache", namespace }, signal).then(optionalBytes);
+  }
+
+  async writeTransformCache(namespace: string, data: Uint8Array<ArrayBuffer>, signal?: AbortSignal): Promise<void> {
+    requireUndefined(await this.#request({ type: "write-transform-cache", namespace, data }, signal));
   }
 
   readWorkspace(path: string): Promise<Uint8Array<ArrayBuffer>> {
@@ -301,6 +315,13 @@ export function decodeUserspaceStorageIncoming(value: unknown):
     const namespace = string(message["namespace"], "acceleration knowledge namespace");
     if (!/^[0-9a-f]{64}-[0-9A-Za-z][0-9A-Za-z.+-]{0,63}$/u.test(namespace)) throw new VMError("PROTOCOL_ERROR", "Invalid acceleration knowledge namespace");
     return type === "read-acceleration-knowledge" ? { id, type, namespace }
+      : { id, type, namespace, data: new Uint8Array(decodeBytes(message["data"])) };
+  }
+  if (type === "read-transform-cache" || type === "write-transform-cache") {
+    exactKeys(message, ["version", "id", "type", "namespace", ...(type === "write-transform-cache" ? ["data"] : [])]);
+    const namespace = string(message["namespace"], "transform cache namespace");
+    if (!TRANSFORM_CACHE_NAMESPACE.test(namespace)) throw new VMError("PROTOCOL_ERROR", "Invalid transform cache namespace");
+    return type === "read-transform-cache" ? { id, type, namespace }
       : { id, type, namespace, data: new Uint8Array(decodeBytes(message["data"])) };
   }
   throw new VMError("PROTOCOL_ERROR", "unknown Userspace storage operation");

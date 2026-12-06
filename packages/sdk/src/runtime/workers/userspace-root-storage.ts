@@ -76,7 +76,9 @@ export class UserspaceRootStorage {
       case "read-workspace-delta":
       case "commit-workspace-snapshot":
       case "read-acceleration-knowledge":
-      case "write-acceleration-knowledge": return invalid("Operation does not belong to root storage");
+      case "write-acceleration-knowledge":
+      case "read-transform-cache":
+      case "write-transform-cache": return invalid("Operation does not belong to root storage");
     }
   }
 

@@ -52,6 +52,9 @@ export function configureSystemTrace(
     }
   }
   loaded.traceCapacity = capacity;
+  assertStatus(
+    callNumber(loaded, "oxidevm_jit_configure_diagnostics", [capacity !== 0 ? 1 : 0]),
+  );
   loaded.traceApplicationSequence = 0;
   loaded.traceSequence = 0;
   loaded.traceCheckpoint = undefined;

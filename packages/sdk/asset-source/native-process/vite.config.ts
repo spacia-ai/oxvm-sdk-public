@@ -21,5 +21,13 @@ const defines = {
 };
 export default defineConfig({ plugins: [productionJavaScript()], root: import.meta.dirname, base: "./", define: defines,
   build: { outDir: "../../assets/native-process", emptyOutDir: true, target: "esnext" },
-  worker: { format: "es", plugins: () => [productionJavaScript(), { name: "native-runtime-build-inputs", config: () => ({ define: defines }) }] },
+  worker: {
+    format: "es",
+    // Keep the process worker's largest dependencies in separately compiled modules.
+    rolldownOptions: { output: { codeSplitting: { groups: [
+      { name: "syntax", test: /[/]node_modules[/]@babel[/]/u, priority: 2 },
+      { name: "dependencies", test: /[/]node_modules[/]/u, minSize: 64_000 },
+    ] } } },
+    plugins: () => [productionJavaScript(), { name: "native-runtime-build-inputs", config: () => ({ define: defines }) }],
+  },
 });

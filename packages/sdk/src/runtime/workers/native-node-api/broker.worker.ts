@@ -68,7 +68,7 @@ function serve(connection: MessagePort, pid: number, workers: Set<Worker>, compi
       const notices = request["attention"];
       if (request["version"] !== NATIVE_BROKER_PROCESS_VERSION || request["type"] !== "start" || !(request["port"] instanceof MessagePort) || notices !== null && !(notices instanceof MessagePort) || started) protocol("Invalid native startup");
       started = true; relay.attach(request["port"], notices);
-      const bootstrap = record(request["value"], "native worker startup"); exactKeys(bootstrap, ["version", "type", "port", "generation", "id", "program"]);
+      const bootstrap = record(request["value"], "native worker startup"); exactKeys(bootstrap, ["version", "type", "port", "generation", "id", "program"], ["transforms"]);
       const identity = decodeJSIdentity(bootstrap["generation"], bootstrap["id"]), program = decodeNativeProcessProgram(bootstrap["program"]);
       routing = threads.attach(identity, program.context, (threadControl, threadData) => {
         if (stopped) return;

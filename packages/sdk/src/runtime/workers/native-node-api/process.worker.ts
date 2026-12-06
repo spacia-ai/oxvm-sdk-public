@@ -1,3 +1,4 @@
+import { decodeTransformCacheEntries, ModuleTransforms } from "../assistance/transform-cache.js";
 import * as compilerNamespace from "@swc/wasm-web";
 import { exactKeys, record } from "../../decode.js";
 import { serializeUnknownError, VMError } from "../../errors.js";
@@ -67,7 +68,7 @@ self.addEventListener("rejectionhandled", (event: PromiseRejectionEvent) => { ap
 self.addEventListener("error", event => { event.preventDefault(); const error: unknown = event.error; applicationException(error ?? new Error(event.message), "uncaughtException"); });
 
 async function run(input: unknown): Promise<void> {
-  const start = record(input, "native process bootstrap"); exactKeys(start, ["version", "type", "port", "mailbox", "generation", "id", "program", "compilerModule", "httpParserModule", "threadControl", "threadData"]);
+  const start = record(input, "native process bootstrap"); exactKeys(start, ["version", "type", "port", "mailbox", "generation", "id", "program", "compilerModule", "httpParserModule", "threadControl", "threadData"], ["transforms"]);
   if (start["version"] !== NATIVE_PROCESS_BOOTSTRAP_VERSION || start["type"] !== "start" || !(start["port"] instanceof MessagePort) || !(start["mailbox"] instanceof SharedArrayBuffer) || !(start["compilerModule"] instanceof WebAssembly.Module) || !(start["httpParserModule"] instanceof WebAssembly.Module) || !(start["threadControl"] instanceof MessagePort)) protocol("Invalid native process bootstrap");
   const identity = decodeJSIdentity(start["generation"], start["id"]), program = decodeNativeProcessProgram(start["program"]);
   servedOperationSet(program.profile.operationSet);
@@ -87,7 +88,10 @@ async function run(input: unknown): Promise<void> {
   if (program.context.kind === "fork" && threadData?.autoSelectFamily != null) protocol("Fork socket defaults must be independent");
   const autoSelectFamily = program.profile.runtime !== "bun" ? undefined : thread === null ? new SharedArrayBuffer(4) : threadData?.autoSelectFamily ?? protocol("Bun worker socket defaults are absent");
   if (autoSelectFamily !== undefined && thread === null) Atomics.store(new Int32Array(autoSelectFamily), 0, 1);
+  let flushTransforms = (): void => {};
   const io = new NativeProcessIO(client, { post: value => {
+    // What the process lowered reaches its runtime before its exit does.
+    if (typeof value === "object" && value !== null && Reflect.get(value, "type") === "exit") flushTransforms();
     if (traceEnabled && typeof value === "object" && value !== null && Reflect.get(value, "type") === "exit") {
       const code: unknown = Reflect.get(value, "code");
       diagnosticConsole.info(JSON.stringify({ type: "native-js-exit", ...diagnosticIdentity, code, stack: new Error("JavaScript process exit").stack?.slice(0, 4096) }));
@@ -109,6 +113,11 @@ async function run(input: unknown): Promise<void> {
   });
   const allowed = new Set(program.profile.artifacts.filter(artifact => artifact.kind === "node-api").map(artifact => artifact.path)), launch = nativeArguments(info.args, program.profile.runtime);
   const compiler = initializeCompiler(compilerNamespace, start["compilerModule"]);
+  // A program's main thread reuses the lowered ES modules of its earlier runs; its runtime keeps what it lowers anew.
+  const transforms = thread === null && start["transforms"] !== undefined
+    ? new ModuleTransforms(decodeTransformCacheEntries(start["transforms"]), batch => { post({ version: JS_PROCESS_PROTOCOL_VERSION, type: "transform-cache", entries: batch.entries, used: batch.used }); })
+    : undefined;
+  if (transforms !== undefined) flushTransforms = () => { transforms.flush(); };
   bridge.values.bindScriptRunner(nativeScriptRunner(compiler));
   const versions = nativeProcessVersions(program.profile), nodeVersion = versions.node;
   let workers: NativeWorkers | undefined;
@@ -132,7 +141,7 @@ async function run(input: unknown): Promise<void> {
         bridge.values.bindAsyncContext(context); bridge.values.bindNativeImmediate(run => { scheduler.nativeImmediate(run); });
         return workers = new NativeWorkers({ client, bridge, identity, control: threadControl, thread, metadata: thread === null ? null : threadData, ...(autoSelectFamily === undefined ? {} : { autoSelectFamily }) }, context, scheduler, process);
       },
-      compiler, systemSource: ASSISTANCE_SYSTEM_SOURCE, httpParser: start["httpParserModule"],
+      compiler, ...(transforms === undefined ? {} : { transforms }), systemSource: ASSISTANCE_SYSTEM_SOURCE, httpParser: start["httpParserModule"],
       metadata: { nodeVersion, execPath: program.profile.executable, argv0: program.profile.runtime === "bun" ? "node" : info.args[0] ?? program.profile.executable, versions, processBuild, isMainThread: thread === null },
       trialFailure: failure => { post({ version: JS_PROCESS_PROTOCOL_VERSION, type: "trial-failure", failure }); },
       ...(thread === null ? { lateFailure: failure => { post({ version: JS_PROCESS_PROTOCOL_VERSION, type: "late-failure", failure }); } } : { unhandledException: (error: unknown) => { if (workers === undefined) protocol("Native worker runtime is absent"); post({ version: 1, type: "thread-exception", error: workers.serializeException(error) }); } }),

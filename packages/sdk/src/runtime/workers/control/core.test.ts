@@ -1,7 +1,7 @@
 import { expect, it } from "vitest";
 
 import { VMError } from "../../errors.js";
-import { callNumber, memorySlice } from "./core.js";
+import { callNumber, localBytes, memorySlice } from "./core.js";
 
 /** A core whose one export returns `result` the way Wasm hands an i32 result to JavaScript. */
 function exporting(result: unknown): { readonly exports: WebAssembly.Exports } {
@@ -32,5 +32,36 @@ it("takes the unsigned pointer callNumber returns", () => {
   expect([...memorySlice(memory, 0xfffc, 4)]).toEqual([1, 2, 3, 4]);
   for (const [pointer, length] of [[-4, 4], [0xfffd, 4], [0x1_0000_0000, 0], [0, -1]] as const) {
     expect(() => memorySlice(memory, pointer, length)).toThrow(/Wasm record is outside memory/u);
+  }
+});
+
+it("hands an ordinary memory's view on as it is", () => {
+  const memory = new WebAssembly.Memory({ initial: 1 });
+  const view = memorySlice(memory, 8, 4);
+  const local = localBytes(view);
+  expect(local).toBe(view);
+  new Uint8Array(memory.buffer)[8] = 7;
+  expect(local[0]).toBe(7);
+});
+
+it("copies a shared memory's view, so later engine writes do not reach it", () => {
+  const memory = new WebAssembly.Memory({ initial: 1, maximum: 1, shared: true });
+  const engine = new Uint8Array(memory.buffer);
+  engine.set([1, 2, 3, 4], 0xfffc);
+  const local = localBytes(memorySlice(memory, 0xfffc, 4));
+  expect(local.buffer).toBeInstanceOf(ArrayBuffer);
+  expect(local.byteOffset).toBe(0);
+  engine.set([9, 9, 9, 9], 0xfffc);
+  expect([...local]).toEqual([1, 2, 3, 4]);
+  local[0] = 5;
+  expect(engine[0xfffc]).toBe(9);
+});
+
+it("copies an empty shared view, also at the end of the memory", () => {
+  const memory = new WebAssembly.Memory({ initial: 1, maximum: 1, shared: true });
+  for (const pointer of [0, 0x1_0000]) {
+    const local = localBytes(memorySlice(memory, pointer, 0));
+    expect(local.byteLength).toBe(0);
+    expect(local.buffer).toBeInstanceOf(ArrayBuffer);
   }
 });

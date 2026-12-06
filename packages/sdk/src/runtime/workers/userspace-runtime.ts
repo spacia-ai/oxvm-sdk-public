@@ -10,16 +10,22 @@ import { createCore } from "./control/core.js";
 import { JitRuntime } from "./control/jit-runtime.js";
 import { browserJitCompilerHost, JitCompilerClient } from "./control/jit-compiler-client.js";
 import { JitDeferredInstall } from "./control/jit-deferred-install.js";
+import { JitTranslatedInstall } from "./control/jit-translated-install.js";
+import { browserJitTranslatorHost, JitTranslatorClient } from "./control/jit-translator-client.js";
+import { createSharedEngineMemory, importsSharedMemory, initializeFirstSharedInstance } from "./userspace-shared-engine.js";
 import { userspaceJitEnginePolicy, warmUserspaceJitEntries } from "./control/jit-engine-policy.js";
 import type { JitDegradation } from "./control/jit-health.js";
 import { DEFAULT_JIT_INSTALL_MODE, type SystemJitInstallMode } from "../protocol/system-trace-background-compile.js";
 import { callUserspaceU32 as call } from "./userspace-exports.js";
 import type { ExecutionTimingMode } from "../protocol/common.js";
 
-export async function instantiateRuntime(compiled: WebAssembly.Module, source: string, executionTiming: ExecutionTimingMode, jitInstall: SystemJitInstallMode = DEFAULT_JIT_INSTALL_MODE, onJitDegraded?: (degradation: JitDegradation) => void) {
+export async function instantiateRuntime(compiled: WebAssembly.Module, source: string, executionTiming: ExecutionTimingMode, jitInstall: SystemJitInstallMode = DEFAULT_JIT_INSTALL_MODE, onJitDegraded?: (degradation: JitDegradation) => void, translator: (warmEntries: boolean) => JitTranslatorClient = warmEntries => new JitTranslatorClient(browserJitTranslatorHost(warmEntries))) {
   const holder: { memory?: WebAssembly.Memory } = {};
   const unavailableDisk = () => 1;
+  // The shared build runs on a memory the host creates, so a translator instance can join it.
+  const sharedMemory = importsSharedMemory(compiled) ? createSharedEngineMemory(compiled) : undefined;
   const loaded = await WebAssembly.instantiate(compiled, {
+    ...(sharedMemory === undefined ? {} : { env: { memory: sharedMemory } }),
     oxidevm_host: {
       entropy_fill: createCoreEntropyImport(() => holder.memory),
       disk_zero: unavailableDisk,
@@ -49,8 +55,12 @@ export async function instantiateRuntime(compiled: WebAssembly.Module, source: s
           unsignedWasmPointer(address),
           unsignedWasmPointer(length),
         );
+        // Random values cannot be written into shared memory directly.
+        const chunk = bytes.buffer instanceof ArrayBuffer ? undefined : new Uint8Array(Math.min(65_536, bytes.byteLength));
         for (let offset = 0; offset < bytes.byteLength; offset += 65_536) {
-          crypto.getRandomValues(bytes.subarray(offset, Math.min(offset + 65_536, bytes.byteLength)));
+          const target = bytes.subarray(offset, Math.min(offset + 65_536, bytes.byteLength));
+          if (chunk === undefined) crypto.getRandomValues(target);
+          else target.set(crypto.getRandomValues(chunk.subarray(0, target.byteLength)));
         }
         return 0;
       },
@@ -61,6 +71,7 @@ export async function instantiateRuntime(compiled: WebAssembly.Module, source: s
     throw new VMError("CORE_LOAD_FAILED", "Userspace Wasm memory is missing");
   }
   holder.memory = memoryExport;
+  if (sharedMemory !== undefined) initializeFirstSharedInstance(loaded, sharedMemory);
   if (call(loaded, "oxidevm_userspace_api_version") !== USERSPACE_API_VERSION) {
     throw new VMError("CORE_LOAD_FAILED", "Userspace Wasm API is unsupported");
   }
@@ -76,8 +87,11 @@ export async function instantiateRuntime(compiled: WebAssembly.Module, source: s
     undefined,
     new JitDeferredInstall(jitInstall, new JitCompilerClient(browserJitCompilerHost(warmEntries)), jitPolicy.batch),
     onJitDegraded,
+    new JitTranslatedInstall(sharedMemory === undefined ? undefined : translator(warmUserspaceJitEntries())),
   );
   jitRuntime.initialize();
+  // Only a deferred install leaves the guest interpreting while a module is prepared.
+  if (sharedMemory !== undefined && jitInstall !== "immediate") jitRuntime.startTranslator(compiled, sharedMemory);
   const core = createCore(
     record(loaded.exports, "Userspace Wasm exports"), memoryExport, source,
     USERSPACE_JIT_CACHE_BYTES, jitPolicy,

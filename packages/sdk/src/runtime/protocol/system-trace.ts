@@ -338,6 +338,25 @@ function decodeJitEdgeSamples(
   });
 }
 
+/** The operation counts of a module recorded without its operation map. */
+function decodeOperationCounts(
+  value: unknown,
+  instructionCount: number,
+  schemaVersion: SystemTraceSnapshot["schemaVersion"],
+): NonNullable<NonNullable<SystemTraceSnapshot["jitModules"]>[number]["operationCounts"]> | undefined {
+  if (value === undefined) return undefined;
+  const counts = record(value, "profile JIT operation counts");
+  exactKeys(counts, ["emitted", "folded", "elided"]);
+  const bound = instructionCount * 24 * (schemaVersion >= 39 ? 16 : 1);
+  const decoded = {
+    emitted: integer(counts["emitted"], "profile JIT emitted operations", 0, bound),
+    folded: integer(counts["folded"], "profile JIT folded operations", 0, bound),
+    elided: integer(counts["elided"], "profile JIT elided operations", 0, bound),
+  };
+  if (decoded.emitted + decoded.folded + decoded.elided > bound) throw new VMError("PROTOCOL_ERROR", "profile JIT operation counts are inconsistent");
+  return decoded;
+}
+
 export function decodeJitModules(
   value: unknown,
   schemaVersion: SystemTraceSnapshot["schemaVersion"],
@@ -358,7 +377,12 @@ export function decodeJitModules(
         : schemaVersion >= 28
         ? ["profileModuleId", "cacheKey", "tier", "instructions", "operations", "plan"]
         : ["profileModuleId", "cacheKey", "instructions", "operations", "plan"],
-      schemaVersion >= 53 ? ["bindingIdentity", "artifactProfileModuleId", "artifactIdentity"] : [],
+      [
+        ...(schemaVersion >= 53 ? ["bindingIdentity", "artifactProfileModuleId", "artifactIdentity"] : []),
+        // Schema 58: a module recorded without its detailed maps names its instruction count
+        // and operation counts instead (JIT ABI 97 compact maps).
+        ...(schemaVersion >= 58 ? ["instructionCount", "operationCounts"] : []),
+      ],
     );
     const profileModuleId = string(module["profileModuleId"], "profile JIT module ID");
     if (!/^[0-9a-f]{16}$/u.test(profileModuleId)) throw new VMError("PROTOCOL_ERROR", "profile JIT module ID is invalid");
@@ -385,7 +409,14 @@ export function decodeJitModules(
       const disposition: "emitted" | "folded" | "elided" = rawDisposition;
       return { instructionIndex: integer(operation["instructionIndex"], "profile JIT instruction index", 0), sourceIndex: integer(operation["sourceIndex"], "profile JIT source index", 0), disposition, emittedStart: integer(operation["emittedStart"], "profile JIT emitted start", 0), emittedEnd: integer(operation["emittedEnd"], "profile JIT emitted end", 0), wireStart: integer(operation["wireStart"], "profile JIT wire start", 0), wireEnd: integer(operation["wireEnd"], "profile JIT wire end", 0), instructionForm: operation["instructionForm"] === null ? null : integer(operation["instructionForm"], "profile JIT operation form", 0, 0xffff), operationKind: integer(operation["operationKind"], "profile JIT operation kind", 0, 0xffff), proofCostClass: schemaVersion >= 29 ? decodeJitProofCostClass(operation["proofCostClass"]) : "unchanged-generated-work", ...(schemaVersion >= 39 ? { span: decodeJitLoopSpan(operation["span"]) } : {}) };
     });
-    if (instructions.length === 0 || instructions.length > JIT_REGION_MAX_INSTRUCTIONS || operations.length > instructions.length * 24 * (schemaVersion >= 39 ? 16 : 1) || operations.some((operation) => operation.instructionIndex >= instructions.length || operation.emittedStart > operation.emittedEnd || operation.wireStart > operation.wireEnd)) throw new VMError("PROTOCOL_ERROR", "profile JIT module map is inconsistent");
+    const compactCount = module["instructionCount"] === undefined
+      ? undefined
+      : integer(module["instructionCount"], "profile JIT instruction count", 1, JIT_REGION_MAX_INSTRUCTIONS);
+    // A compact module carries no detailed maps, and a detailed one counts its own instructions.
+    if (compactCount !== undefined && (instructions.length !== 0 || operations.length !== 0)) throw new VMError("PROTOCOL_ERROR", "profile JIT module map is inconsistent");
+    const instructionCount = compactCount ?? instructions.length;
+    const operationCounts = decodeOperationCounts(module["operationCounts"], instructionCount, schemaVersion);
+    if (instructionCount === 0 || instructionCount > JIT_REGION_MAX_INSTRUCTIONS || operations.length > instructionCount * 24 * (schemaVersion >= 39 ? 16 : 1) || operations.some((operation) => operation.instructionIndex >= instructionCount || operation.emittedStart > operation.emittedEnd || operation.wireStart > operation.wireEnd)) throw new VMError("PROTOCOL_ERROR", "profile JIT module map is inconsistent");
     const plan = record(module["plan"], "profile JIT plan");
     exactKeys(plan, ["initialStateMask", "dirtyStateMask", "stateMaterializationBoundaries", "segmentGuards"]);
     const rawTier = schemaVersion >= 28 ? string(module["tier"], "profile JIT tier") : "tier1";
@@ -414,7 +445,7 @@ export function decodeJitModules(
     const bindingFields = decodeBindingFields(module, profileModuleId);
     const artifactIdentity = decodeArtifactIdentity(module["artifactIdentity"]);
     if (bindingFields.bindingIdentity !== undefined && artifactIdentity === undefined) throw new VMError("PROTOCOL_ERROR", "JIT binding is missing its executable artifact");
-    return { ...bindingFields, ...(artifactIdentity === undefined ? {} : { artifactIdentity }), profileModuleId, cacheKey: nonnegativeBigint(module["cacheKey"], "profile JIT cache key"), tier: rawTier, recordedProfileGeneration, runtimeIdentity, aotTrainingSource, aotTraining, instructions, operations, ...(schemaVersion >= 39 ? { loopPolicy: module["loopPolicy"] === null ? null : decodeJitLoopPolicyRecord(module["loopPolicy"], instructions.length) } : {}), plan: { initialStateMask: nonnegativeBigint(plan["initialStateMask"], "profile JIT initial state mask"), dirtyStateMask: nonnegativeBigint(plan["dirtyStateMask"], "profile JIT dirty state mask"), stateMaterializationBoundaries: integer(plan["stateMaterializationBoundaries"], "profile JIT state boundaries", 0), segmentGuards: integer(plan["segmentGuards"], "profile JIT segment guards", 0) } };
+    return { ...bindingFields, ...(artifactIdentity === undefined ? {} : { artifactIdentity }), profileModuleId, cacheKey: nonnegativeBigint(module["cacheKey"], "profile JIT cache key"), tier: rawTier, recordedProfileGeneration, runtimeIdentity, aotTrainingSource, aotTraining, ...(compactCount === undefined ? {} : { instructionCount: compactCount }), instructions, operations, ...(operationCounts === undefined ? {} : { operationCounts }), ...(schemaVersion >= 39 ? { loopPolicy: module["loopPolicy"] === null ? null : decodeJitLoopPolicyRecord(module["loopPolicy"], instructionCount) } : {}), plan: { initialStateMask: nonnegativeBigint(plan["initialStateMask"], "profile JIT initial state mask"), dirtyStateMask: nonnegativeBigint(plan["dirtyStateMask"], "profile JIT dirty state mask"), stateMaterializationBoundaries: integer(plan["stateMaterializationBoundaries"], "profile JIT state boundaries", 0), segmentGuards: integer(plan["segmentGuards"], "profile JIT segment guards", 0) } };
   });
 }
 

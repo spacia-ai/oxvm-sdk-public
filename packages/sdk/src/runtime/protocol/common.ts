@@ -136,7 +136,7 @@
 /** 187 releases the workspace reserve before final Userspace publication. */
 export const PROTOCOL_VERSION = 187;
 /** Combined architecture, background compilation and code-profile trace layout. */
-export const SYSTEM_TRACE_SCHEMA_VERSION = 57;
+export const SYSTEM_TRACE_SCHEMA_VERSION = 58;
 
 export type ExecutionTimingMode =
   | { readonly kind: "disabled" }
