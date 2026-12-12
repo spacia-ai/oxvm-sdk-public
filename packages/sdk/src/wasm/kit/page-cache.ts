@@ -1,6 +1,7 @@
 /**
  * Bounded LRU page cache with read-ahead granularity and dirty extent coalescing for
- * POSIX-over-Linux-bridge module filesystems (`host.kit.posix.bufferedFs`).
+ * POSIX-over-Linux-bridge module filesystems (`host.kit.posix.bufferedFs`). Entries are keyed by the
+ * caller's file key; `bufferedFs` uses the host file identity (`device:inode`), not a path.
  */
 
 export const DEFAULT_PAGE_CACHE_MAX_BYTES = 16 * 1024 * 1024;
@@ -352,20 +353,6 @@ export class FilePageCache {
           }
         }
       }
-    }
-  }
-
-  rename(from: string, to: string): void {
-    if (from === to) return;
-    this.remove(to);
-    const file = this.#files.get(from);
-    if (file === undefined) return;
-    this.#files.delete(from);
-    this.#files.set(to, file);
-    for (const pageIndex of file.pages.keys()) {
-      const oldKey = lruKey(from, pageIndex);
-      this.#lru.delete(oldKey);
-      this.#lru.set(lruKey(to, pageIndex), { path: to, pageIndex });
     }
   }
 

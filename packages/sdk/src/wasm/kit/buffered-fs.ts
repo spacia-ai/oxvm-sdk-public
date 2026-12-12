@@ -1,7 +1,9 @@
-import type { FileDescriptor, LinuxFileBatchOp, LinuxFileBatchStepResult, LinuxFileStat, LinuxSyncFiles } from "../../js-process-types.js";
+import type { FileDescriptor, LinuxFileBatchOp, LinuxFileStat, LinuxSyncFiles } from "../../js-process-types.js";
 import { LinuxError } from "../../runtime/js-process/codec.js";
 import { MAX_FILE_BATCH_DATA_BYTES, MAX_FILE_BATCH_OPS } from "../../runtime/js-process/file-batch.js";
 import { FilePageCache, type DirtyExtent, type PageCacheStats } from "./page-cache.js";
+import { hostIo, type ShortWrite, type WriteChunk } from "./host-io.js";
+import { cacheableIdentity, fileIdentity, isDirectory, PathStatCache } from "./stat-cache.js";
 
 /** Minimum host sync-file surface; positional and batch methods are used whenever present. */
 export type BufferedFsHost = Pick<
@@ -55,33 +57,40 @@ export interface BufferedPosixFs {
 const O_ACCMODE = 0o3, O_RDONLY = 0, O_WRONLY = 0o1, O_RDWR = 0o2, O_CREAT = 0o100, O_TRUNC = 0o1000, O_APPEND = 0o2000;
 const PERMISSION_BITS = 0o7777;
 const MAX_IO_BYTES = 16 * 1024 * 1024;
-const EIO = 5, EBADF = 9, EEXIST = 17;
+const ENOENT = 2, EIO = 5, EBADF = 9, EEXIST = 17;
 const DEFAULT_MAX_STAT_ENTRIES = 2048;
-/** Suffix of the descriptor-grouping key of a rename-replaced file; `targetPath` rejects NUL, so no path collides. */
-const REPLACED_KEY_SUFFIX = "\0replaced";
+
+/**
+ * How a descriptor's I/O reaches the host: not yet known (exclusive mode identifies the file on first use),
+ * straight through (write-through mode, non-regular files), or through the page cache of its file identity.
+ */
+type HandleRoute = { readonly kind: "unresolved" } | { readonly kind: "direct" } | { readonly kind: "cached"; readonly key: string };
 
 interface OpenHandle {
   readonly fd: FileDescriptor;
-  path: string;
   readonly flags: number;
-  /**
-   * The descriptor's file was replaced by a rename and has no path; its I/O and fstat bypass the path-keyed
-   * page and stat caches, and `path` is a key no real path can take, so it never groups with the new file.
-   */
-  detached: boolean;
+  /** Last known name of the descriptor's file, followed across renames; undefined once that name was unlinked or replaced. */
+  path: string | undefined;
+  route: HandleRoute;
 }
 
-interface PendingWriteChunk {
-  readonly path: string;
-  readonly fd: FileDescriptor;
-  readonly extent: DirtyExtent;
+/**
+ * Descriptors open on one host file (`device:inode`). They share its cached pages and `fstat` result whatever
+ * name, hard link or symlink opened them, and keep them across renames and unlinks of those names.
+ */
+interface FileGroup {
+  readonly key: string;
+  readonly fds: Set<FileDescriptor>;
+  fstat: LinuxFileStat | undefined;
+  /** Size or contents changed through this adapter, so cached `lstat` results of the file's names go stale when the group closes. */
+  modified: boolean;
 }
 
-/** Bytes a batched `pwrite` step reports, bounded to the extent it was given. */
-function batchWritten(result: LinuxFileBatchStepResult | undefined, requested: number): number {
-  if (result?.kind !== "pwrite") return 0;
-  return Math.max(0, Math.min(requested, result.written));
-}
+/** What a name reached before a namespace change: nothing, one file (by identity), or something whose aliases are unknowable. */
+type NameState = { readonly kind: "absent" } | { readonly kind: "file"; readonly identity: string } | { readonly kind: "other" };
+
+const canRead = (flags: number): boolean => (flags & O_ACCMODE) === O_RDONLY || (flags & O_ACCMODE) === O_RDWR;
+const canWrite = (flags: number): boolean => (flags & O_ACCMODE) === O_WRONLY || (flags & O_ACCMODE) === O_RDWR;
 
 /**
  * Reusable buffered POSIX filesystem adapter over OxideVM's synchronous Linux file bridge (`host.fs`).
@@ -89,154 +98,57 @@ function batchWritten(result: LinuxFileBatchStepResult | undefined, requested: n
  * Uses positional `pread`/`pwrite` (halving round-trips vs `seek`+`read`/`write`), 64 KiB read-ahead +
  * bounded LRU write-back caching in `"exclusive"` mode, and `OXJR 65559` `batch` to flush coalesced
  * dirty extents with a single trailing `fdatasync`/`fsync` durability barrier per `flushSync()`.
+ * Exclusive mode caches pages by host file identity, so hard links, symlinks, renames and unlinks of
+ * open files behave as on Linux; dirty pages live only while a writable descriptor of their file is open.
  */
 export function bufferedFs(files: BufferedFsHost, options: BufferedFsOptions): BufferedPosixFs {
   const root = options.root;
   const mode: BufferedFsMode = options.mode ?? "write-through";
   const exclusive = mode === "exclusive";
-  const maxStatEntries = Math.max(64, options.maxStatEntries ?? DEFAULT_MAX_STAT_ENTRIES);
+  const stats = new PathStatCache(Math.max(64, options.maxStatEntries ?? DEFAULT_MAX_STAT_ENTRIES));
 
   const descriptors = new Map<FileDescriptor, OpenHandle>();
-  const fdsByPath = new Map<string, Set<FileDescriptor>>();
-  const statCache = new Map<string, LinuxFileStat>();
+  const groups = new Map<string, FileGroup>();
   let needsDataSync = false;
   let needsMetadataSync = false;
   let statHits = 0;
   let statMisses = 0;
-  let batchCalls = 0;
-  let syncBarriers = 0;
 
-  const preadHost = (fd: FileDescriptor, count: number, position: number): Uint8Array => {
-    const bounded = Math.min(count, MAX_IO_BYTES);
-    if (files.pread !== undefined) return files.pread(fd, bounded, BigInt(position));
-    files.seek(fd, BigInt(position), "start");
-    return files.read(fd, bounded);
-  };
-
-  const pwriteHost = (fd: FileDescriptor, bytes: Uint8Array, position: number): number => {
-    if (files.pwrite !== undefined) return files.pwrite(fd, bytes, BigInt(position));
-    files.seek(fd, BigInt(position), "start");
-    return files.write(fd, bytes);
-  };
-
-  /** Writes `bytes[from..]` at `position + from`, retrying short writes; a zero-byte write fails with EIO. */
-  const pwriteFully = (fd: FileDescriptor, bytes: Uint8Array, position: number, from: number): void => {
-    let offset = from;
-    while (offset < bytes.byteLength) {
-      const wrote = pwriteHost(fd, bytes.subarray(offset), position + offset);
-      if (wrote <= 0) throw new LinuxError(EIO);
-      offset += wrote;
-    }
-  };
-
-  const syncHost = (syncMode: "data" | "metadata", fd: FileDescriptor): void => {
-    syncBarriers++;
-    if (syncMode === "data" && files.fdatasync !== undefined) files.fdatasync(fd);
-    else files.fsync(fd);
-  };
-
-  /**
-   * Marks the written prefix of each batched extent clean and returns the extents the host wrote only
-   * partly, so their unwritten suffix stays dirty until it is retried.
-   */
-  const settleBatchedWrites = (
-    chunks: readonly PendingWriteChunk[],
-    results: readonly LinuxFileBatchStepResult[],
-  ): Array<{ readonly chunk: PendingWriteChunk; readonly written: number }> => {
-    const short: Array<{ readonly chunk: PendingWriteChunk; readonly written: number }> = [];
-    const completed = Math.min(results.length, chunks.length);
-    for (let index = 0; index < completed; index++) {
-      const chunk = chunks[index];
-      if (chunk === undefined) continue;
-      const requested = chunk.extent.bytes.byteLength;
-      const written = batchWritten(results[index], requested);
-      cache.markRangeClean(chunk.path, chunk.extent.offset, written);
-      if (written < requested) short.push({ chunk, written });
-    }
-    return short;
-  };
-
-  const writableFdFor = (path: string): FileDescriptor | undefined => {
-    const set = fdsByPath.get(path);
-    if (set === undefined) return undefined;
-    for (const fd of set) {
+  const writableFdFor = (key: string, except?: FileDescriptor): FileDescriptor | undefined => {
+    const group = groups.get(key);
+    if (group === undefined) return undefined;
+    for (const fd of group.fds) {
       const item = descriptors.get(fd);
-      if (item !== undefined && (item.flags & O_ACCMODE) !== O_RDONLY) return fd;
+      if (fd !== except && item !== undefined && canWrite(item.flags)) return fd;
     }
     return undefined;
   };
 
-  const flushExtentsForPath = (path: string, extents: readonly DirtyExtent[], explicitFd?: FileDescriptor): void => {
+  /** Dirty pages exist only while a writable descriptor of their file is open, because the last one flushes them as it closes. */
+  const requireWritableFd = (key: string): FileDescriptor => {
+    const fd = writableFdFor(key);
+    if (fd === undefined) throw new LinuxError(EIO);
+    return fd;
+  };
+
+  const flushExtents = (key: string, extents: readonly DirtyExtent[], fd: FileDescriptor): void => {
     if (extents.length === 0) return;
-    let fd = explicitFd ?? writableFdFor(path);
-    let openedTemp = false;
-    if (fd === undefined) {
-      fd = files.open(path, O_RDWR, 0o600);
-      openedTemp = true;
-    }
-    try {
-      const chunks: PendingWriteChunk[] = extents.map(extent => ({ path, fd, extent }));
-      dispatchWriteBatches(chunks, false);
-    } finally {
-      if (openedTemp) files.close(fd);
-    }
+    io.writeBack(extents.map(extent => ({ key, fd, extent })), "none");
   };
 
-  const dispatchWriteBatches = (chunks: readonly PendingWriteChunk[], trailingSync: "none" | "data" | "metadata" | false, syncFd?: FileDescriptor): void => {
-    const syncMode = trailingSync === false ? "none" : trailingSync;
-    if (files.batch !== undefined) {
-      let cursor = 0;
-      while (cursor < chunks.length || (cursor === chunks.length && syncMode !== "none" && syncFd !== undefined)) {
-        const ops: LinuxFileBatchOp[] = [];
-        const batchChunks: PendingWriteChunk[] = [];
-        let batchBytes = 0;
-        const maxSteps = syncMode !== "none" && syncFd !== undefined ? MAX_FILE_BATCH_OPS - 1 : MAX_FILE_BATCH_OPS;
-        while (cursor < chunks.length && ops.length < maxSteps) {
-          const item = chunks[cursor];
-          if (item === undefined) break;
-          if (batchBytes > 0 && batchBytes + item.extent.bytes.byteLength > MAX_FILE_BATCH_DATA_BYTES) break;
-          ops.push({ kind: "pwrite", fd: item.fd, bytes: item.extent.bytes, offset: BigInt(item.extent.offset) });
-          batchChunks.push(item);
-          batchBytes += item.extent.bytes.byteLength;
-          cursor++;
-        }
-        const attachSync = cursor === chunks.length && syncMode !== "none" && syncFd !== undefined;
-        if (attachSync) {
-          ops.push({ kind: syncMode === "metadata" ? "fsync" : "fdatasync", fd: syncFd });
-          syncBarriers++;
-        }
-        if (ops.length === 0) break;
-        batchCalls++;
-        const reply = files.batch(ops);
-        const short = settleBatchedWrites(batchChunks, reply.results);
-        if (reply.error !== undefined) {
-          throw new LinuxError(reply.error.errno);
-        }
-        for (const { chunk, written } of short) {
-          pwriteFully(chunk.fd, chunk.extent.bytes, chunk.extent.offset, written);
-          cache.markRangeClean(chunk.path, chunk.extent.offset, chunk.extent.bytes.byteLength);
-        }
-        if (attachSync) {
-          // The batch's barrier ran before the retried suffixes reached the host.
-          if (short.length > 0) syncHost(syncMode, syncFd);
-          break;
-        }
-      }
-      return;
-    }
-
-    for (const item of chunks) {
-      pwriteFully(item.fd, item.extent.bytes, item.extent.offset, 0);
-      cache.markRangeClean(item.path, item.extent.offset, item.extent.bytes.byteLength);
-    }
-    if (syncMode !== "none" && syncFd !== undefined) syncHost(syncMode, syncFd);
+  const flushDirty = (key: string, fd?: FileDescriptor): void => {
+    if (!cache.hasDirty(key)) return;
+    flushExtents(key, cache.collectDirtyExtents(key), fd ?? requireWritableFd(key));
   };
 
+  const io = hostIo(files, (key, offset, length) => {
+    cache.markRangeClean(key, offset, length);
+  });
   const cache = new FilePageCache({
     ...(options.maxCacheBytes === undefined ? {} : { maxBytes: options.maxCacheBytes }),
     ...(options.pageBytes === undefined ? {} : { pageBytes: options.pageBytes }),
-    onFlushDirty: (path, extents) => {
-      flushExtentsForPath(path, extents);
+    onFlushDirty: (key, extents) => {
+      flushExtents(key, extents, requireWritableFd(key));
     },
   });
 
@@ -254,210 +166,293 @@ export function bufferedFs(files: BufferedFsHost, options: BufferedFsOptions): B
     return item;
   };
 
-  const putStat = (path: string, stat: LinuxFileStat): void => {
+  /** Size a stat of the cached file `key` reports: the buffered size while its descriptors hold pages. */
+  const withBufferedSize = (key: string, stat: LinuxFileStat): LinuxFileStat => {
+    const size = cache.knownSize(key) ?? Math.max(Number(stat.size), cache.minSize(key));
+    return BigInt(size) === stat.size ? stat : { ...stat, size: BigInt(size) };
+  };
+
+  /** Forgets the cached stats of every name of file `key`, after a change to its size, times, mode or link count. */
+  const invalidateIdentity = (key: string): void => {
+    stats.forgetIdentity(key);
+    const group = groups.get(key);
+    if (group !== undefined) group.fstat = undefined;
+  };
+
+  /** Forgets every cached stat, for a change whose reach the caches cannot tell. */
+  const invalidateAllStats = (): void => {
+    stats.clear();
+    for (const group of groups.values()) group.fstat = undefined;
+  };
+
+  /**
+   * The file a name reaches (`lstat` semantics) before a rename, unlink or rmdir changes it. A name missing from
+   * the stat cache is looked up, since other names (hard links, paths through symlinked directories) may hold
+   * cached stats of its file; a directory is `"other"` because names below it can have such aliases too.
+   */
+  const nameState = (path: string): NameState => {
+    if (!exclusive || (stats.size === 0 && groups.size === 0)) return { kind: "absent" };
+    let stat = stats.get(path);
+    if (stat === undefined) {
+      try {
+        stat = files.lstat(path);
+      } catch (error: unknown) {
+        if (error instanceof LinuxError && error.errno === ENOENT) return { kind: "absent" };
+        if (error instanceof LinuxError) return { kind: "other" };
+        throw error;
+      }
+    }
+    return isDirectory(stat) ? { kind: "other" } : { kind: "file", identity: fileIdentity(stat) };
+  };
+
+  /** After a rename, unlink or rmdir: forgets the names, their parents and the files they reached (link counts, ctime). */
+  const namesChanged = (changes: ReadonlyArray<{ readonly path: string; readonly before: NameState }>): void => {
     if (!exclusive) return;
-    statCache.delete(path);
-    statCache.set(path, stat);
-    while (statCache.size > maxStatEntries) {
-      const oldest = statCache.keys().next().value;
-      if (oldest === undefined) break;
-      statCache.delete(oldest);
+    for (const { path } of changes) stats.forgetName(path);
+    for (const { before } of changes) {
+      if (before.kind === "file") invalidateIdentity(before.identity);
+      else if (before.kind === "other") invalidateAllStats();
     }
   };
 
-  const patchStatSize = (path: string, size: number): void => {
-    if (!exclusive) return;
-    const existing = statCache.get(path);
-    if (existing !== undefined && BigInt(size) !== existing.size) {
-      statCache.set(path, { ...existing, size: BigInt(size) });
+  const joinGroup = (fd: FileDescriptor, key: string, stat: LinuxFileStat): FileGroup => {
+    let group = groups.get(key);
+    if (group === undefined) {
+      // No descriptor held this file, so it has no cached pages and the host's size is current.
+      group = { key, fds: new Set(), fstat: stat, modified: false };
+      groups.set(key, group);
+      cache.setKnownSize(key, Number(stat.size));
+    }
+    group.fds.add(fd);
+    return group;
+  };
+
+  /** The file group of a cached descriptor, identifying an unresolved descriptor's file with one `fstat`. */
+  const resolve = (item: OpenHandle): FileGroup | undefined => {
+    switch (item.route.kind) {
+      case "direct":
+        return undefined;
+      case "cached": {
+        const group = groups.get(item.route.key);
+        if (group === undefined) item.route = { kind: "direct" };
+        return group;
+      }
+      case "unresolved": {
+        const stat = files.fstat(item.fd);
+        const key = cacheableIdentity(stat);
+        if (key === undefined) {
+          item.route = { kind: "direct" };
+          return undefined;
+        }
+        item.route = { kind: "cached", key };
+        return joinGroup(item.fd, key, stat);
+      }
     }
   };
 
-  const invalidateStat = (path: string): void => {
-    statCache.delete(path);
-  };
-
-  const registerFd = (handle: OpenHandle): void => {
-    descriptors.set(handle.fd, handle);
-    let set = fdsByPath.get(handle.path);
-    if (set === undefined) {
-      set = new Set();
-      fdsByPath.set(handle.path, set);
-    }
-    set.add(handle.fd);
-  };
-
-  const unregisterFd = (handle: OpenHandle): void => {
-    descriptors.delete(handle.fd);
-    const set = fdsByPath.get(handle.path);
-    if (set !== undefined) {
-      set.delete(handle.fd);
-      if (set.size === 0) fdsByPath.delete(handle.path);
-    }
-  };
-
-  const flushPathIfDirty = (path: string, explicitFd?: FileDescriptor): void => {
-    if (!exclusive || !cache.hasDirty(path)) return;
-    const extents = cache.collectDirtyExtents(path);
-    flushExtentsForPath(path, extents, explicitFd);
+  /** Unregisters a closed descriptor; the last one of a file drops its pages, so a reused inode never sees them. */
+  const release = (item: OpenHandle): void => {
+    descriptors.delete(item.fd);
+    if (item.route.kind !== "cached") return;
+    const group = groups.get(item.route.key);
+    if (group === undefined) return;
+    group.fds.delete(item.fd);
+    if (group.fds.size > 0) return;
+    groups.delete(group.key);
+    cache.remove(group.key);
+    if (group.modified) stats.forgetIdentity(group.key);
   };
 
   const open = (path: string, flags: number, permissions = 0o600): FileDescriptor => {
     const target = targetPath(path);
-    const createsOrTruncates = (flags & (O_CREAT | O_TRUNC)) !== 0;
+    // A cached regular-file `lstat` names the file a non-creating open reaches, which saves its `fstat`.
+    const known = exclusive && (flags & O_CREAT) === 0 ? stats.regularFile(target) : undefined;
     const fd = files.open(target, flags, permissions & PERMISSION_BITS);
-    registerFd({ fd, path: target, flags, detached: false });
-    if (createsOrTruncates) {
-      invalidateStat(target);
-      needsMetadataSync = true;
+    const item: OpenHandle = { fd, flags, path: target, route: exclusive ? { kind: "unresolved" } : { kind: "direct" } };
+    descriptors.set(fd, item);
+    if (known !== undefined) {
+      item.route = { kind: "cached", key: known.key };
+      joinGroup(fd, known.key, known.stat);
+    }
+    if ((flags & (O_CREAT | O_TRUNC)) === 0) return fd;
+    needsMetadataSync = true;
+    if (!exclusive) return fd;
+    stats.forgetName(target);
+    if ((flags & O_TRUNC) === 0) return fd;
+    try {
       // Only a successful truncating open discards buffered contents; a failed one (EEXIST, EACCES) keeps them.
-      if ((flags & O_TRUNC) !== 0 && exclusive) {
-        cache.truncate(target, 0);
-        cache.setKnownSize(target, 0);
+      const group = resolve(item);
+      if (group !== undefined) {
+        cache.truncate(group.key, 0);
+        cache.setKnownSize(group.key, 0);
+        invalidateIdentity(group.key);
+        group.modified = true;
       }
+    } catch (error: unknown) {
+      files.close(fd);
+      release(item);
+      throw error;
     }
     return fd;
   };
 
+  /** Rewrites the unwritten suffixes of a batched close through a fresh descriptor on the file's name. */
+  const rewriteThroughName = (item: OpenHandle, key: string, short: readonly ShortWrite[]): void => {
+    if (item.path === undefined) throw new LinuxError(EIO);
+    const fd = files.open(item.path, O_WRONLY, 0);
+    try {
+      // The name may meanwhile reach another file, which must not receive this one's data.
+      if (cacheableIdentity(files.fstat(fd)) !== key) throw new LinuxError(EIO);
+      for (const { chunk, written } of short) {
+        io.pwriteFully(fd, chunk.extent.bytes, chunk.extent.offset, written);
+        cache.markRangeClean(key, chunk.extent.offset, chunk.extent.bytes.byteLength);
+      }
+    } finally {
+      files.close(fd);
+    }
+  };
+
+  /** Closes the last writable descriptor of a file with dirty pages, writing them through it first (in one batch when possible). */
+  const closeFlushing = (item: OpenHandle, key: string): void => {
+    const extents = cache.collectDirtyExtents(key);
+    let totalBytes = 0;
+    for (const extent of extents) totalBytes += extent.bytes.byteLength;
+    const batch = io.batch;
+    if (batch === undefined || extents.length >= MAX_FILE_BATCH_OPS || totalBytes > MAX_FILE_BATCH_DATA_BYTES) {
+      flushExtents(key, extents, item.fd);
+      files.close(item.fd);
+      release(item);
+      return;
+    }
+    const chunks = extents.map(extent => ({ key, fd: item.fd, extent }));
+    const ops: LinuxFileBatchOp[] = chunks.map(chunk => ({
+      kind: "pwrite" as const,
+      fd: item.fd,
+      bytes: chunk.extent.bytes,
+      offset: BigInt(chunk.extent.offset),
+    }));
+    ops.push({ kind: "close", fd: item.fd });
+    const reply = batch(ops);
+    const short = io.settleBatchedWrites(chunks, reply.results);
+    if (reply.error !== undefined) {
+      // A failed write stops the batch before its close, so the descriptor stays open; a failed close does not.
+      if (reply.error.index >= extents.length) release(item);
+      throw new LinuxError(reply.error.errno);
+    }
+    try {
+      // The batch closed the descriptor after a short write; the still-dirty suffixes go through a fresh one.
+      if (short.length > 0) rewriteThroughName(item, key, short);
+    } catch (error: unknown) {
+      // No writable descriptor is left to write them, so other descriptors read the host's contents again.
+      cache.remove(key);
+      throw error;
+    } finally {
+      release(item);
+    }
+  };
+
   const close = (fd: FileDescriptor): void => {
     const item = handleOf(fd);
-    const remainingForPath = (fdsByPath.get(item.path)?.size ?? 1) - 1;
-    // Flush dirty pages of a closing path before releasing its last writable FD so Rust VFS
-    // stays up to date and flushSync never has to reopen already-closed files.
-    if (exclusive && remainingForPath === 0 && cache.hasDirty(item.path)) {
-      const extents = cache.collectDirtyExtents(item.path);
-      if (files.batch !== undefined && (item.flags & O_ACCMODE) !== O_RDONLY && extents.length > 0 && extents.length < MAX_FILE_BATCH_OPS) {
-        let totalBytes = 0;
-        for (const extent of extents) totalBytes += extent.bytes.byteLength;
-        if (totalBytes <= MAX_FILE_BATCH_DATA_BYTES) {
-          const ops: LinuxFileBatchOp[] = extents.map(extent => ({
-            kind: "pwrite" as const,
-            fd: item.fd,
-            bytes: extent.bytes,
-            offset: BigInt(extent.offset),
-          }));
-          ops.push({ kind: "close", fd: item.fd });
-          batchCalls++;
-          const reply = files.batch(ops);
-          const short = settleBatchedWrites(extents.map(extent => ({ path: item.path, fd: item.fd, extent })), reply.results);
-          if (reply.error !== undefined) {
-            if (reply.error.index < extents.length) {
-              // Close still needs to happen or surface the write error cleanly.
-              throw new LinuxError(reply.error.errno);
-            }
-            unregisterFd(item);
-            throw new LinuxError(reply.error.errno);
-          }
-          unregisterFd(item);
-          // The batch closed the descriptor after a short write; the still-dirty suffixes go through a fresh one.
-          if (short.length > 0) flushPathIfDirty(item.path);
-          return;
-        }
-      }
-      flushExtentsForPath(item.path, extents, (item.flags & O_ACCMODE) !== O_RDONLY ? item.fd : undefined);
+    const key = item.route.kind === "cached" ? item.route.key : undefined;
+    if (key !== undefined && canWrite(item.flags) && cache.hasDirty(key) && writableFdFor(key, fd) === undefined) {
+      closeFlushing(item, key);
+      return;
     }
     files.close(item.fd);
-    unregisterFd(item);
+    release(item);
   };
 
   const read = (fd: FileDescriptor, buffer: Uint8Array, offset: number, length: number, position: number): number => {
     const item = handleOf(fd);
+    if (!canRead(item.flags)) throw new LinuxError(EBADF);
     if (length <= 0) return 0;
-    if (!exclusive || item.detached) {
-      const data = preadHost(item.fd, length, position);
+    const group = resolve(item);
+    if (group === undefined) {
+      const data = io.pread(item.fd, length, position);
       buffer.set(data, offset);
       return data.byteLength;
     }
-    return cache.readRange(item.path, position, length, buffer, offset, (pageOffset, count) =>
-      preadHost(item.fd, count, pageOffset));
+    return cache.readRange(group.key, position, length, buffer, offset, (pageOffset, count) =>
+      io.pread(item.fd, count, pageOffset));
+  };
+
+  /** Hands a file back to the host after `fd` writes it directly: flushes its dirty pages and drops its cached pages and stats. */
+  const uncacheForHostWrite = (group: FileGroup, fd: FileDescriptor): void => {
+    flushDirty(group.key, fd);
+    cache.remove(group.key);
+    invalidateIdentity(group.key);
+    group.modified = true;
   };
 
   const write = (fd: FileDescriptor, buffer: Uint8Array | ArrayBuffer, offset: number, length: number, position: number): number => {
     const item = handleOf(fd);
+    if (!canWrite(item.flags)) throw new LinuxError(EBADF);
     const source = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
     if (length <= 0) return 0;
     const boundedLen = Math.min(length, MAX_IO_BYTES);
     needsDataSync = true;
+    const group = resolve(item);
 
     if ((item.flags & O_APPEND) !== 0) {
-      if (exclusive) {
-        flushPathIfDirty(item.path, item.fd);
-        cache.remove(item.path);
-        invalidateStat(item.path);
-      }
+      if (group !== undefined) uncacheForHostWrite(group, item.fd);
       return files.write(item.fd, source.subarray(offset, offset + boundedLen));
     }
-
-    if (!exclusive || item.detached) {
-      return pwriteHost(item.fd, source.subarray(offset, offset + boundedLen), position);
+    if (group === undefined) {
+      return io.pwrite(item.fd, source.subarray(offset, offset + boundedLen), position);
     }
 
-    const readable = (item.flags & O_ACCMODE) !== O_WRONLY;
+    group.modified = true;
     const cached = cache.writeRange(
-      item.path,
+      group.key,
       position,
       source,
       offset,
       boundedLen,
-      readable ? (pageOffset, count) => preadHost(item.fd, count, pageOffset) : undefined,
+      canRead(item.flags) ? (pageOffset, count) => io.pread(item.fd, count, pageOffset) : undefined,
     );
     if (cached < boundedLen) {
       // A write-only descriptor cannot load the existing bytes of a partly written page, so the rest
-      // of the write goes straight to the host after the path's dirty pages, whose cache is dropped.
-      flushPathIfDirty(item.path, item.fd);
-      cache.remove(item.path);
-      invalidateStat(item.path);
-      pwriteFully(item.fd, source.subarray(offset, offset + boundedLen), position, cached);
+      // of the write goes straight to the host after the file's dirty pages, whose cache is dropped.
+      uncacheForHostWrite(group, item.fd);
+      io.pwriteFully(item.fd, source.subarray(offset, offset + boundedLen), position, cached);
       return boundedLen;
     }
-    const known = cache.knownSize(item.path);
-    if (known !== undefined) patchStatSize(item.path, known);
     return cached;
+  };
+
+  /** A name's `lstat`, with the buffered size when it names a file open here. */
+  const withBufferedSizeOfName = (stat: LinuxFileStat): LinuxFileStat => {
+    const key = cacheableIdentity(stat);
+    return key !== undefined && groups.has(key) ? withBufferedSize(key, stat) : stat;
   };
 
   const lstat = (path: string): LinuxFileStat => {
     const target = targetPath(path);
-    if (exclusive) {
-      const cached = statCache.get(target);
-      if (cached !== undefined) {
-        statHits++;
-        statCache.delete(target);
-        statCache.set(target, cached);
-        const size = cache.knownSize(target);
-        return size !== undefined && BigInt(size) !== cached.size ? { ...cached, size: BigInt(size) } : cached;
-      }
-      statMisses++;
+    if (!exclusive) return files.lstat(target);
+    const cached = stats.get(target);
+    if (cached !== undefined) {
+      statHits++;
+      return withBufferedSizeOfName(cached);
     }
+    statMisses++;
     const stat = files.lstat(target);
-    const minBytes = exclusive ? cache.minSize(target) : 0;
-    const adjusted = BigInt(minBytes) > stat.size ? { ...stat, size: BigInt(minBytes) } : stat;
-    if (exclusive) {
-      putStat(target, adjusted);
-      cache.setKnownSize(target, Number(adjusted.size));
-    }
-    return adjusted;
+    stats.put(target, stat);
+    return withBufferedSizeOfName(stat);
   };
 
   const fstat = (fd: FileDescriptor): LinuxFileStat => {
     const item = handleOf(fd);
-    if (item.detached) return files.fstat(item.fd);
-    if (exclusive) {
-      const cached = statCache.get(item.path);
-      if (cached !== undefined) {
-        statHits++;
-        const size = cache.knownSize(item.path);
-        return size !== undefined && BigInt(size) !== cached.size ? { ...cached, size: BigInt(size) } : cached;
-      }
-      statMisses++;
+    const group = resolve(item);
+    if (group === undefined) return files.fstat(item.fd);
+    if (group.fstat !== undefined) {
+      statHits++;
+      return withBufferedSize(group.key, group.fstat);
     }
+    statMisses++;
     const stat = files.fstat(item.fd);
-    const minBytes = exclusive ? cache.minSize(item.path) : 0;
-    const adjusted = BigInt(minBytes) > stat.size ? { ...stat, size: BigInt(minBytes) } : stat;
-    if (exclusive) {
-      putStat(item.path, adjusted);
-      cache.setKnownSize(item.path, Number(adjusted.size));
-    }
-    return adjusted;
+    group.fstat = stat;
+    if (cache.knownSize(group.key) === undefined) cache.setKnownSize(group.key, Number(stat.size));
+    return withBufferedSize(group.key, stat);
   };
 
   const mkdir = (path: string, mkdirOptions?: { readonly recursive?: boolean; readonly mode?: number }): void => {
@@ -465,7 +460,7 @@ export function bufferedFs(files: BufferedFsHost, options: BufferedFsOptions): B
     const dirMode = (mkdirOptions?.mode ?? 0o700) & PERMISSION_BITS;
     if (mkdirOptions?.recursive !== true) {
       files.mkdir(target, dirMode);
-      invalidateStat(target);
+      stats.forgetName(target);
       needsMetadataSync = true;
       return;
     }
@@ -474,7 +469,7 @@ export function bufferedFs(files: BufferedFsHost, options: BufferedFsOptions): B
       current += `/${part}`;
       try {
         files.mkdir(current, dirMode);
-        invalidateStat(current);
+        stats.forgetName(current);
         needsMetadataSync = true;
       } catch (error: unknown) {
         if (!(error instanceof LinuxError && error.errno === EEXIST)) throw error;
@@ -487,86 +482,99 @@ export function bufferedFs(files: BufferedFsHost, options: BufferedFsOptions): B
 
   const rename = (oldPath: string, newPath: string): void => {
     const from = targetPath(oldPath), to = targetPath(newPath);
-    flushPathIfDirty(from);
-    if (from !== to) flushPathIfDirty(to);
+    const changes = [{ path: from, before: nameState(from) }, { path: to, before: nameState(to) }];
     files.rename(from, to);
-    const replacedFds = from === to ? undefined : fdsByPath.get(to);
-    if (replacedFds !== undefined) {
-      // Descriptors of the replaced destination keep its old inode, so they leave the path's group and cache.
-      fdsByPath.delete(to);
-      const replacedKey = `${to}${REPLACED_KEY_SUFFIX}`;
-      const replacedSet = fdsByPath.get(replacedKey) ?? new Set<FileDescriptor>();
-      for (const fd of replacedFds) {
-        const handle = descriptors.get(fd);
-        if (handle !== undefined) {
-          handle.path = replacedKey;
-          handle.detached = true;
-        }
-        replacedSet.add(fd);
+    if (from !== to) {
+      // Descriptors keep their file (cached by identity); only the names used to reopen one follow the rename.
+      const fromPrefix = `${from}/`;
+      for (const item of descriptors.values()) {
+        if (item.path === to) item.path = undefined;
+        else if (item.path === from) item.path = to;
+        else if (item.path?.startsWith(fromPrefix) === true) item.path = `${to}/${item.path.slice(fromPrefix.length)}`;
       }
-      fdsByPath.set(replacedKey, replacedSet);
     }
-    const movedFds = fdsByPath.get(from);
-    if (movedFds !== undefined) {
-      fdsByPath.delete(from);
-      const targetSet = fdsByPath.get(to) ?? new Set<FileDescriptor>();
-      for (const fd of movedFds) {
-        const handle = descriptors.get(fd);
-        if (handle !== undefined) handle.path = to;
-        targetSet.add(fd);
-      }
-      fdsByPath.set(to, targetSet);
-    }
-    if (exclusive) {
-      cache.rename(from, to);
-      const oldStat = statCache.get(from);
-      statCache.delete(from);
-      if (oldStat !== undefined) putStat(to, oldStat);
-      else statCache.delete(to);
-    }
+    namesChanged(changes);
     needsMetadataSync = true;
   };
 
   const unlink = (path: string): void => {
     const target = targetPath(path);
+    const before = nameState(target);
     files.unlink(target);
-    if (exclusive) {
-      cache.remove(target);
-      invalidateStat(target);
+    for (const item of descriptors.values()) {
+      if (item.path === target) item.path = undefined;
     }
+    namesChanged([{ path: target, before }]);
     needsMetadataSync = true;
   };
 
   const rmdir = (path: string): void => {
     const target = targetPath(path);
+    const before = nameState(target);
     files.unlink(target, true);
-    invalidateStat(target);
+    namesChanged([{ path: target, before }]);
     needsMetadataSync = true;
+  };
+
+  /** After chmod or utimes, which follow symlinks: forgets the changed file's stats, or all of them when its identity is unknown. */
+  const metadataChanged = (target: string): void => {
+    if (!exclusive) return;
+    const identity = stats.followedIdentity(target);
+    if (identity === undefined) invalidateAllStats();
+    else invalidateIdentity(identity);
   };
 
   const chmod = (path: string, fileMode: number): void => {
     const target = targetPath(path);
     files.chmod(target, fileMode & PERMISSION_BITS);
-    invalidateStat(target);
+    metadataChanged(target);
     needsMetadataSync = true;
   };
 
   const utimes = (path: string, accessed: Date, modified: Date): void => {
     const target = targetPath(path);
     files.utimes(target, accessed, modified, { followLinks: true });
-    invalidateStat(target);
+    metadataChanged(target);
     needsMetadataSync = true;
+  };
+
+  /** Identity of the regular file a path-based truncate reaches, or undefined when a symlink or failure hides it. */
+  const truncatedIdentity = (target: string): string | undefined => {
+    const cached = stats.get(target);
+    if (cached !== undefined) return cacheableIdentity(cached);
+    try {
+      const stat = files.lstat(target);
+      stats.put(target, stat);
+      return cacheableIdentity(stat);
+    } catch (error: unknown) {
+      if (error instanceof LinuxError) return undefined;
+      throw error;
+    }
   };
 
   const truncate = (path: string, length: number): void => {
     const target = targetPath(path);
-    flushPathIfDirty(target);
-    files.truncate(target, length);
-    if (exclusive) {
-      cache.truncate(target, length);
-      patchStatSize(target, length);
-    }
     needsDataSync = true;
+    if (!exclusive) {
+      files.truncate(target, length);
+      return;
+    }
+    const key = truncatedIdentity(target);
+    if (key === undefined) {
+      // The name may reach any cached file (through a symlink), so every file's pages go back to the host first.
+      for (const dirtyKey of cache.dirtyPaths()) flushDirty(dirtyKey);
+      cache.clear();
+      files.truncate(target, length);
+      invalidateAllStats();
+      for (const group of groups.values()) group.modified = true;
+      return;
+    }
+    if (groups.has(key)) flushDirty(key);
+    files.truncate(target, length);
+    cache.truncate(key, length);
+    invalidateIdentity(key);
+    const group = groups.get(key);
+    if (group !== undefined) group.modified = true;
   };
 
   const writeFile = (path: string, data: Uint8Array, flags = O_WRONLY | O_CREAT | O_TRUNC, fileMode = 0o600): void => {
@@ -575,7 +583,7 @@ export function bufferedFs(files: BufferedFsHost, options: BufferedFsOptions): B
       let offset = 0;
       while (offset < data.byteLength) {
         const count = write(fd, data, offset, data.byteLength - offset, offset);
-        if (count === 0) throw new LinuxError(5);
+        if (count === 0) throw new LinuxError(EIO);
         offset += count;
       }
     } finally {
@@ -584,21 +592,16 @@ export function bufferedFs(files: BufferedFsHost, options: BufferedFsOptions): B
   };
 
   const flushSync = (): void => {
-    const dirtyList = exclusive ? cache.dirtyPaths() : [];
-    const chunks: PendingWriteChunk[] = [];
+    const chunks: WriteChunk[] = [];
     const tempFds: FileDescriptor[] = [];
 
     try {
-      for (const path of dirtyList) {
-        const extents = cache.collectDirtyExtents(path);
+      for (const key of exclusive ? cache.dirtyPaths() : []) {
+        const extents = cache.collectDirtyExtents(key);
         if (extents.length === 0) continue;
-        let fd = writableFdFor(path);
-        if (fd === undefined) {
-          fd = files.open(path, O_RDWR, 0o600);
-          tempFds.push(fd);
-        }
+        const fd = requireWritableFd(key);
         for (const extent of extents) {
-          chunks.push({ path, fd, extent });
+          chunks.push({ key, fd, extent });
         }
       }
 
@@ -616,7 +619,7 @@ export function bufferedFs(files: BufferedFsHost, options: BufferedFsOptions): B
         }
       }
 
-      dispatchWriteBatches(chunks, syncKind, syncFd);
+      io.writeBack(chunks, syncKind, syncFd);
       needsDataSync = false;
       needsMetadataSync = false;
     } finally {
@@ -636,7 +639,8 @@ export function bufferedFs(files: BufferedFsHost, options: BufferedFsOptions): B
       close(fd);
     }
     cache.clear();
-    statCache.clear();
+    stats.clear();
+    groups.clear();
   };
 
   return {
@@ -663,8 +667,7 @@ export function bufferedFs(files: BufferedFsHost, options: BufferedFsOptions): B
       pageCache: cache.stats(),
       statHits,
       statMisses,
-      batchCalls,
-      syncBarriers,
+      ...io.counters(),
     }),
   };
 }
