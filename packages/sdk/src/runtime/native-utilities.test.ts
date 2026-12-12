@@ -9,8 +9,10 @@ it("extracts engine requirements only from a supported release schema", () => {
   expect(nativeUtilitiesOf({ schemaVersion: 4 })).toBeUndefined();
   expect(nativeUtilitiesOf({ schemaVersion: 5, nativeUtilities: suite })).toEqual(suite);
   expect(nativeUtilitiesOf({ schemaVersion: 6, nativeUtilities: suite })).toEqual(suite);
-  expect(() => nativeUtilitiesOf({ schemaVersion: 7, nativeUtilities: suite })).toThrow();
+  expect(nativeUtilitiesOf({ schemaVersion: 7, nativeUtilities: suite })).toEqual(suite);
+  expect(() => nativeUtilitiesOf({ schemaVersion: 8, nativeUtilities: suite })).toThrow();
   expect(() => nativeUtilitiesOf({ schemaVersion: 6 })).toThrow();
+  expect(() => nativeUtilitiesOf({ schemaVersion: 7 })).toThrow();
   for (const release of [{ schemaVersion: 5 }, { schemaVersion: 3, nativeUtilities: suite },
     { schemaVersion: 4, nativeUtilities: suite }]) expect(() => nativeUtilitiesOf(release)).toThrow();
 });

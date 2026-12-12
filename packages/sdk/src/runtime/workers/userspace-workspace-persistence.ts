@@ -84,6 +84,21 @@ export class UserspaceWorkspacePersistence {
     const published = call64(instance, "oxidevm_userspace_workspace_published_revision");
     if (revision === 0xffff_ffff_ffff_ffffn || published === 0xffff_ffff_ffff_ffffn) throw new VMError("STORAGE_ERROR", "Workspace revision is unavailable");
     if (revision === published) return;
+    try {
+      await this.#publish(signal);
+    } catch (error) {
+      if (!(error instanceof VMError) || error.detail?.["reason"] !== "workspace-generation-missing"
+        || error.detail["cleanupFailed"] === true) throw error;
+      // The live VM holds the workspace lease and can replace a missing stored base.
+      this.#active(signal);
+      this.#ok("workspace_capture_reset");
+      this.#publishedGeneration = 0;
+      await this.#publish(signal);
+    }
+  }
+
+  async #publish(signal: AbortSignal): Promise<void> {
+    const instance = this.#runtime.instance;
     for (;;) {
       this.#active(signal);
       const status = call(instance, "oxidevm_userspace_workspace_export_begin");

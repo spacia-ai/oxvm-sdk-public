@@ -20,7 +20,7 @@
  * IN THE SOFTWARE.
  */
 import { VMError } from "../../errors.ts";
-import { moduleIdentity, moduleLocation, type LocalModuleFiles, type ModuleSource } from "./module-files.ts";
+import { moduleIdentity, moduleLocation, moduleURL, readDataModule, type LocalModuleFiles, type ModuleSource } from "./module-files.ts";
 import { invalidType, named } from "./node-util-validators.ts";
 
 type Hook = (...input: unknown[]) => unknown;
@@ -124,11 +124,7 @@ export function createModuleHooks(ports: HookedModulePorts) {
   /** A module loaded through one door and evaluated through the other is read once: its second reader takes this. */
   const handoff = new Map<string, { readonly kind: "require" | "import"; readonly source: ModuleSource }>();
   const chain = (name: "resolve" | "load"): Hook[] => registered.map(entry => entry[name]).filter(isHook);
-  const location = (identity: string): string => {
-    if (identity.startsWith("node:")) return identity;
-    const { path, suffix } = moduleLocation(identity);
-    return ports.pathToFileURL(path) + suffix;
-  };
+  const location = (identity: string): string => moduleURL(identity, ports.pathToFileURL);
   const extension = (path: string): string => /\.[^./]*$/u.exec(path)?.[0] ?? "";
 
   function registerHooks(hooks: unknown): ModuleHooks {
@@ -142,7 +138,7 @@ export function createModuleHooks(ports: HookedModulePorts) {
   }
 
   function identityOf(url: string, parent: string | undefined, kind: "require" | "import"): string {
-    if (url.startsWith("node:")) return ports.resolve(url, parent, kind);
+    if (url.startsWith("node:") || (kind === "import" && url.startsWith("data:"))) return ports.resolve(url, parent, kind);
     if (kind === "require" && url.startsWith("/")) return url;
     let parsed: URL;
     try { parsed = new URL(url); } catch { throw Object.assign(new TypeError("Invalid URL"), { code: "ERR_INVALID_URL", input: url }); }
@@ -174,14 +170,14 @@ export function createModuleHooks(ports: HookedModulePorts) {
       const identity = ports.resolve(request, kind === "require" ? parent : parentOf(merged), kind);
       let format: string | null | undefined;
       if (identity.startsWith("node:")) format = kind === "require" && !(typeof request === "string" && request.startsWith("node:")) ? undefined : kind === "require" ? "builtin" : undefined;
-      else if (kind === "import") format = { ".mjs": "module", ".cjs": "commonjs", ".json": "json" }[extension(moduleLocation(identity).path)] ?? null;
+      else if (kind === "import" && !identity.startsWith("data:")) format = { ".mjs": "module", ".cjs": "commonjs", ".json": "json" }[extension(moduleLocation(identity).path)] ?? null;
       return { url: location(identity), format };
     };
     const result = run("resolve", hooks, bridge === undefined ? own : (request, merged) => bridge(request, merged, own), validateResolve, specifier, context);
     const url = member(result, "url");
     const identity = identityOf(typeof url === "string" ? url : "", kind === "require" ? parent : parentOf(context), kind);
     if (!identity.startsWith("node:")) {
-      ports.accept(identity);
+      if (!identity.startsWith("data:")) ports.accept(identity);
       if (formats.size >= 65_536) formats.clear();
       formats.set(identity, member(result, "format"));
     }
@@ -197,8 +193,9 @@ export function createModuleHooks(ports: HookedModulePorts) {
     if (kept !== undefined && kept.kind !== kind) { handoff.delete(path); return kept.source; }
     if (bridge === undefined) ports.unhooked?.(path);
     const hooks = probe ? [] : chain("load");
+    const readSource = (target: string): ModuleSource => kind === "import" && target.startsWith("data:") ? readDataModule(target) : ports.files.read(target, kind);
     if (hooks.length === 0 && bridge === undefined) {
-      const input = ports.files.read(path, kind);
+      const input = readSource(path);
       check?.(input.format);
       return input;
     }
@@ -206,13 +203,16 @@ export function createModuleHooks(ports: HookedModulePorts) {
     const byExtension = { ".mjs": "module", ".cjs": "commonjs", ".json": "json" }[extension(path)];
     const context: Record<string, unknown> = {
       // Under `module.register()` hooks the format is the resolve chain's answer, absent when it gave none.
-      format: bridge !== undefined && formats.has(identity) ? formats.get(identity) : formats.get(identity) ?? (kind === "require" ? byExtension : byExtension ?? null),
+      format: path.startsWith("data:") || (bridge !== undefined && formats.has(identity)) ? formats.get(identity) : formats.get(identity) ?? (kind === "require" ? byExtension : byExtension ?? null),
       importAttributes: kind === "import" ? { ...attributes } : undefined,
       conditions: [...(kind === "require" ? REQUIRE_CONDITIONS : IMPORT_CONDITIONS)],
     };
-    const fromDisk = (target: unknown): ModuleSource => ports.files.read(typeof target === "string" && target.startsWith("file:") ? ports.fileURLToPath(target.split(/[?#]/u)[0] ?? target) : path, kind);
+    const fromURL = (target: unknown): ModuleSource => {
+      if (typeof target === "string" && target.startsWith("file:")) return readSource(ports.fileURLToPath(target.split(/[?#]/u)[0] ?? target));
+      return readSource(typeof target === "string" && target.startsWith("data:") ? target : path);
+    };
     const own: Step = target => {
-      const input = fromDisk(target);
+      const input = fromURL(target);
       check?.(input.format);
       if (kind === "import") return { format: input.format, responseURL: target, source: ports.buffer(input.source) };
       // Node names CommonJS for a `require` only when the file's name does (.cjs).
@@ -228,7 +228,7 @@ export function createModuleHooks(ports: HookedModulePorts) {
       // Node reads an imported CommonJS or JSON module itself when the hook names the format without the text.
       if (bridge !== undefined && format === "module") throw invalidReturn("string, array buffer, or typed array", "load", "source", provided);
       if (kind !== "import" || (format !== "commonjs" && format !== "json")) throw invalidReturn("a string, an ArrayBuffer, or a TypedArray", "load", "source", provided);
-      text = fromDisk(url).source;
+      text = fromURL(url).source;
     }
     let source: ModuleSource;
     if (kind === "require") source = { source: text, format: format === "module" ? "module" : path.endsWith(".json") ? "json" : "commonjs" };

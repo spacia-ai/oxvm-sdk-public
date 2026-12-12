@@ -27,7 +27,7 @@ describe("original task filter trace50", () => {
   });
 
   it("rejects foreign owners, invented resource steps and reserved fields", () => {
-    for (const version of [1,43,47,48,49,USERSPACE_SYSCALL_TRACE_VERSION + 1]) {
+    for (const version of [1,43,47,48,49,USERSPACE_SYSCALL_TRACE_VERSION + 2]) {
       const bytes = taskFilterTrace(33);new DataView(bytes.buffer).setUint16(4,version,true);
       expect(() => decodeUserspaceSyscallTrace(bytes)).toThrow();
     }

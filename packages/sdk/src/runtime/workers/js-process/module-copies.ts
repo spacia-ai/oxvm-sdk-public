@@ -31,10 +31,13 @@ const holderName = (holder: CopyHolder): string => holder.kind === "spawn" ? "sp
 const aborted = (signal: AbortSignal): boolean => signal.aborted;
 const cancellation = (): VMError => new VMError("ABORTED", "Preparing the module's files was cancelled");
 
+/** Bounded number of concurrent SHA-256 verifications in ModuleCopies. */
+const MAX_CONCURRENT_HASHES = 4;
+
 export class ModuleCopies {
   readonly #entries = new Map<CopyKey, Entry>();
-  /** Checks run one after another, so at most one file's bytes are read at a time. */
-  #checks: Promise<unknown> = Promise.resolve();
+  #activeHashes = 0;
+  readonly #hashWaiters: (() => void)[] = [];
 
   /** The bytes the store holds or is checking: what counts against the budget. */
   get bytes(): number {
@@ -113,8 +116,22 @@ export class ModuleCopies {
   /** The VM is going away: every copy, including the spawn holder's, is dropped. */
   dispose(): void { this.#entries.clear(); }
 
+  async #withHashSlot<T>(work: () => Promise<T>): Promise<T> {
+    if (this.#activeHashes >= MAX_CONCURRENT_HASHES) {
+      await new Promise<void>(resolve => { this.#hashWaiters.push(resolve); });
+    }
+    this.#activeHashes += 1;
+    try {
+      return await work();
+    } finally {
+      this.#activeHashes -= 1;
+      const next = this.#hashWaiters.shift();
+      next?.();
+    }
+  }
+
   #check(key: CopyKey, request: CopyRequest, blob: Blob): void {
-    const verified = this.#checks.then(async () => {
+    const verified = this.#withHashSlot(async () => {
       const label = request.file === ADAPTER_FILE ? "The adapter bundle" : `Artifact ${request.file}`;
       // A size that differs from the pin is refused without reading the bytes.
       if (blob.size !== request.pin.bytes) throw new IntegrityError(`${label} is ${blob.size > request.pin.bytes ? "larger" : "shorter"} than its pin`, request.file);
@@ -122,7 +139,6 @@ export class ModuleCopies {
       await verifyPinned(bytes, request.pin, label, request.file);
       return new Blob([bytes]);
     });
-    this.#checks = verified.catch(() => undefined);
     const entry: Entry = { bytes: request.pin.bytes, verified, holders: new Set() };
     // A failed check keeps nothing: its holders fail, and the key counts as missing again.
     verified.catch(() => { if (this.#entries.get(key) === entry) this.#entries.delete(key); });

@@ -11,7 +11,10 @@ export const JIT_CACHE_BYTES = 2048 * 1024 * 1024;
 /** Match the Rust cache's 2 GiB limit to avoid recompiling the one-file typecheck's modules.
  * This accounts for module bytes; browser memory also includes compiled code and metadata. */
 export const USERSPACE_JIT_CACHE_BYTES = JIT_CACHE_BYTES;
-export const JIT_DISPATCH_TABLE_ENTRIES = 65_536;
+/** Initial funcref table allocation per VM; grows lazily in `JIT_DISPATCH_TABLE_GROW_CHUNK` steps. */
+export const JIT_DISPATCH_TABLE_INITIAL_ENTRIES = 65_536;
+export const JIT_DISPATCH_TABLE_GROW_CHUNK = 65_536;
+export const JIT_DISPATCH_TABLE_ENTRIES = 262_144;
 export const JIT_REGION_MAX_INSTRUCTIONS = 4_096;
 /** Tier-1 modules one linked JIT module holds; the core links no more (`MAX_LINKED_MEMBERS`). */
 export const MAX_LINKED_JIT_MEMBERS = 256;
@@ -121,4 +124,35 @@ export function findContiguousJitSlots(
   };
 
   return scan(start, capacity) ?? scan(0, start);
+}
+
+/** Current shared slot capacity across the normal and recording dispatch tables. */
+export function jitDispatchTableCapacity(
+  dispatchTable: Pick<WebAssembly.Table, "length">,
+  recordingTable: Pick<WebAssembly.Table, "length">,
+): number {
+  return Math.min(dispatchTable.length, recordingTable.length, JIT_DISPATCH_TABLE_ENTRIES);
+}
+
+/**
+ * Lazily expands both dispatch tables by up to `JIT_DISPATCH_TABLE_GROW_CHUNK` slots up to
+ * `JIT_DISPATCH_TABLE_ENTRIES`. On `RangeError`, leaves usable capacity at
+ * `min(dispatchTable.length, recordingTable.length)` so callers fall back to CLOCK eviction.
+ */
+export function growJitDispatchTables(
+  dispatchTable: Pick<WebAssembly.Table, "length" | "grow">,
+  recordingTable: Pick<WebAssembly.Table, "length" | "grow">,
+): number {
+  const current = jitDispatchTableCapacity(dispatchTable, recordingTable);
+  const target = Math.min(current + JIT_DISPATCH_TABLE_GROW_CHUNK, JIT_DISPATCH_TABLE_ENTRIES);
+  if (target <= current) return current;
+  try {
+    const dispatchDelta = target - dispatchTable.length;
+    if (dispatchDelta > 0) dispatchTable.grow(dispatchDelta);
+    const recordingDelta = target - recordingTable.length;
+    if (recordingDelta > 0) recordingTable.grow(recordingDelta);
+  } catch (error) {
+    if (!(error instanceof RangeError)) throw error;
+  }
+  return jitDispatchTableCapacity(dispatchTable, recordingTable);
 }

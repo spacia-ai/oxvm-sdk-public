@@ -86,6 +86,29 @@ export function decodeAdmissionRecord(record: Uint8Array): LicenseStatus {
   throw new VMError("CORE_LOAD_FAILED", "the engine returned a malformed license record");
 }
 
+/** Runs the engine's license admission on an already-instantiated engine instance. */
+export function admitLicenseInstance(
+  instance: Pick<WebAssembly.Instance, "exports">,
+  memory: WebAssembly.Memory,
+  input: AdmissionInput,
+): LicenseStatus {
+  const call = (name: string, ...args: (number | bigint)[]): number => {
+    const value: unknown = instance.exports[name];
+    if (typeof value !== "function") throw new VMError("CORE_LOAD_FAILED", `the engine has no ${name}`);
+    const result: unknown = Reflect.apply(value, undefined, args);
+    if (typeof result !== "number") throw new VMError("CORE_LOAD_FAILED", `${name} returned no status`);
+    // The core's exports return u32, which Wasm hands to JavaScript as a signed i32.
+    return result >>> 0;
+  };
+  const bytes = encodeAdmissionInput(input);
+  if (call("oxidevm_staging_resize", bytes.length) !== STATUS_OK) throw new VMError("CORE_LOAD_FAILED", "the engine refused the license input");
+  new Uint8Array(memory.buffer, call("oxidevm_staging_ptr"), bytes.length).set(bytes);
+  if (call("oxidevm_license_admit", bytes.length, BigInt(Math.max(0, Math.floor(input.nowSeconds)))) !== STATUS_OK) {
+    throw new VMError("INVALID_ARGUMENT", "the engine could not read the license input");
+  }
+  return decodeAdmissionRecord(new Uint8Array(memory.buffer, call("oxidevm_result_ptr"), call("oxidevm_result_len")).slice());
+}
+
 /** Runs the engine's admission on its verified module: its bytes, or the Blob URL that holds them. */
 export async function admitLicense(module: BufferSource | string | WebAssembly.Module, input: AdmissionInput): Promise<LicenseStatus> {
   const compiled = module instanceof WebAssembly.Module ? module : await WebAssembly.compile(typeof module === "string" ? await (await fetch(module)).arrayBuffer() : module);
@@ -98,21 +121,7 @@ export async function admitLicense(module: BufferSource | string | WebAssembly.M
   }
   const instance = await WebAssembly.instantiate(compiled, imports);
   if (sharedMemory !== undefined) initializeFirstSharedInstance(instance, sharedMemory);
-  const call = (name: string, ...args: (number | bigint)[]): number => {
-    const value: unknown = instance.exports[name];
-    if (typeof value !== "function") throw new VMError("CORE_LOAD_FAILED", `the engine has no ${name}`);
-    const result: unknown = Reflect.apply(value, undefined, args);
-    if (typeof result !== "number") throw new VMError("CORE_LOAD_FAILED", `${name} returned no status`);
-    // The core's exports return u32, which Wasm hands to JavaScript as a signed i32.
-    return result >>> 0;
-  };
   const memory = instance.exports["memory"];
   if (!(memory instanceof WebAssembly.Memory)) throw new VMError("CORE_LOAD_FAILED", "the engine exports no memory");
-  const bytes = encodeAdmissionInput(input);
-  if (call("oxidevm_staging_resize", bytes.length) !== STATUS_OK) throw new VMError("CORE_LOAD_FAILED", "the engine refused the license input");
-  new Uint8Array(memory.buffer, call("oxidevm_staging_ptr"), bytes.length).set(bytes);
-  if (call("oxidevm_license_admit", bytes.length, BigInt(Math.max(0, Math.floor(input.nowSeconds)))) !== STATUS_OK) {
-    throw new VMError("INVALID_ARGUMENT", "the engine could not read the license input");
-  }
-  return decodeAdmissionRecord(new Uint8Array(memory.buffer, call("oxidevm_result_ptr"), call("oxidevm_result_len")).slice());
+  return admitLicenseInstance(instance, memory, input);
 }

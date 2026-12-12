@@ -35,7 +35,7 @@ function linux(operation: AssistanceOperation): AssistanceResult {
 
 it("copies bounded partial writes, modes and aliases through all fs forms without truncating its source", async () => {
   const root = native.mkdtempSync(join(tmpdir(), "oxidevm-copy-")), source = join(root, "source"), target = join(root, "target");
-  const sync = createSyncFiles(linux, () => root, 10), callbacks = createAsyncFiles(operation => Promise.resolve(linux(operation)), () => root, createAsyncContext(), () => () => {}, undefined, { copyOpenMode: 10 });
+  const sync = createSyncFiles(linux, () => root, { copy: 10 }), callbacks = createAsyncFiles(operation => Promise.resolve(linux(operation)), () => root, createAsyncContext(), () => () => {}, undefined, { openModes: { copy: 10 } });
   try {
     const bytes = Buffer.alloc(150000, 42);
     native.writeFileSync(source, bytes); native.chmodSync(source, 0o751);
@@ -58,7 +58,7 @@ it("closes both descriptions and removes a partial destination after a failed co
     if (result.kind === "opened") live.add(result.fd);
     if (operation.kind === "close" && result.kind === "unit") live.delete(operation.fd);
     return result;
-  }, () => root, 10);
+  }, () => root, { copy: 10 });
   try {
     native.writeFileSync(source, "source");
     expect(failure(() => fs.copyFileSync(source, target))).toMatchObject({ code: "ENOSPC", syscall: "copyfile", path: source, dest: target });

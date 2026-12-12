@@ -2,8 +2,8 @@ import { exactKeys, integer, record, string } from "../decode.js";
 import { VMError } from "../errors.js";
 import { decodeSnapshotRef, MAX_APP_DATA_BYTES, SNAPSHOT_KINDS, type SnapshotKind } from "../protocol/snapshots.js";
 import { decodeObjectRef, decodeImageName, decodeKind, decodeLabel, decodeParent, decodeHash, invalidManifest, MAX_LABEL_BYTES } from "./snapshot-manifest-fields.js";
-import { decodeUserspaceManifest, encodeUserspaceManifest, isUserspaceSnapshotSchema, LEGACY_USERSPACE_SNAPSHOT_SCHEMA, USERSPACE_SNAPSHOT_SCHEMA, userspaceObjects, type UserspaceSnapshotManifest } from "./snapshot-userspace-manifest.js";
-export { USERSPACE_SNAPSHOT_SCHEMA } from "./snapshot-userspace-manifest.js";
+import { decodeUserspaceManifest, encodeUserspaceManifest, isUserspaceSnapshotSchema, LEGACY_USERSPACE_SNAPSHOT_SCHEMA, userspaceObjects, type UserspaceSnapshotManifest } from "./snapshot-userspace-manifest.js";
+export { USERSPACE_SNAPSHOT_SCHEMA, X86_USERSPACE_SNAPSHOT_SCHEMA, isUserspaceSnapshotSchema } from "./snapshot-userspace-manifest.js";
 export type { UserspaceSnapshotManifest, SnapshotStream } from "./snapshot-userspace-manifest.js";
 
 /**
@@ -66,6 +66,9 @@ export type SnapshotDisk =
     };
 
 export type SnapshotManifest = SystemSnapshotManifest | UserspaceSnapshotManifest;
+export function isUserspaceManifest(manifest: SnapshotManifest): manifest is UserspaceSnapshotManifest {
+  return isUserspaceSnapshotSchema(manifest.schema);
+}
 export type SnapshotMode = "system" | "userspace";
 export function snapshotMode(manifest: SnapshotManifest): SnapshotMode {
   return manifest.schema === 2 ? "system" : manifest.mode;
@@ -158,7 +161,7 @@ export function objectRef(ref: ObjectRef): ObjectRef {
 
 /** Every stored object a manifest needs: machine record, boot assets, RAM and disk chunks. */
 export function manifestObjects(manifest: SnapshotManifest): ObjectRef[] {
-  if (manifest.schema === USERSPACE_SNAPSHOT_SCHEMA) return userspaceObjects(manifest);
+  if (isUserspaceManifest(manifest)) return userspaceObjects(manifest);
   const refs: ObjectRef[] = [manifest.machine.record, manifest.assets.kernel, ...manifest.ram];
   if (manifest.assets.initrd !== undefined) refs.push(manifest.assets.initrd);
   if (manifest.host?.agent !== undefined) refs.push(manifest.host.agent);
@@ -180,7 +183,7 @@ export function snapshotChunkLength(index: number, totalBytes: number): number {
 
 /** Canonical bytes: fixed key order, so the commit marker hash is reproducible. */
 export function encodeSnapshotManifest(manifest: SnapshotManifest): Uint8Array<ArrayBuffer> {
-  if (manifest.schema === USERSPACE_SNAPSHOT_SCHEMA) return encodeUserspaceManifest(manifest);
+  if (isUserspaceManifest(manifest)) return encodeUserspaceManifest(manifest);
   const disk = manifest.disk;
   const canonical = {
     schema: manifest.schema,

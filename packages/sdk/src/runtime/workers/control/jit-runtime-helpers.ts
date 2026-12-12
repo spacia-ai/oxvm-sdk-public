@@ -2,6 +2,7 @@ import { VMError } from "../../errors.js";
 import { equalBytes } from "../../equal-bytes.js";
 import {
   type CoreRunExit,
+  JIT_ADDRESS_SPACE_OFFSET,
   JIT_DISPATCH_SLOT_GENERATIONS_OFFSET,
   decodeJitDispatchGeneration,
   decodeJitModuleExit,
@@ -15,6 +16,24 @@ import {
 import { type Core, type JitBlock, callNumber } from "./core.js";
 
 export const TRACE_RECORDING_INVOCATION_PERIOD = 64;
+const USERSPACE_TRACE_WARMUP_PERIODS: readonly number[] = [6, 8, 12, 16];
+const MAX_USERSPACE_TRACE_WARMUP_DEFERS = 12;
+
+export function readJitAddressSpace(
+  memory: { readonly buffer: ArrayBufferLike },
+  contextPointer: number,
+  contextLength: number,
+): bigint | undefined {
+  const end = JIT_ADDRESS_SPACE_OFFSET + 8;
+  if (contextLength < end || contextPointer < 0 || contextPointer + end > memory.buffer.byteLength) {
+    return undefined;
+  }
+  const space = new DataView(memory.buffer).getBigUint64(
+    contextPointer + JIT_ADDRESS_SPACE_OFFSET,
+    true,
+  );
+  return space === 0n ? undefined : space;
+}
 
 export function assertExecutableArtifactBytes(
   expected: Uint8Array | undefined,
@@ -31,15 +50,45 @@ export function assertExecutableArtifactBytes(
 
 export class TraceRecordingCadence {
   private invocations = 0;
+  private lastWarmupEpoch: bigint | undefined = undefined;
+  private warmupIndex = USERSPACE_TRACE_WARMUP_PERIODS.length;
+  private warmupDefers = 0;
 
   reset(): void {
     this.invocations = 0;
+    this.lastWarmupEpoch = undefined;
+    this.warmupIndex = USERSPACE_TRACE_WARMUP_PERIODS.length;
+    this.warmupDefers = 0;
   }
 
-  takeWindow(): boolean {
+  takeWindow(warmupEpoch?: bigint, deferWarmup?: () => boolean): boolean {
+    if (warmupEpoch !== undefined && warmupEpoch !== this.lastWarmupEpoch) {
+      this.lastWarmupEpoch = warmupEpoch;
+      this.warmupIndex = 0;
+      this.invocations = 0;
+      this.warmupDefers = 0;
+    }
     this.invocations += 1;
-    if (this.invocations < TRACE_RECORDING_INVOCATION_PERIOD) return false;
+    const inWarmup = this.warmupIndex < USERSPACE_TRACE_WARMUP_PERIODS.length;
+    const period = inWarmup
+      ? (USERSPACE_TRACE_WARMUP_PERIODS[this.warmupIndex] ?? TRACE_RECORDING_INVOCATION_PERIOD)
+      : TRACE_RECORDING_INVOCATION_PERIOD;
+    if (this.invocations < period) {
+      return false;
+    }
+    if (
+      inWarmup
+      && this.warmupDefers < MAX_USERSPACE_TRACE_WARMUP_DEFERS
+      && deferWarmup?.() === true
+    ) {
+      this.warmupDefers += 1;
+      return false;
+    }
     this.invocations = 0;
+    this.warmupDefers = 0;
+    if (inWarmup) {
+      this.warmupIndex += 1;
+    }
     return true;
   }
 

@@ -40,7 +40,7 @@ const NOTICE = Uint8Array.from([...new TextEncoder().encode("OXAF"), 1, 0, 0, 0,
 
 /** A fake engine. Operation 6 answers the queued signal notices, operation 7 records a signal exit, and
  * `oxidevm_userspace_js_next` answers the queued completions after calling `onNext`. */
-function runtime({ deferExit = false, notices = [], completions = [], onNext }: { readonly deferExit?: boolean; readonly notices?: Uint8Array[]; readonly completions?: Uint8Array[]; readonly onNext?: () => void } = {}) {
+function runtime({ detachedVersion, timerVersion, deferExit = false, notices = [], completions = [], onNext }: { readonly detachedVersion?: number; readonly timerVersion?: number; readonly deferExit?: boolean; readonly notices?: Uint8Array[]; readonly completions?: Uint8Array[]; readonly onNext?: () => void } = {}) {
   const memory = new WebAssembly.Memory({ initial: 1 });
   let active = true, exits = 0, length = 0, resultLength = 1;
   const submitted: number[] = [], written: string[] = [], reports: { readonly kind: number; readonly detail: string }[] = [], signalExits: { readonly id: bigint; readonly signal: number; readonly length: number }[] = [];
@@ -73,6 +73,14 @@ function runtime({ deferExit = false, notices = [], completions = [], onNext }: 
     () => { submitted.push(new DataView(memory.buffer).getUint32(32, true)); written.push(new TextDecoder().decode(new Uint8Array(memory.buffer, 0, length))); resultLength = 4; new Uint8Array(memory.buffer, 0, 4).fill(0); return 0; },
   ];
   const exports = ["oxidevm_userspace_staging_resize", "oxidevm_userspace_staging_ptr", "oxidevm_userspace_command", "oxidevm_userspace_file_record_len", "oxidevm_userspace_host_complete", "oxidevm_userspace_js_next", "oxidevm_userspace_js_submit"];
+  if (detachedVersion !== undefined) {
+    callbacks.push(() => detachedVersion);
+    exports.push("oxidevm_userspace_js_detached_spawn_version");
+  }
+  if (timerVersion !== undefined) {
+    callbacks.push(() => timerVersion);
+    exports.push("oxidevm_userspace_js_timer_services_version");
+  }
   const leb = (value: number): number[] => { const bytes: number[] = []; do { const byte = value & 127; value >>>= 7; bytes.push(byte | (value === 0 ? 0 : 128)); } while (value !== 0); return bytes; };
   const name = (value: string) => { const bytes = [...new TextEncoder().encode(value)]; return [...leb(bytes.length), ...bytes]; };
   const section = (id: number, body: number[]) => [id, ...leb(body.length), ...body];
@@ -141,7 +149,7 @@ it("accepts three more pending requests for each worker thread the process waits
 
 it("exits an admitted native command when its isolated execution capability is absent", async () => {
   const native = runtime(), driver = new JsProcessWorkers({ runtime: native, active: () => true, wake: () => {} });
-  await expect(driver.run({ ...request, cwd: "/workspace/swc", program: { kind: "native-node", entry: "/workspace/swc/build.cjs", source: { kind: "file" }, input: 3, output: 4, context: { kind: "main" }, profile: { runtime: "node", executable: "/usr/bin/node", runtimeSHA256: "af89883ff1f2dbe825aa7fd55004276e752da3c84391f2709692759bbb61a7ab", identity: "node24-bun1-v1", roots: [{ kind: "dependencies", path: "/workspace/swc/node_modules" }], basis: "no-addons", dependencyGeneration: 11n, artifacts: [], moduleSearchPaths: [], requiredCapabilities: 0, bridgeVersion: 16, operationSet: 0, sharedBufferBudget: 134217728, runtimeBuild: null } } }, new AbortController().signal)).resolves.toBeUndefined();
+  await expect(driver.run({ ...request, cwd: "/workspace/swc", program: { kind: "native-node", entry: "/workspace/swc/build.cjs", source: { kind: "file" }, hostMode: { kind: "bridge", input: 3, output: 4, bridgeVersion: 16 }, context: { kind: "main" }, profile: { runtime: "node", executable: "/usr/bin/node", runtimeSHA256: "af89883ff1f2dbe825aa7fd55004276e752da3c84391f2709692759bbb61a7ab", identity: "node24-bun1-v1", roots: [{ kind: "dependencies", path: "/workspace/swc/node_modules" }], basis: "no-addons", dependencyGeneration: 11n, artifacts: [], moduleSearchPaths: [], requiredCapabilities: 0, operationSet: 0, sharedBufferBudget: 134217728, runtimeBuild: null } } }, new AbortController().signal)).resolves.toBeUndefined();
   expect(native.exits()).toBe(1); expect(TestWorker.latest).toBeUndefined();
 });
 
@@ -232,7 +240,8 @@ it("holds host attention for a same-origin worker's posted request until the dri
   expect(attention.size).toBe(0);
 });
 
-const NATIVE_PROGRAM = { kind: "native-node", entry: "/workspace/swc/build.cjs", source: { kind: "file" }, input: 3, output: 4, context: { kind: "main" }, profile: { runtime: "node", executable: "/usr/bin/node", runtimeSHA256: "af89883ff1f2dbe825aa7fd55004276e752da3c84391f2709692759bbb61a7ab", identity: "node24-bun1-v1", roots: [{ kind: "dependencies", path: "/workspace/swc/node_modules" }], basis: "no-addons", dependencyGeneration: 11n, artifacts: [], moduleSearchPaths: [], requiredCapabilities: 0, bridgeVersion: 16, operationSet: 0, sharedBufferBudget: 134217728, runtimeBuild: null } } as const;
+const NATIVE_PROGRAM = { kind: "native-node", entry: "/workspace/swc/build.cjs", source: { kind: "file" }, hostMode: { kind: "bridge", input: 3, output: 4, bridgeVersion: 16 }, context: { kind: "main" }, profile: { runtime: "node", executable: "/usr/bin/node", runtimeSHA256: "af89883ff1f2dbe825aa7fd55004276e752da3c84391f2709692759bbb61a7ab", identity: "node24-bun1-v1", roots: [{ kind: "dependencies", path: "/workspace/swc/node_modules" }], basis: "no-addons", dependencyGeneration: 11n, artifacts: [], moduleSearchPaths: [], requiredCapabilities: 0, operationSet: 0, sharedBufferBudget: 134217728, runtimeBuild: null } } as const;
+const PROXY_NATIVE_PROGRAM = { ...NATIVE_PROGRAM, hostMode: { kind: "proxy" } } as const;
 const TRANSFORM_ENTRY = { key: "c".repeat(64), module: {
   shape: { imports: [], exports: [], forwards: [], stars: [], dependencies: [], runtimeName: "r", factoryName: "f", topLevelAwait: false },
   registration: { code: "System.register([], function () {})", map: "{}" }, implementation: { code: "function f() {}", map: "{}" } } };
@@ -276,6 +285,32 @@ it("holds host attention for a native process's request from its broker's notice
   expect(noticesTerminated).toBe(1);
 });
 
+it.each([[1, 0, 65557, true], [2, 0, 65557, false], [1, 0, 65553, false], [0, 1, 65557, false],
+  [0, 1, 65558, true], [1, 0, 65558, false], [1, 2, 65558, false], [1, 1, 65556, false]])(
+  "negotiates native service versions %s and %s for operation %s", async (detachedVersion, timerVersion, operation, allowed) => {
+  vi.stubGlobal("crossOriginIsolated", true);
+  const broker = new MessageChannel(), native = runtime({ detachedVersion, timerVersion });
+  const startNotices = () => ({ postMessage: () => {}, terminate: () => {}, addEventListener: () => {} });
+  const driver = new JsProcessWorkers({ runtime: native, nativeExecution: broker.port1, startNotices, active: () => true, wake: () => {} });
+  const spawn = new Promise<MessagePort>(accept => { broker.port2.onmessage = (event: MessageEvent<unknown>) => { const port = record(event.data, "spawn")["port"]; if (port instanceof MessagePort) accept(port); }; broker.port2.start(); });
+  const running = driver.run({ ...request, cwd: "/workspace/swc", program: NATIVE_PROGRAM }, new AbortController().signal);
+  const connection = await spawn;
+  const start = await new Promise<Readonly<Record<string, unknown>>>(accept => { connection.onmessage = (event: MessageEvent<unknown>) => { accept(record(event.data, "start")); }; connection.start(); });
+  const upstream = start["port"];
+  if (!(upstream instanceof MessagePort)) throw new Error("Missing service port");
+  try {
+    const bootstrap = record(start["value"], "native start");
+    expect(bootstrap["detachedSpawnVersion"]).toBe(detachedVersion === 1 ? 1 : undefined);
+    expect(bootstrap["timerServicesVersion"]).toBe(timerVersion === 1 ? 1 : undefined);
+    upstream.postMessage({ version: JS_PROCESS_PROTOCOL_VERSION, type: "request", sequence: 1, sync: false, operation, payload: new Uint8Array() });
+    if (allowed) await vi.waitFor(() => expect(native.submitted).toEqual([operation]));
+    else {
+      await vi.waitFor(() => expect(native.exits()).toBe(1));
+      expect(native.submitted).not.toContain(operation);
+    }
+  } finally { native.retire(); driver.reconcile(); await running; upstream.close(); connection.close(); broker.port2.close(); driver.dispose(); }
+});
+
 it.each([[undefined, []], [[TRANSFORM_ENTRY], [TRANSFORM_ENTRY]]])("starts a native process with its stored lowered modules (%j) and keeps what it reports", async (stored, sent) => {
   vi.stubGlobal("crossOriginIsolated", true);
   const broker = new MessageChannel(), native = runtime(), kept: unknown[] = [];
@@ -294,6 +329,41 @@ it.each([[undefined, []], [[TRANSFORM_ENTRY], [TRANSFORM_ENTRY]]])("starts a nat
     await vi.waitFor(() => expect(kept).toEqual([{ program: NATIVE_PROGRAM, batch: { entries: [TRANSFORM_ENTRY], used: [TRANSFORM_ENTRY.key] } }]));
   } finally { native.retire(); driver.reconcile(); await running; connection.close(); broker.port2.close(); }
   driver.dispose();
+});
+
+it("starts CJS eval launches synchronously without storage load and uses peek for warm namespaces", async () => {
+  vi.stubGlobal("crossOriginIsolated", true);
+  const broker = new MessageChannel(), native = runtime();
+  const startNotices = () => ({ postMessage: () => {}, terminate: () => {}, addEventListener: () => {} });
+  const transforms = {
+    peek: vi.fn(() => [TRANSFORM_ENTRY] as readonly typeof TRANSFORM_ENTRY[]),
+    load: vi.fn(() => Promise.resolve(undefined)),
+    keep: vi.fn(),
+  };
+  const driver = new JsProcessWorkers({ runtime: native, nativeExecution: broker.port1, startNotices, transforms, active: () => true, wake: () => {} });
+  const evalProgram = { ...NATIVE_PROGRAM, entry: "[eval]", source: { kind: "eval" as const, code: "1+1" } };
+  const spawn1 = new Promise<MessagePort>(accept => { broker.port2.onmessage = (event: MessageEvent<unknown>) => { const port = record(event.data, "spawn")["port"]; if (port instanceof MessagePort) accept(port); }; broker.port2.start(); });
+  const run1 = driver.run({ ...request, cwd: "/workspace/swc", args: ["node", "-e", "1+1"], program: evalProgram }, new AbortController().signal);
+  const conn1 = await spawn1;
+  const start1 = await new Promise<Readonly<Record<string, unknown>>>(accept => { conn1.onmessage = (event: MessageEvent<unknown>) => { accept(record(event.data, "start")); }; conn1.start(); });
+  try {
+    expect(record(start1["value"], "native eval start")["transforms"]).toEqual([]);
+    expect(transforms.load).not.toHaveBeenCalled();
+    expect(transforms.peek).not.toHaveBeenCalled();
+  } finally { native.retire(); driver.reconcile(); await run1; conn1.close(); }
+  // File launch hits warm peek synchronously without awaiting load.
+  const native2 = runtime();
+  const driver2 = new JsProcessWorkers({ runtime: native2, nativeExecution: broker.port1, startNotices, transforms, active: () => true, wake: () => {} });
+  const spawn2 = new Promise<MessagePort>(accept => { broker.port2.onmessage = (event: MessageEvent<unknown>) => { const port = record(event.data, "spawn")["port"]; if (port instanceof MessagePort) accept(port); }; });
+  const run2 = driver2.run({ ...request, cwd: "/workspace/swc", program: NATIVE_PROGRAM }, new AbortController().signal);
+  const conn2 = await spawn2;
+  const start2 = await new Promise<Readonly<Record<string, unknown>>>(accept => { conn2.onmessage = (event: MessageEvent<unknown>) => { accept(record(event.data, "start")); }; conn2.start(); });
+  try {
+    expect(record(start2["value"], "native file start")["transforms"]).toEqual([TRANSFORM_ENTRY]);
+    expect(transforms.peek).toHaveBeenCalledWith(NATIVE_PROGRAM);
+    expect(transforms.load).not.toHaveBeenCalled();
+  } finally { native2.retire(); driver2.reconcile(); await run2; conn2.close(); broker.port2.close(); }
+  driver.dispose(); driver2.dispose();
 });
 
 it("reports a classified failure to Rust, remembers it and explains the next run in one sentence", async () => {
@@ -346,8 +416,8 @@ function signalNotice(signal: number, flags: number, { generation = 1n, id = 1n,
   return new Writer().raw(new TextEncoder().encode("OXCS")).u32(2).u64(generation).u64(id).u32(pid).u8(signal).u8(flags).u32(0).u32(2).u32(1000).u64(0n).finish();
 }
 /** OXJP 1: Rust's completion of request `sequence` of the test request. */
-function completion(sequence: number, errno: number): Uint8Array {
-  return new Writer().raw(new TextEncoder().encode("OXJP")).u32(1).u64(1n).u64(1n).u64(BigInt(sequence)).u32(3).u32(errno).u64(0n).blob(new Uint8Array()).finish();
+function completion(sequence: number, errno: number, payload: Uint8Array = new Uint8Array()): Uint8Array {
+  return new Writer().raw(new TextEncoder().encode("OXJP")).u32(1).u64(1n).u64(1n).u64(BigInt(sequence)).u32(3).u32(errno).u64(payload.byteLength).blob(payload).finish();
 }
 const NUDGE = { version: JS_PROCESS_PROTOCOL_VERSION, type: "signal" } as const;
 function isNudge(message: unknown): boolean { return typeof message === "object" && message !== null && Reflect.get(message, "type") === "signal"; }
@@ -598,9 +668,16 @@ async function probeLaunch(native: ReturnType<typeof runtime>, remembered: unkno
   const spawn = new Promise<MessagePort>(accept => { broker.port2.onmessage = (event: MessageEvent<unknown>) => { const port = record(event.data, "spawn")["port"]; if (port instanceof MessagePort) accept(port); }; broker.port2.start(); });
   const running = driver.run({ ...request, cwd: "/workspace/swc", program: PROBE_PROGRAM }, new AbortController().signal);
   const connection = await spawn;
-  await new Promise<void>(accept => { connection.onmessage = () => { accept(); }; connection.start(); });
-  const send = (value: unknown) => { connection.postMessage({ version: 2, type: "message", value }); };
-  return { driver, running, send, close: () => { connection.close(); broker.port2.close(); } };
+  const service = await new Promise<MessagePort>((accept, reject) => {
+    connection.onmessage = (event: MessageEvent<unknown>) => {
+      const port = record(event.data, "trial start")["port"];
+      if (port instanceof MessagePort) accept(port);
+      else reject(new Error("Missing trial service port"));
+    };
+    connection.start();
+  });
+  const send = (value: unknown) => { connection.postMessage({ version: NATIVE_BROKER_PROCESS_VERSION, type: "message", value }); };
+  return { driver, running, send, service, close: () => { service.close(); connection.close(); broker.port2.close(); } };
 }
 
 it("turns a trial load's report into its add-on's verdict, never a notice", async () => {
@@ -633,6 +710,39 @@ it("tells Rust when a trial load's first and hard deadlines pass", async () => {
   } finally { vi.useRealTimers(); }
 });
 
+it("delivers a pending trial read once after the waiting launch falls back to Linux", async () => {
+  vi.useFakeTimers();
+  try {
+    const admitted = Promise.withResolvers<undefined>();
+    const native = runtime({ onNext: () => { admitted.resolve(undefined); } });
+    const probe = await probeLaunch(native);
+    try {
+      const reply = new Promise<unknown>(accept => {
+        probe.service.onmessage = (event: MessageEvent<unknown>) => { accept(event.data); };
+        probe.service.start();
+      });
+      const payload = new Writer().u64(PROBE_PROGRAM.hostMode.input).u64(65_536).finish();
+      probe.service.postMessage({ version: JS_PROCESS_PROTOCOL_VERSION, type: "request", sequence: 1, sync: false, operation: 0, payload });
+      await admitted.promise;
+      expect(native.submitted).toEqual([0]);
+      await vi.advanceTimersByTimeAsync(TRIAL_DEADLINES.first);
+      expect(native.trialOperations).toEqual([{ operation: 9, payload: [0] }]);
+      expect(native.exits()).toBe(0);
+
+      const bytes = Uint8Array.of(0, 0xff, 1, 0);
+      native.completions.push(completion(1, 0, bytes));
+      probe.driver.reconcile();
+      await expect(reply).resolves.toEqual({ version: JS_PROCESS_PROTOCOL_VERSION, type: "reply", sequence: 1, errno: 0, value: 4n, payload: bytes });
+      probe.send({ version: JS_PROCESS_PROTOCOL_VERSION, type: "exit", code: 0 });
+      await probe.running;
+      await vi.advanceTimersByTimeAsync(TRIAL_DEADLINES.hard);
+      expect(native.submitted).toEqual([0]);
+      expect(native.trialOperations).toEqual([{ operation: 9, payload: [0] }]);
+      expect(native.exits()).toBe(1);
+    } finally { probe.driver.dispose(); probe.close(); }
+  } finally { vi.useRealTimers(); }
+});
+
 it("ignores trial messages from an ordinary program", async () => {
   vi.stubGlobal("Worker", TestWorker);
   const native = runtime();
@@ -655,4 +765,48 @@ it("suspends trial loads for a save until none runs, then resumes them", async (
   native.trials.running = 1;
   const aborted = new AbortController(); aborted.abort();
   await expect(driver.suspendTrials(aborted.signal)).rejects.toThrow("did not stop");
+});
+
+it("forwards OXCS signal notices and accepts signaled exits for proxy native launches, and refuses signaled exits for bridge launches", async () => {
+  vi.stubGlobal("crossOriginIsolated", true);
+  const broker = new MessageChannel(), notices: Uint8Array[] = [];
+  const native = runtime({ notices });
+  const startNotices = () => ({ postMessage: () => {}, terminate: () => {}, addEventListener: () => {} });
+  const driver = new JsProcessWorkers({ runtime: native, nativeExecution: broker.port1, startNotices, active: () => true, wake: () => {} });
+  const spawn = new Promise<MessagePort>(accept => { broker.port2.onmessage = (event: MessageEvent<unknown>) => { const port = record(event.data, "spawn")["port"]; if (port instanceof MessagePort) accept(port); }; broker.port2.start(); });
+  const running = driver.run({ ...request, cwd: "/workspace/swc", program: PROXY_NATIVE_PROGRAM }, new AbortController().signal);
+  const connection = await spawn;
+  const start = await new Promise<Readonly<Record<string, unknown>>>(accept => { connection.onmessage = (event: MessageEvent<unknown>) => { accept(record(event.data, "start")); }; connection.start(); });
+  const service = start["port"];
+  if (!(service instanceof MessagePort)) throw new Error("Missing proxy native service port");
+  const received: unknown[] = [];
+  service.onmessage = (event: MessageEvent<unknown>) => { received.push(event.data); }; service.start();
+  try {
+    notices.push(signalNotice(2, 0b01));
+    driver.reconcile();
+    await vi.waitFor(() => expect(received).toEqual([
+      { version: JS_PROCESS_PROTOCOL_VERSION, type: "signal-notice", signal: 2, interrupt: false, code: 0, sender: 2, uid: 1000, value: 0n },
+    ]));
+    service.postMessage({ version: JS_PROCESS_PROTOCOL_VERSION, type: "signaled", signal: 15 });
+    await running;
+    expect(native.signalExits).toEqual([{ id: 1n, signal: 15, length: 22 }]);
+  } finally { native.retire(); driver.reconcile(); await running; service.close(); connection.close(); broker.port2.close(); }
+  driver.dispose();
+
+  // Bridge native launches still refuse signaled exits.
+  const bridgeBroker = new MessageChannel(), bridgeNative = runtime();
+  const bridgeDriver = new JsProcessWorkers({ runtime: bridgeNative, nativeExecution: bridgeBroker.port1, startNotices, active: () => true, wake: () => {} });
+  const bridgeSpawn = new Promise<MessagePort>(accept => { bridgeBroker.port2.onmessage = (event: MessageEvent<unknown>) => { const port = record(event.data, "spawn")["port"]; if (port instanceof MessagePort) accept(port); }; bridgeBroker.port2.start(); });
+  const bridgeRun = bridgeDriver.run({ ...request, cwd: "/workspace/swc", program: NATIVE_PROGRAM }, new AbortController().signal);
+  const bridgeConn = await bridgeSpawn;
+  const bridgeStart = await new Promise<Readonly<Record<string, unknown>>>(accept => { bridgeConn.onmessage = (event: MessageEvent<unknown>) => { accept(record(event.data, "start")); }; bridgeConn.start(); });
+  const bridgeService = bridgeStart["port"];
+  if (!(bridgeService instanceof MessagePort)) throw new Error("Missing bridge native service port");
+  try {
+    bridgeService.postMessage({ version: JS_PROCESS_PROTOCOL_VERSION, type: "signaled", signal: 15 });
+    await bridgeRun;
+    expect(bridgeNative.signalExits).toEqual([]);
+    expect(bridgeNative.exits()).toBe(1);
+  } finally { bridgeNative.retire(); bridgeDriver.reconcile(); await bridgeRun; bridgeService.close(); bridgeConn.close(); bridgeBroker.port2.close(); }
+  bridgeDriver.dispose();
 });

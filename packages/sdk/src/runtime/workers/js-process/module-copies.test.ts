@@ -115,4 +115,28 @@ describe("verified module copies", () => {
     await expect(holding).rejects.toMatchObject({ code: "ABORTED" });
     expect(store.bytes).toBe(0);
   });
+
+  it("verifies multiple supplied copies concurrently within the bounded hash pool", async () => {
+    const files = await Promise.all([
+      file("adapter.mjs", ADAPTER),
+      file("a.bin", Uint8Array.of(1, 2, 3)),
+      file("b.bin", Uint8Array.of(4, 5, 6)),
+      file("c.bin", Uint8Array.of(7, 8, 9)),
+      file("d.bin", Uint8Array.of(10, 11, 12)),
+    ]);
+    const original = crypto.subtle.digest.bind(crypto.subtle);
+    let inFlight = 0, peak = 0;
+    vi.spyOn(crypto.subtle, "digest").mockImplementation(async (algorithm, bytes) => {
+      inFlight += 1;
+      peak = Math.max(peak, inFlight);
+      await new Promise(resolve => { setTimeout(resolve, 10); });
+      inFlight -= 1;
+      return original(algorithm, bytes);
+    });
+    const store = new ModuleCopies();
+    const copies = await store.hold({ kind: "spawn" }, files, supplied(files), live());
+    expect(copies.size).toBe(files.length);
+    expect(peak).toBeGreaterThan(1);
+    expect(peak).toBeLessThanOrEqual(4);
+  });
 });

@@ -82,6 +82,36 @@ describe("worker-local JIT compilation", () => {
     expect(() => cadence.advance(2n, 1n)).toThrow("retired count moved backwards");
     cadence.reset();
     expect(cadence.takeWindow()).toBe(false);
+
+    // Userspace address-space transitions run spaced [6, 8, 12, 16] warmup windows before
+    // steady-state 64 so short-lived ELF spawns skip trace recording while multi-phase hot loops
+    // and Node promote promptly.
+    const hits: number[] = [];
+    for (let invocation = 1; invocation <= 115; invocation += 1) {
+      if (cadence.takeWindow(7n)) hits.push(invocation);
+    }
+    expect(hits).toEqual([6, 14, 26, 42, 106]);
+    const nextSpaceHits: number[] = [];
+    for (let invocation = 1; invocation <= 45; invocation += 1) {
+      if (cadence.takeWindow(8n)) nextSpaceHits.push(invocation);
+    }
+    expect(nextSpaceHits).toEqual([6, 14, 26, 42]);
+
+    // Deferring warmup while off-thread Tier-1 compiles are in flight delays recording until
+    // compiles settle, while bounding deferral so continuous compiles never starve Tier 2.
+    let compiling = true;
+    const deferredHits: number[] = [];
+    for (let invocation = 1; invocation <= 12; invocation += 1) {
+      if (invocation === 9) compiling = false;
+      if (cadence.takeWindow(9n, () => compiling)) deferredHits.push(invocation);
+    }
+    expect(deferredHits).toEqual([9]);
+
+    const boundedHits: number[] = [];
+    for (let invocation = 1; invocation <= 20; invocation += 1) {
+      if (cadence.takeWindow(10n, () => true)) boundedHits.push(invocation);
+    }
+    expect(boundedHits).toEqual([18]);
   });
 
   it("compiles and instantiates in immediate install mode without a promise or worker turn", () => {
@@ -463,16 +493,16 @@ describe("profile edge sampling", () => {
       view.setUint32(JIT_TRACE_RECORD_COUNT_OFFSET, 1, true);
       view.setUint32(JIT_TRACE_RECORD_DROPPED_OFFSET, 0, true);
       view.setBigUint64(JIT_TRACE_RECORD_TOTAL_OFFSET, 1n, true);
-      view.setUint16(JIT_TRACE_RECORDS_OFFSET, source.slot, true);
-      view.setUint16(JIT_TRACE_RECORDS_OFFSET + 2, target.slot, true);
-      view.setUint16(JIT_TRACE_RECORDS_OFFSET + 4, 0, true);
-      view.setUint16(JIT_TRACE_RECORDS_OFFSET + 6, 0, true);
-      view.setUint8(JIT_TRACE_RECORDS_OFFSET + 8, 1);
-      view.setUint32(JIT_TRACE_RECORDS_OFFSET + 12, 1, true);
-      view.setBigUint64(JIT_TRACE_RECORDS_OFFSET + 16, 0x2000n, true);
-      view.setUint32(JIT_TRACE_RECORDS_OFFSET + 24, sourceDispatchGeneration, true);
+      view.setUint32(JIT_TRACE_RECORDS_OFFSET, source.slot, true);
+      view.setUint32(JIT_TRACE_RECORDS_OFFSET + 4, target.slot, true);
+      view.setUint16(JIT_TRACE_RECORDS_OFFSET + 8, 0, true);
+      view.setUint16(JIT_TRACE_RECORDS_OFFSET + 10, 0, true);
+      view.setUint8(JIT_TRACE_RECORDS_OFFSET + 12, 1);
+      view.setUint32(JIT_TRACE_RECORDS_OFFSET + 16, 1, true);
+      view.setBigUint64(JIT_TRACE_RECORDS_OFFSET + 24, 0x2000n, true);
+      view.setUint32(JIT_TRACE_RECORDS_OFFSET + 32, sourceDispatchGeneration, true);
       view.setUint32(
-        JIT_TRACE_RECORDS_OFFSET + 28,
+        JIT_TRACE_RECORDS_OFFSET + 36,
         target.dispatchGeneration,
         true,
       );
@@ -518,8 +548,8 @@ describe("profile edge sampling", () => {
     target.bindings.set("target-binding", { ...target, key: "target-binding", profileModuleId: "0000000000000004" });
     source.profileModuleId = "0000000000000005";
     target.profileModuleId = "0000000000000006";
-    view.setBigUint64(JIT_TRACE_RECORDS_OFFSET + 32, 3n, true);
-    view.setBigUint64(JIT_TRACE_RECORDS_OFFSET + 40, 4n, true);
+    view.setBigUint64(JIT_TRACE_RECORDS_OFFSET + 40, 3n, true);
+    view.setBigUint64(JIT_TRACE_RECORDS_OFFSET + 48, 4n, true);
     state.profileJitEdgeSamples.clear();
     writeEdge(source.dispatchGeneration);
     expect([...state.profileJitEdgeSamples.values()]).toMatchObject([{
@@ -531,7 +561,7 @@ describe("profile edge sampling", () => {
   it("retains more exact edge identities than the dispatch table capacity", () => {
     const memory = new WebAssembly.Memory({ initial: CONTEXT_PAGES });
     const source = {
-      ...block(emptyInstance(), "source", 2),
+      ...block(emptyInstance(), "source", 131_072),
       profileModuleId: "0123456789abcdef",
       cacheKey: 11n,
       instructions: Array.from({ length: 16_385 }, (_, index) => ({
@@ -542,7 +572,7 @@ describe("profile edge sampling", () => {
       })),
     };
     const target = {
-      ...block(emptyInstance(), "target", 3),
+      ...block(emptyInstance(), "target", 262_143),
       profileModuleId: "fedcba9876543210",
       cacheKey: 12n,
       instructions: [{ rip: 0x2000n, semantic: 8, retired: 1, instructionForm: 4 }],
@@ -564,15 +594,15 @@ describe("profile edge sampling", () => {
       view.setUint32(JIT_TRACE_RECORD_COUNT_OFFSET, 1, true);
       view.setUint32(JIT_TRACE_RECORD_DROPPED_OFFSET, 0, true);
       view.setBigUint64(JIT_TRACE_RECORD_TOTAL_OFFSET, 1n, true);
-      view.setUint16(offset, source.slot, true);
-      view.setUint16(offset + 2, target.slot, true);
-      view.setUint16(offset + 4, index, true);
-      view.setUint16(offset + 6, 0, true);
-      view.setUint8(offset + 8, 0);
-      view.setUint32(offset + 12, 1, true);
-      view.setBigUint64(offset + 16, 0x2000n, true);
-      view.setUint32(offset + 24, source.dispatchGeneration, true);
-      view.setUint32(offset + 28, target.dispatchGeneration, true);
+      view.setUint32(offset, source.slot, true);
+      view.setUint32(offset + 4, target.slot, true);
+      view.setUint16(offset + 8, index, true);
+      view.setUint16(offset + 10, 0, true);
+      view.setUint8(offset + 12, 0);
+      view.setUint32(offset + 16, 1, true);
+      view.setBigUint64(offset + 24, 0x2000n, true);
+      view.setUint32(offset + 32, source.dispatchGeneration, true);
+      view.setUint32(offset + 36, target.dispatchGeneration, true);
       drainJitProfileSamples(state, 0);
     }
 
@@ -707,6 +737,149 @@ it.each(["live eviction", "dormant retirement"] as const)("keeps the 16-byte eli
   expect(core.jitBlockBytes).toBe(0);
   expect(core.dormantJitBlockBytes).toBe(0);
   expect(jitBlockBytes(core)).toBe(0);
+});
+
+it("dispatch-slot eviction releases eager blocks without executable bytes instead of parking them dormant", () => {
+  const { core } = recordingCore(0, CONTEXT_PAGES);
+  const instance = instantiateJitModule(moduleWithTraces(), {});
+  const codeUnit = core.jitCode.register(instance, 4096);
+  const block = installJitBlock(
+    core,
+    128,
+    instance,
+    {
+      cacheKey: 11n,
+      bindingKey: "b:128",
+      artifactCacheKey: 11n,
+      artifact: { kind: "dynamic" },
+      key: "b:128",
+      tier: "tier1",
+      instructions: [],
+      profileModuleId: null,
+      compileGeneration: 1,
+      codeUnit,
+      bindingId: 1n,
+      eagerWithoutExecutableBytes: true,
+    },
+    instance.exports["trace"],
+    instance.exports["record_trace"],
+  );
+  core.jitCode.addMember(codeUnit);
+  evictJitBlock(core, block, "dispatch-slot");
+  expect(core.jitBlocks.has(block.key)).toBe(false);
+  expect(core.dormantJitBlocks.has(block.key)).toBe(false);
+  expect(core.dormantJitBlockBytes).toBe(0);
+  expect(core.jitCode.liveBytes).toBe(0);
+});
+
+it("retaining a full-module alias on an eager block captures its executable prefix bytes", () => {
+  const { core } = recordingCore(0, CONTEXT_PAGES);
+  const prefix = accountingPrefix();
+  const suffix = accountingSuffix(7n);
+  const alias = accountingJoin(prefix, suffix);
+  const instance = instantiateJitModule(prefix, {});
+  const block = installJitBlock(
+    core,
+    prefix.byteLength,
+    instance,
+    {
+      cacheKey: 3n,
+      bindingKey: `3:${String(alias.byteLength)}`,
+      artifactCacheKey: 9n,
+      artifact: { kind: "dynamic" },
+      key: `9:${String(prefix.byteLength)}`,
+      tier: "tier1",
+      instructions: [],
+      profileModuleId: null,
+      compileGeneration: 1,
+      codeUnit: null,
+      bindingId: 1n,
+      eagerWithoutExecutableBytes: true,
+    },
+    instance.exports["trace"],
+    instance.exports["record_trace"],
+  );
+  expect(block.executableBytes).toBeUndefined();
+  expect(
+    retainJitBlockAlias(core, block, accountingAction(prefix, suffix, 7n), `7:${String(alias.byteLength)}`, alias),
+  ).toBe(true);
+  expect(block.executableBytes).toEqual(prefix);
+  expect(block.eagerWithoutExecutableBytes).toBeUndefined();
+  expect(block.instructions.length).toBeGreaterThan(0);
+  expect(core.jitBlockBytes).toBe(block.byteLength);
+});
+
+it("lazily grows dispatch tables at 65,536 live blocks and falls back to CLOCK on RangeError", () => {
+  const { core } = recordingCore(0, CONTEXT_PAGES);
+  const instance = new WebAssembly.Instance(new WebAssembly.Module(moduleWithTraces()));
+  expect(core.jitTable.length).toBe(65_536);
+  expect(core.jitRecordingTable.length).toBe(65_536);
+  for (let slot = 0; slot < 65_536; slot += 1) {
+    const existing = block(instance, `slot-${String(slot)}`, slot);
+    core.jitBlocks.set(existing.key, existing);
+    core.jitBlocksBySlot.set(slot, existing);
+    core.jitBlockBytes += existing.byteLength;
+  }
+  const grown = installJitBlock(
+    core,
+    128,
+    instance,
+    {
+      cacheKey: 99_999n,
+      bindingKey: "grown-slot",
+      artifactCacheKey: 99_999n,
+      artifact: { kind: "dynamic" },
+      key: "grown-slot",
+      tier: "tier1",
+      instructions: [],
+      profileModuleId: null,
+      compileGeneration: 1,
+      codeUnit: null,
+      bindingId: 1n,
+    },
+    instance.exports["trace"],
+    instance.exports["record_trace"],
+  );
+  expect(grown.slot).toBe(65_536);
+  expect(core.jitTable.length).toBe(131_072);
+  expect(core.jitRecordingTable.length).toBe(131_072);
+  expect(core.runtimeStats.evictions).toBe(0n);
+
+  // Fill the expanded 131,072 table and force subsequent table growth to fail with RangeError.
+  for (let slot = 65_537; slot < 131_072; slot += 1) {
+    const existing = block(instance, `slot-${String(slot)}`, slot);
+    core.jitBlocks.set(existing.key, existing);
+    core.jitBlocksBySlot.set(slot, existing);
+    core.jitBlockBytes += existing.byteLength;
+  }
+  core.jitRecordingTable.grow = () => {
+    throw new RangeError("host table cap reached");
+  };
+  core.nextJitSlot = 0;
+  const victim = core.jitBlocksBySlot.get(0);
+  if (victim !== undefined) victim.dispatchRecentlyUsed = false;
+  const evicted = installJitBlock(
+    core,
+    128,
+    instance,
+    {
+      cacheKey: 100_000n,
+      bindingKey: "fallback-evict",
+      artifactCacheKey: 100_000n,
+      artifact: { kind: "dynamic" },
+      key: "fallback-evict",
+      tier: "tier1",
+      instructions: [],
+      profileModuleId: null,
+      compileGeneration: 1,
+      codeUnit: null,
+      bindingId: 2n,
+    },
+    instance.exports["trace"],
+    instance.exports["record_trace"],
+  );
+  expect(evicted.slot).toBe(0);
+  expect(core.runtimeStats.evictions).toBe(1n);
 });
 
 function accountingPrefix(): Uint8Array<ArrayBuffer> {

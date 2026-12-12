@@ -13,7 +13,11 @@ import {
 } from "../../disk-bridge.js";
 import { VMError } from "../../errors.js";
 import type { JitModuleTraceMap, JitTraceInstruction } from "../../protocol/system-trace-jit.js";
-import { JIT_CACHE_BYTES, JIT_DISPATCH_TABLE_ENTRIES } from "../../jit-cache.js";
+import {
+  JIT_CACHE_BYTES,
+  JIT_DISPATCH_TABLE_ENTRIES,
+  JIT_DISPATCH_TABLE_INITIAL_ENTRIES,
+} from "../../jit-cache.js";
 import type {
   CoreProbeExit,
   SystemTraceCpu,
@@ -50,60 +54,24 @@ export function withCoreSteps(exit: CoreProbeExit, steps: bigint): CoreProbeExit
 }
 
 const COMPILE_LATENCY_BUCKETS = 1_001;
-const CORE_FUNCTIONS = [
+
+export type CoreExportProfile = "system" | "userspace-x86_64" | "userspace-arm64";
+
+const ARM64_CORE_FUNCTIONS = [
   "oxidevm_api_version",
-  "oxidevm_reset",
   "oxidevm_staging_resize",
   "oxidevm_staging_ptr",
-  "oxidevm_load_memory",
+  "oxidevm_jit_api_version",
+  "oxidevm_result_ptr",
+  "oxidevm_result_len",
+] as const;
+
+const USERSPACE_X86_CORE_FUNCTIONS = [
+  "oxidevm_api_version",
+  "oxidevm_staging_resize",
+  "oxidevm_staging_ptr",
   "oxidevm_read_memory",
-  "oxidevm_load_cpu_state",
   "oxidevm_run",
-  "oxidevm_entropy_capture",
-  "oxidevm_entropy_record",
-  "oxidevm_entropy_replay",
-  "oxidevm_entropy_live",
-  "oxidevm_system_create",
-  "oxidevm_system_cpu_count",
-  "oxidevm_system_select_cpu",
-  "oxidevm_system_parallel_enable",
-  "oxidevm_system_parallel_disable",
-  "oxidevm_system_parallel_generation",
-  "oxidevm_system_run_vcpu",
-  "oxidevm_system_vcpu_result_ptr",
-  "oxidevm_system_vcpu_result_len",
-  "oxidevm_system_service_devices",
-  "oxidevm_system_pending_block_requests",
-  "oxidevm_system_seed_rtc",
-  "oxidevm_system_load_asset",
-  "oxidevm_system_use_host_disk",
-  "oxidevm_system_boot",
-  "oxidevm_system_sync_clock",
-  "oxidevm_system_snapshot",
-  "oxidevm_system_dirty_ram_chunks",
-  "oxidevm_system_read_ram_chunk",
-  "oxidevm_system_snapshot_commit_ram",
-  "oxidevm_system_mark_ram_dirty",
-  "oxidevm_system_dirty_disk_chunks",
-  "oxidevm_system_read_disk_chunk",
-  "oxidevm_system_restore_validate",
-  "oxidevm_system_restore_begin",
-  "oxidevm_system_restore_ram_chunk",
-  "oxidevm_system_restore_disk_chunk",
-  "oxidevm_system_restore_finish",
-  "oxidevm_system_restore_abort",
-  "oxidevm_system_clock_mode",
-  "oxidevm_system_console_input",
-  "oxidevm_system_console_output",
-  "oxidevm_system_console_input_selected",
-  "oxidevm_system_console_output_selected",
-  "oxidevm_system_console_resize",
-  "oxidevm_system_agent_input",
-  "oxidevm_system_agent_output",
-  "oxidevm_system_network_attach",
-  "oxidevm_system_network_take",
-  "oxidevm_system_network_give",
-  "oxidevm_system_network_counters",
   "oxidevm_jit_api_version",
   "oxidevm_jit_configure_diagnostics",
   "oxidevm_jit_quarantine_clear",
@@ -153,6 +121,63 @@ const CORE_FUNCTIONS = [
   "oxidevm_jit_context_ptr",
   "oxidevm_jit_context_len",
   "oxidevm_jit_interpreted_steps",
+  "oxidevm_result_ptr",
+  "oxidevm_result_len",
+  "oxidevm_cpu_state_ptr",
+  "oxidevm_cpu_state_len",
+  "oxidevm_runtime_profile_ptr",
+  "oxidevm_runtime_profile_len",
+] as const;
+
+const SYSTEM_ONLY_CORE_FUNCTIONS = [
+  "oxidevm_reset",
+  "oxidevm_load_memory",
+  "oxidevm_load_cpu_state",
+  "oxidevm_entropy_capture",
+  "oxidevm_entropy_record",
+  "oxidevm_entropy_replay",
+  "oxidevm_entropy_live",
+  "oxidevm_system_create",
+  "oxidevm_system_cpu_count",
+  "oxidevm_system_select_cpu",
+  "oxidevm_system_parallel_enable",
+  "oxidevm_system_parallel_disable",
+  "oxidevm_system_parallel_generation",
+  "oxidevm_system_run_vcpu",
+  "oxidevm_system_vcpu_result_ptr",
+  "oxidevm_system_vcpu_result_len",
+  "oxidevm_system_service_devices",
+  "oxidevm_system_pending_block_requests",
+  "oxidevm_system_seed_rtc",
+  "oxidevm_system_load_asset",
+  "oxidevm_system_use_host_disk",
+  "oxidevm_system_boot",
+  "oxidevm_system_sync_clock",
+  "oxidevm_system_snapshot",
+  "oxidevm_system_dirty_ram_chunks",
+  "oxidevm_system_read_ram_chunk",
+  "oxidevm_system_snapshot_commit_ram",
+  "oxidevm_system_mark_ram_dirty",
+  "oxidevm_system_dirty_disk_chunks",
+  "oxidevm_system_read_disk_chunk",
+  "oxidevm_system_restore_validate",
+  "oxidevm_system_restore_begin",
+  "oxidevm_system_restore_ram_chunk",
+  "oxidevm_system_restore_disk_chunk",
+  "oxidevm_system_restore_finish",
+  "oxidevm_system_restore_abort",
+  "oxidevm_system_clock_mode",
+  "oxidevm_system_console_input",
+  "oxidevm_system_console_output",
+  "oxidevm_system_console_input_selected",
+  "oxidevm_system_console_output_selected",
+  "oxidevm_system_console_resize",
+  "oxidevm_system_agent_input",
+  "oxidevm_system_agent_output",
+  "oxidevm_system_network_attach",
+  "oxidevm_system_network_take",
+  "oxidevm_system_network_give",
+  "oxidevm_system_network_counters",
   "oxidevm_vcpu_jit_next",
   "oxidevm_vcpu_jit_chain",
   "oxidevm_vcpu_jit_register",
@@ -181,13 +206,23 @@ const CORE_FUNCTIONS = [
   "oxidevm_vcpu_jit_interpreted_steps",
   "oxidevm_vcpu_jit_result_ptr",
   "oxidevm_vcpu_jit_result_len",
-  "oxidevm_result_ptr",
-  "oxidevm_result_len",
-  "oxidevm_cpu_state_ptr",
-  "oxidevm_cpu_state_len",
-  "oxidevm_runtime_profile_ptr",
-  "oxidevm_runtime_profile_len",
 ] as const;
+
+const SYSTEM_CORE_FUNCTIONS = [
+  ...USERSPACE_X86_CORE_FUNCTIONS,
+  ...SYSTEM_ONLY_CORE_FUNCTIONS,
+] as const;
+
+function requiredCoreFunctions(profile: CoreExportProfile): readonly string[] {
+  switch (profile) {
+    case "system":
+      return SYSTEM_CORE_FUNCTIONS;
+    case "userspace-x86_64":
+      return USERSPACE_X86_CORE_FUNCTIONS;
+    case "userspace-arm64":
+      return ARM64_CORE_FUNCTIONS;
+  }
+}
 
 export function readCoreRuntimeProfile(
   loaded: Core,
@@ -291,7 +326,11 @@ export interface JitBlock {
   tier: JitModuleTraceMap["tier"];
   readonly slot: number;
   byteLength: number;
-  readonly executableBytes?: Uint8Array;
+  executableBytes?: Uint8Array;
+  /** True for eagerly installed off-thread modules whose executable bytes were not copied to JS;
+   * cleared once full module bytes populate `executableBytes` on alias retention, and prevented
+   * from entering the dormant tier while set. */
+  eagerWithoutExecutableBytes?: true | undefined;
   /** Issued for an owned, fully validated static prefix. Alias retention may revoke it. */
   executablePrefixReusable?: boolean;
   readonly instance: WebAssembly.Instance;
@@ -370,7 +409,7 @@ export async function loadCore(
     throw new VMError("CORE_LOAD_FAILED", "Wasm memory export is missing");
   }
   entropySource.memory = memory;
-  for (const name of CORE_FUNCTIONS) {
+  for (const name of SYSTEM_CORE_FUNCTIONS) {
     if (typeof exports[name] !== "function") {
       throw new VMError(
         "CORE_LOAD_FAILED",
@@ -456,8 +495,9 @@ export function createCore(
   runtimeKey: string,
   jitCacheBytes: number,
   jitPolicy: JitEnginePolicy = jitEnginePolicy(),
+  profile: CoreExportProfile = "system",
 ): Core {
-  for (const name of CORE_FUNCTIONS) {
+  for (const name of requiredCoreFunctions(profile)) {
     if (typeof exports[name] !== "function") {
       throw new VMError(
         "CORE_LOAD_FAILED",
@@ -476,12 +516,12 @@ export function createCore(
     evictedJitKeys: new Map(),
     jitTable: new WebAssembly.Table({
       element: "anyfunc",
-      initial: JIT_DISPATCH_TABLE_ENTRIES,
+      initial: JIT_DISPATCH_TABLE_INITIAL_ENTRIES,
       maximum: JIT_DISPATCH_TABLE_ENTRIES,
     }),
     jitRecordingTable: new WebAssembly.Table({
       element: "anyfunc",
-      initial: JIT_DISPATCH_TABLE_ENTRIES,
+      initial: JIT_DISPATCH_TABLE_INITIAL_ENTRIES,
       maximum: JIT_DISPATCH_TABLE_ENTRIES,
     }),
     jitDispatchers: undefined,
@@ -698,6 +738,22 @@ export function callNumber(
     throw new VMError("VM_FAULT", `Wasm export ${name} returned invalid data`);
   }
   return result >>> 0;
+}
+
+export function callBigInt(
+  loaded: Pick<Core, "exports">,
+  name: string,
+  args: readonly unknown[] = [],
+): bigint {
+  const operation = loaded.exports[name];
+  if (typeof operation !== "function") {
+    throw new VMError("CORE_LOAD_FAILED", `missing Wasm export ${name}`);
+  }
+  const result: unknown = Reflect.apply(operation, undefined, args);
+  if (typeof result !== "bigint") {
+    throw new VMError("VM_FAULT", `Wasm export ${name} returned invalid data`);
+  }
+  return BigInt.asUintN(64, result);
 }
 
 export function assertStatus(status: number): void {

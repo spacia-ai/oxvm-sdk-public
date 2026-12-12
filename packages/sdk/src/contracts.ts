@@ -137,6 +137,12 @@ export interface UserspaceOptions extends CommonVMOptions {
   readonly commandInterceptors?: "auto" | "off" | readonly CommandInterceptor[];
   readonly shippedSnapshot?: string | ShippedSnapshotRef<"userspace">;
   readonly mode: "userspace";
+  /** Select the Android ABI with a signed Android ARM64 image. */
+  readonly target?: "android-arm64";
+  /** Allow Android ARM64 hot traces. The default uses basic blocks. */
+  readonly jitTier?: "tier1" | "tier2";
+  /** Guest CPU count (1..=8) for parallel Userspace execution (ADR 0032). */
+  readonly cpus?: number;
   readonly image?: ImageRef<"userspace">;
   readonly limits?: { readonly maxProcesses?: number };
   /** Ordinary processes use uid/gid 1000; root is an explicit runtime choice. */
@@ -148,6 +154,23 @@ export interface UserspaceOptions extends CommonVMOptions {
 }
 
 export type CreateVMOptions = SystemOptions | UserspaceOptions;
+export type PreloadVMOptions =
+  | {
+      readonly mode: "system";
+      readonly runtime?: RuntimeOptions;
+      readonly image?: ImageRef<"system">;
+      readonly imagePreparation?: ImagePreparation;
+      readonly signal?: AbortSignal;
+      readonly target?: never;
+    }
+  | {
+      readonly mode: "userspace";
+      readonly target?: "android-arm64";
+      readonly runtime?: RuntimeOptions;
+      readonly image?: ImageRef<"userspace">;
+      readonly imagePreparation?: ImagePreparation;
+      readonly signal?: AbortSignal;
+    };
 export type VM = SystemVM | UserspaceVM;
 
 export type FeatureUnavailableReason =
@@ -369,10 +392,31 @@ export interface BlockedPreviewSite {
   readonly directive: "connect" | "script" | "style" | "image" | "font" | "media" | "frame";
 }
 
+export interface PreviewFetchOptions {
+  readonly method?: string;
+  readonly headers?: Readonly<Record<string, string>>;
+  readonly body?: Uint8Array;
+  readonly signal?: AbortSignal;
+}
+
+export interface PreviewFetchResponse {
+  readonly status: number;
+  readonly statusText: string;
+  readonly headers: ReadonlyArray<readonly [string, string]>;
+  readonly body: Uint8Array;
+}
+
 export interface PreviewHandle {
   readonly port: number;
   readonly url: URL;
   readonly isolation: "per-session" | "shared";
+  /**
+   * Sends one bounded HTTP/1.1 request to the exposed guest port directly through the VM's network worker,
+   * without spawning a guest process or crossing CORS restrictions. Rejects with INVALID_ARGUMENT for an invalid
+   * path or options, ABORTED after `close` or when `signal` aborts, PROTOCOL_ERROR while disposing/disposed,
+   * QUOTA_EXCEEDED if the body exceeds bounds, and RELAY_ERROR if the guest port fails or refuses the connection.
+   */
+  fetch(path: string, options?: PreviewFetchOptions): Promise<PreviewFetchResponse>;
   /**
    * Sets the sites the preview's pages may reach besides their own origin, for pages loaded after it resolves.
    * Exposures of one port share a session, so the last change wins. Rejects with INVALID_ARGUMENT for an invalid

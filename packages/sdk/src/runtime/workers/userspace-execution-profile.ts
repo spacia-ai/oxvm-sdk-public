@@ -24,6 +24,7 @@ export function captureExecutionProfile(active: ProcessState): { readonly runtim
     profile: {
       pid: active.pid,
       jitTier: readEffectiveJitTier(active.runtime.instance),
+      ...(active.runtime.androidExecution === undefined ? {} : { androidArm64: active.runtime.androidExecution.profile() }),
       retiredInstructions: jitInstructions + interpretedInstructions,
       jitInstructions,
       interpretedInstructions,

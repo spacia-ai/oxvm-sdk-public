@@ -87,12 +87,12 @@ export class RuntimeSnapshots implements RuntimeVMSnapshots {
     readonly signal?: AbortSignal;
   }): Promise<SnapshotInfo> {
     const label = validateRestorePointName(options.label);
-    // Untyped callers may pass anything; a save without a kind on the wire is automatic.
+    // A label alone is a legacy named save. Send the explicit kind to preserve retention.
     const kind: unknown = options.kind ?? "named";
     if (kind !== "named" && kind !== "safety" && kind !== "automatic") {
       throw new VMError("INVALID_ARGUMENT", "a restore point is named, a safety point or automatic");
     }
-    const ref = await this.#host.control.request("snapshot", kind === "automatic" ? { label } : { label, kind }, { signal: options.signal, cancellation: "settled" });
+    const ref = await this.#host.control.request("snapshot", { label, kind }, { signal: options.signal, cancellation: "settled" });
     return this.#listed(ref, undefined);
   }
 

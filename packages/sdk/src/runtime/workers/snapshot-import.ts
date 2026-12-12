@@ -2,16 +2,18 @@ import { VMError } from "../errors.js";
 import { managedImageStem } from "./managed-disk-head.js";
 import { keptBootAsset, loadPinnedImage } from "./managed-image-pins.js";
 import type { SnapshotCatalog } from "./snapshot-catalog.js";
-import { manifestObjects, USERSPACE_SNAPSHOT_SCHEMA, type ObjectRef, type SnapshotManifest } from "./snapshot-manifest.js";
+import { manifestObjects, isUserspaceManifest, type ObjectRef, type SnapshotManifest } from "./snapshot-manifest.js";
 import type { SnapshotObjects } from "./snapshot-objects.js";
 import { validateBackupRootfs } from "./snapshot-archive/rootfs.js";
+import { decodeNativeGraphHeader } from "../protocol/native-capture.js";
+import { backupError } from "./snapshot-archive/errors.js";
 import type {ShippedInstallIdentity} from "../protocol/shipped-source.js";
 
 export interface SnapshotImportOptions {readonly preserveId?: true; readonly shippedSource?: ShippedInstallIdentity}
 
 export function importedManifest(source: SnapshotManifest, createdAt: string, kind: "imported" | "shipped", id: string): SnapshotManifest {
   const identity = {id,createdAt,kind,parent:null};
-  return source.schema === USERSPACE_SNAPSHOT_SCHEMA ? {...source,...identity} : {
+  return isUserspaceManifest(source) ? {...source,...identity} : {
     schema:source.schema,...identity,...(source.label === undefined ? {} : {label:source.label}),
     capturedAtUnixMs:source.capturedAtUnixMs,machine:source.machine,ram:source.ram,disk:source.disk,assets:source.assets,
     ...(source.host === undefined ? {} : {host:source.host}),
@@ -85,7 +87,7 @@ export class SnapshotImport {
     if (stored.sha256 !== ref.sha256 || stored.bytes !== ref.bytes) {
       throw new VMError("STORAGE_ERROR", "an imported object does not match its reference", { reason: "snapshot-damaged" });
     }
-    this.#validateRootfs(ref,content);
+    this.#validateObject(ref,content);
     this.#stored.add(ref.sha256);
   }
 
@@ -102,7 +104,7 @@ export class SnapshotImport {
     } catch {
       return false;
     }
-    this.#validateRootfs(ref,content);
+    this.#validateObject(ref,content);
     this.#stored.add(ref.sha256);
     return true;
   }
@@ -134,8 +136,15 @@ export class SnapshotImport {
   #assertOpen(): void {
     if (!this.#open) throw new VMError("STORAGE_ERROR", "the import has ended");
   }
-  #validateRootfs(ref:ObjectRef,content:Uint8Array):void {
-    if(this.manifest.schema===USERSPACE_SNAPSHOT_SCHEMA&&ref.sha256===this.manifest.rootfs.manifest.sha256)validateBackupRootfs(content,this.manifest);
+  #validateObject(ref: ObjectRef, content: Uint8Array): void {
+    const manifest = this.manifest;
+    if (!isUserspaceManifest(manifest)) return;
+    if (ref.sha256 === manifest.rootfs.manifest.sha256) validateBackupRootfs(content, manifest);
+    if (manifest.compatibility.target === undefined || ref.sha256 !== manifest.graph.chunks[0]?.sha256) return;
+    const header = decodeNativeGraphHeader(content);
+    if (header.target !== manifest.compatibility.target || header.version !== manifest.compatibility.version) {
+      throw backupError("damaged", "the native checkpoint graph does not match its manifest");
+    }
   }
 }
 
@@ -147,7 +156,7 @@ export async function importBootAssets(
   images: FileSystemDirectoryHandle,
   source: SnapshotManifest,
 ): Promise<{ readonly ref: ObjectRef; readonly content: Uint8Array }[]> {
-  if (source.schema === USERSPACE_SNAPSHOT_SCHEMA) return [];
+  if (isUserspaceManifest(source)) return [];
   const disk = source.disk;
   if (disk?.origin !== "managed") return [];
   const image = await loadPinnedImage(images, disk.baseIdentity);

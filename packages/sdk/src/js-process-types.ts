@@ -24,10 +24,37 @@ export interface LinuxFileStat {
 export interface LinuxDirectoryEntry { readonly name: string; readonly nameBytes: Uint8Array; readonly type: number }
 export type LinuxPath = string | Uint8Array;
 export type SeekOrigin = "start" | "current" | "end";
+/** One operation in a sequential non-blocking file batch (`OXJR 65559`, Userspace API 158). */
+export type LinuxFileBatchOp =
+  | { readonly kind: "open"; readonly path: LinuxPath; readonly flags?: number; readonly mode?: number }
+  | { readonly kind: "close"; readonly fd: FileDescriptor }
+  | { readonly kind: "pread"; readonly fd: FileDescriptor; readonly count: number; readonly offset: bigint }
+  | { readonly kind: "pwrite"; readonly fd: FileDescriptor; readonly bytes: Uint8Array; readonly offset: bigint }
+  | { readonly kind: "fstat"; readonly fd: FileDescriptor }
+  | { readonly kind: "lstat"; readonly path: LinuxPath }
+  | { readonly kind: "ftruncate"; readonly fd: FileDescriptor; readonly length: bigint | number }
+  | { readonly kind: "fdatasync"; readonly fd: FileDescriptor }
+  | { readonly kind: "fsync"; readonly fd: FileDescriptor };
+export type LinuxFileBatchStepResult =
+  | { readonly kind: "open"; readonly fd: FileDescriptor }
+  | { readonly kind: "close" }
+  | { readonly kind: "pread"; readonly bytes: Uint8Array }
+  | { readonly kind: "pwrite"; readonly written: number }
+  | { readonly kind: "fstat"; readonly stat: LinuxFileStat }
+  | { readonly kind: "lstat"; readonly stat: LinuxFileStat }
+  | { readonly kind: "ftruncate" }
+  | { readonly kind: "fdatasync" }
+  | { readonly kind: "fsync" };
+export interface LinuxFileBatchResult {
+  readonly results: readonly LinuxFileBatchStepResult[];
+  readonly error?: { readonly index: number; readonly errno: number };
+}
 export interface LinuxSyncFiles {
   open(path: LinuxPath, flags?: number, mode?: number): FileDescriptor;
   read(fd: FileDescriptor, count: number): Uint8Array;
   write(fd: FileDescriptor, bytes: Uint8Array, options?: LinuxSyncWriteOptions): number;
+  pread(fd: FileDescriptor, count: number, offset: bigint): Uint8Array;
+  pwrite(fd: FileDescriptor, bytes: Uint8Array, offset: bigint): number;
   seek(fd: FileDescriptor, offset: bigint, origin?: SeekOrigin): bigint;
   close(fd: FileDescriptor): void;
   dup(fd: FileDescriptor, target?: FileDescriptor): FileDescriptor;
@@ -41,6 +68,8 @@ export interface LinuxSyncFiles {
   rename(from: LinuxPath, to: LinuxPath): void;
   unlink(path: LinuxPath, directory?: boolean): void;
   fsync(fd: FileDescriptor): void;
+  fdatasync(fd: FileDescriptor): void;
+  batch(ops: readonly LinuxFileBatchOp[]): LinuxFileBatchResult;
   /** Sets the permission bits (`mode & 0o7777`); the file-type bits of a `stat()` mode are ignored, as in chmod(2). */
   chmod(path: LinuxPath, mode: number): void;
   fchmod(fd: FileDescriptor, mode: number): void;
@@ -63,6 +92,8 @@ export interface LinuxFiles {
   open(path: LinuxPath, flags?: number, mode?: number, options?: LinuxOperationOptions): Promise<FileDescriptor>;
   read(fd: FileDescriptor, count: number, options?: LinuxOperationOptions): Promise<Uint8Array>;
   write(fd: FileDescriptor, bytes: Uint8Array, options?: LinuxWriteOptions): Promise<number>;
+  pread(fd: FileDescriptor, count: number, offset: bigint, options?: LinuxOperationOptions): Promise<Uint8Array>;
+  pwrite(fd: FileDescriptor, bytes: Uint8Array, offset: bigint, options?: LinuxOperationOptions): Promise<number>;
   seek(fd: FileDescriptor, offset: bigint, origin?: SeekOrigin): Promise<bigint>;
   close(fd: FileDescriptor): Promise<void>;
   dup(fd: FileDescriptor, target?: FileDescriptor): Promise<FileDescriptor>;
@@ -76,6 +107,8 @@ export interface LinuxFiles {
   rename(from: LinuxPath, to: LinuxPath): Promise<void>;
   unlink(path: LinuxPath, directory?: boolean): Promise<void>;
   fsync(fd: FileDescriptor): Promise<void>;
+  fdatasync(fd: FileDescriptor): Promise<void>;
+  batch(ops: readonly LinuxFileBatchOp[], options?: LinuxOperationOptions): Promise<LinuxFileBatchResult>;
   /** Sets the permission bits (`mode & 0o7777`); the file-type bits of a `stat()` mode are ignored, as in chmod(2). */
   chmod(path: LinuxPath, mode: number): Promise<void>;
   fchmod(fd: FileDescriptor, mode: number): Promise<void>;

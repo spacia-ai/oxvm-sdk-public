@@ -20,17 +20,20 @@ export function readFileRecord(runtime: FileRuntime): Uint8Array<ArrayBuffer> {
 }
 
 /** Immutable bytes stay in storage; only the verified response is copied to the page. */
-export async function executeNativeFiles(runtime: FileRuntime, requestBytes: Uint8Array, readImage: (path: string, sha256: string | null) => Promise<{ readonly sha256: string; readonly bytes: Uint8Array }>, checkCanceled: () => void,
+export async function executeNativeFiles(runtime: FileRuntime, requestBytes: Uint8Array, readImage: (path: string, sha256: string | null, size: number) => Promise<{ readonly sha256: string | null; readonly bytes: Uint8Array }>, checkCanceled: () => void,
   requestNative?: (request: Uint8Array, checkCanceled: () => void) => Promise<Uint8Array<ArrayBuffer>>): Promise<Uint8Array> {
   const request = decodeUserspaceFileRequest(requestBytes);
   const record = requestNative === undefined ? callNativeFiles(runtime, requestBytes) : await requestNative(requestBytes, checkCanceled);
   checkCanceled();
   const result = decodeUserspaceFileRecord(record, request);
   if (result.operation !== "image") return record;
-  const response = await readImage(result.path, result.sha256);
+  const response = await readImage(result.path, result.sha256, result.entry.size);
   checkCanceled();
-  const digest = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", response.bytes.slice())), byte => byte.toString(16).padStart(2, "0")).join("");
-  if (response.bytes.byteLength !== result.entry.size || digest !== response.sha256 || result.sha256 !== null && digest !== result.sha256) throw new VMError("PROTOCOL_ERROR", "immutable workspace file failed integrity verification");
+  if (response.bytes.byteLength !== result.entry.size) throw new VMError("PROTOCOL_ERROR", "immutable workspace file failed integrity verification");
+  if (response.sha256 !== null || result.sha256 !== null) {
+    const digest = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", response.bytes.slice())), byte => byte.toString(16).padStart(2, "0")).join("");
+    if (response.sha256 !== null && digest !== response.sha256 || result.sha256 !== null && digest !== result.sha256) throw new VMError("PROTOCOL_ERROR", "immutable workspace file failed integrity verification");
+  }
   checkCanceled();
   const current = decodeUserspaceFileRecord(requestNative === undefined ? callNativeFiles(runtime, requestBytes) : await requestNative(requestBytes, checkCanceled), request);
   checkCanceled();

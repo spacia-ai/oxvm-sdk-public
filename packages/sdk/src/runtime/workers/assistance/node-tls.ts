@@ -10,11 +10,11 @@ import type { ProcessScheduler } from "./process-scheduler.js";
 import { copyOptions, present, refuseSetOptions, truthy, UNSUPPORTED_CONNECT_OPTIONS, type SetTests } from "./node-connect-options.js";
 import { connectHints, ipFamily, lookupHost, type LookupRequest } from "./node-socket-connect.js";
 import { validateFunction } from "./node-util-validators.js";
-import { tlsGuestArguments } from "./node-tls-guest.js";
+import { TLS_CLIENT_CA_BYTES, tlsGuestArguments } from "./node-tls-guest.js";
 import { readTlsFrame, tlsControl, tlsData, type TlsAddressInfo, type TlsControl, type TlsFrame, type TlsSecureInfo } from "./node-tls-wire.js";
 import { unavailableNodeApi } from "./node-capability.ts";
-import { createTlsCertificates, type TlsCertificatePorts } from "./node-tls-certificates.ts";
-import { convertALPNProtocols, createSecureContext, SecureContext, secureContextOptions, TLS_CIPHERS, TLS_DEFAULTS } from "./node-tls-context.ts";
+import { createTlsCertificates, requireTlsVerifier, type TlsCertificatePorts } from "./node-tls-certificates.ts";
+import { convertALPNProtocols, type createSecureContext, type SecureContext, secureContextOptions, tlsContextFactories, TLS_CIPHERS, TLS_DEFAULTS } from "./node-tls-context.ts";
 import { checkServerIdentity } from "./node-tls-identity.ts";
 import type { TlsPeerCertificate } from "./node-tls-server-wire.ts";
 
@@ -71,8 +71,6 @@ export function createNodeTls(children: Pick<ReturnType<typeof createNativeChild
     const list = certificates.userCertificates();
     if (list === undefined) return undefined;
     const bundle = list.join("");
-    // The guest helper takes a ca of at most 64 KiB; a larger installed list cannot be honored, so it is refused.
-    if (Buffer.byteLength(bundle) > 65536) unavailableNodeApi("tls.setDefaultCACertificates with more than 64 KiB of certificates");
     return bundle === "" ? "\n" : bundle;
   };
   class TLSSocket extends Duplex {
@@ -157,6 +155,7 @@ export function createNodeTls(children: Pick<ReturnType<typeof createNativeChild
     connect(...args: unknown[]): this {
       if (this.#child !== undefined || this.#link !== undefined || this.destroyed) throw failure("ERR_SOCKET_CLOSED", "TLS socket is already connected or closed");
       const { options, timeout, callback, resolve } = connectArguments(args, installed, autoSelectFamily);
+      requireTlsVerifier(ports.kind, "tls.connect");
       if (callback !== undefined) this.once("secureConnect", callback);
       this.#verifyCertificate = options["rejectUnauthorized"] !== false;
       const child = children.spawnService("/usr/bin/node", tlsGuestArguments(resolve === undefined ? options : { ...options, resolve: true })); this.#child = child;
@@ -311,7 +310,7 @@ export function createNodeTls(children: Pick<ReturnType<typeof createNativeChild
   // Node's `exports.getCiphers` is an anonymous function that hands out a fresh list.
   const [getCiphers] = [(): string[] => [...TLS_CIPHERS]];
   const module = { ...TLS_DEFAULTS, getCiphers, get rootCertificates(): readonly string[] { return certificates.rootCertificates(); }, getCACertificates: certificates.getCACertificates, setDefaultCACertificates: certificates.setDefaultCACertificates,
-    convertALPNProtocols, checkServerIdentity, createSecureContext, SecureContext, TLSSocket, connect: (...args: unknown[]) => new TLSSocket().connect(...args) };
+    convertALPNProtocols, checkServerIdentity, ...tlsContextFactories(ports.kind), TLSSocket, connect: (...args: unknown[]) => new TLSSocket().connect(...args) };
   // The bundle is read from the image on first use, and the property has only a getter, as in Node.
   Object.defineProperty(module, "rootCertificates", { configurable: false, enumerable: true, get: certificates.rootCertificates });
   return module;
@@ -409,7 +408,8 @@ export function tlsOptions(input: Readonly<Record<string, unknown>>): TlsOptions
     const value = input[name]; if (name === "ca" ? !truthy(value) : !present(value)) continue;
     if (name === "ca" || name === "servername") {
       const text = name === "ca" ? caBundle(value) : value;
-      if (typeof text !== "string" || text.includes("\0") || Buffer.byteLength(text) > (name === "ca" ? 65536 : 4096)) throw new TypeError(`Invalid TLS ${name}`);
+      if (typeof text !== "string" || text.includes("\0") || (name === "servername" && Buffer.byteLength(text) > 4096)) throw new TypeError(`Invalid TLS ${name}`);
+      if (name === "ca" && Buffer.byteLength(text) > TLS_CLIENT_CA_BYTES) unavailableNodeApi("tls.connect", { reason: "ca-argument-too-large", maximumBytes: TLS_CLIENT_CA_BYTES });
       result[name] = text;
     } else if (name === "rejectUnauthorized") {
       if (typeof value !== "boolean") throw new TypeError("Invalid TLS rejectUnauthorized");

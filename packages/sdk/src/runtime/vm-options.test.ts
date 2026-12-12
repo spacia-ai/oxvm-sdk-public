@@ -152,3 +152,14 @@ it("ordinary SDK admission fails before constructing a worker", async () => {
     expect(worker).not.toHaveBeenCalled();
   } finally { vi.unstubAllGlobals(); }
 });
+
+it("accepts a precompiled userspaceWasmModule and rejects non-Module values", () => {
+  const minimal = new WebAssembly.Module(Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0));
+  const userspace = { mode: "userspace", workspaceId: "test", memoryMiB: 256, network: "local" } as const;
+  const validated = validateRuntimeVMOptions({ ...userspace, userspaceWasmModule: minimal });
+  expect(validated.mode === "userspace" ? validated.userspaceWasmModule : undefined).toBe(minimal);
+  for (const bad of ["not-a-module", 42, {}, new Uint8Array(8), null]) {
+    expect(() => validateRuntimeVMOptions({ ...userspace, userspaceWasmModule: bad })).toThrow(/WebAssembly\.Module/u);
+  }
+  expect(() => validateRuntimeVMOptions({ ...options, userspaceWasmModule: minimal })).toThrow();
+});

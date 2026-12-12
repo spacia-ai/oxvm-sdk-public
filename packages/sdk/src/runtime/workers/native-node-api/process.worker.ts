@@ -1,24 +1,27 @@
+import { checkNodeCaEnvironment } from "../../node-ca-wire.js";
 import { decodeTransformCacheEntries, ModuleTransforms } from "../assistance/transform-cache.js";
 import * as compilerNamespace from "@swc/wasm-web";
 import { exactKeys, record } from "../../decode.js";
 import { serializeUnknownError, VMError } from "../../errors.js";
-import { decodeJSIdentity, descriptor, JS_PROCESS_PROTOCOL_VERSION, protocol } from "../../js-process/codec.js";
+import { decodeJSIdentity, descriptor, decodeDetachedSpawnVersion, JS_PROCESS_PROTOCOL_VERSION, protocol } from "../../js-process/codec.js";
 import { asyncFiles, syncFiles } from "../../js-process/files.js";
 import { processSockets } from "../../../wasm/runner/net-ports.js";
 import { datagramSockets } from "../../js-process/sockets.js";
 import { atFiles } from "../../js-process/at-operations.js";
 import { clockHost, randomHost } from "../../js-process/clock-random.js";
+import { decodeTimerServicesVersion, guestTimerClock } from "../../js-process/timer-clock.js";
 import { fileSystemStats } from "../../js-process/filesystem-stat.js";
 import { nativeModulePathInfo } from "./files.js";
 import { process as linuxProcess, umaskOperation } from "../../js-process/process.js";
 import { createProcessUmask } from "../assistance/node-process-umask.js";
 import { LinuxClient } from "../../js-process/transport.js";
 import { decodeNativeProcessProgram } from "../../userspace-command-abi.js";
-import { initializeCompiler } from "../assistance/compiler.js";
+import { createLazyCompiler } from "../assistance/compiler.js";
 import { restrictProcessControls } from "../assistance/process-controls.js";
 import { runLocalProcess } from "../assistance/process-runtime.js";
 import { NativeBridge, type NativeTransportEvent } from "./bridge.js";
 import { servedOperationSet } from "./codec.js";
+import { attachProxySignals, proxySignalExit, proxyWatchSignal } from "./proxy-signals.js";
 import { nativeScriptRunner } from "./scripts.js";
 import { createNativeTty } from "./tty.js";
 import { NativeProcessIO } from "./process-io.js";
@@ -26,6 +29,7 @@ import { decodeThreadMetadata, NATIVE_PROCESS_BOOTSTRAP_VERSION } from "./thread
 import { NativeWorkers } from "./worker-threads.js";
 import { nativeArguments } from "./launch-context.js";
 import { createNodePath } from "../assistance/node-path.js";
+import { processCaEvidence } from "./android-system-ca.js";
 import { nativeProcessBuild, nativeProcessVersions } from "./runtime-build.js";
 import type { ExceptionOrigin } from "../assistance/node-exceptions.js";
 import { nativePromiseCapability } from "../../promise-brand.js";
@@ -66,30 +70,44 @@ self.addEventListener("unhandledrejection", (event: PromiseRejectionEvent) => {
 });
 self.addEventListener("rejectionhandled", (event: PromiseRejectionEvent) => { applicationException(undefined, "rejectionHandled", event.promise); });
 self.addEventListener("error", event => { event.preventDefault(); const error: unknown = event.error; applicationException(error ?? new Error(event.message), "uncaughtException"); });
+// Signal module readiness once for the native broker's clean-slate warm standby slot.
+post({ version: 1, type: "worker-ready" });
 
 async function run(input: unknown): Promise<void> {
-  const start = record(input, "native process bootstrap"); exactKeys(start, ["version", "type", "port", "mailbox", "generation", "id", "program", "compilerModule", "httpParserModule", "threadControl", "threadData"], ["transforms"]);
+  const start = record(input, "native process bootstrap"); exactKeys(start, ["version", "type", "port", "mailbox", "signals", "generation", "id", "program", "compilerModule", "httpParserModule", "threadControl", "threadData", "systemCa"], ["transforms", "detachedSpawnVersion", "timerServicesVersion"]);
+  const detached = decodeDetachedSpawnVersion(start["detachedSpawnVersion"]);
+  const timerVersion = decodeTimerServicesVersion(start["timerServicesVersion"]);
   if (start["version"] !== NATIVE_PROCESS_BOOTSTRAP_VERSION || start["type"] !== "start" || !(start["port"] instanceof MessagePort) || !(start["mailbox"] instanceof SharedArrayBuffer) || !(start["compilerModule"] instanceof WebAssembly.Module) || !(start["httpParserModule"] instanceof WebAssembly.Module) || !(start["threadControl"] instanceof MessagePort)) protocol("Invalid native process bootstrap");
   const identity = decodeJSIdentity(start["generation"], start["id"]), program = decodeNativeProcessProgram(start["program"]);
+  const signalShared = start["signals"];
+  if (program.hostMode.kind === "proxy") {
+    if (!(signalShared instanceof SharedArrayBuffer)) protocol("Proxy native process requires a signal buffer");
+  } else if (signalShared !== null) {
+    protocol("Bridge native process cannot take a host signal buffer");
+  }
   servedOperationSet(program.profile.operationSet);
   if ((program.profile.requiredCapabilities & 1) !== 0 && nativePromiseCapability !== 1) protocol("Admitted native Promise capability is unavailable in this worker");
   if ((program.profile.requiredCapabilities & 2) !== 0 && nativeErrorCapability !== 2) protocol("Admitted native Error capability is unavailable in this worker");
   restrictProcessControls(self);
   const processBuild = nativeProcessBuild(program.profile);
   const thread = program.context.kind === "thread" ? program.context : null;
-  const client = new LinuxClient(start["port"], start["mailbox"]), files = syncFiles(client), info = await linuxProcess(client).info();
+  const client = new LinuxClient(start["port"], start["mailbox"], signalShared ?? undefined), files = syncFiles(client), info = await linuxProcess(client).info();
   diagnosticIdentity = { generation: `${identity.generation}`, process: `${identity.id}`, pid: info.pid, tid: thread?.tid ?? info.pid, entry: program.entry };
+  if (program.profile.nodeCa !== undefined) checkNodeCaEnvironment(program.profile.nodeCa, info.environment, thread !== null);
   const environment = Object.fromEntries(info.environment.map(entry => { const split = entry.indexOf("="); if (split <= 0) protocol("Invalid native environment"); return [entry.slice(0, split), entry.slice(split + 1)]; }));
   const traceEnabled = environment["OXIDEVM_NODE_API_TRACE"] === "1";
-  const threadData = start["threadData"] === null ? null : decodeThreadMetadata(start["threadData"]);
+  const threadData = start["threadData"] === null ? null : decodeThreadMetadata(start["threadData"], program.context.kind === "fork" ? "fork" : "thread");
   const threadControl = start["threadControl"];
+  const nodeCa = processCaEvidence(program.profile, start["systemCa"], files, thread !== null);
   if ((program.context.kind === "main") !== (threadData === null)) protocol("Native worker environment metadata mismatch");
   if (program.profile.runtime === "node" && threadData?.autoSelectFamily != null) protocol("Node workers cannot share socket defaults");
   if (program.context.kind === "fork" && threadData?.autoSelectFamily != null) protocol("Fork socket defaults must be independent");
   const autoSelectFamily = program.profile.runtime !== "bun" ? undefined : thread === null ? new SharedArrayBuffer(4) : threadData?.autoSelectFamily ?? protocol("Bun worker socket defaults are absent");
   if (autoSelectFamily !== undefined && thread === null) Atomics.store(new Int32Array(autoSelectFamily), 0, 1);
   let flushTransforms = (): void => {};
-  const io = new NativeProcessIO(client, { post: value => {
+  let bridge: NativeBridge | null = null;
+  const isProxy = program.hostMode.kind === "proxy";
+  const io = new NativeProcessIO(client, { ...(detached === undefined ? {} : { detachedSpawnVersion: detached }), post: value => {
     // What the process lowered reaches its runtime before its exit does.
     if (typeof value === "object" && value !== null && Reflect.get(value, "type") === "exit") flushTransforms();
     if (traceEnabled && typeof value === "object" && value !== null && Reflect.get(value, "type") === "exit") {
@@ -97,37 +115,57 @@ async function run(input: unknown): Promise<void> {
       diagnosticConsole.info(JSON.stringify({ type: "native-js-exit", ...diagnosticIdentity, code, stack: new Error("JavaScript process exit").stack?.slice(0, 4096) }));
     }
     post(value);
-  }, failed, externalPending: () => bridge.pending !== 0, exiting: code => bridge.dispose(code), signalExit: signal => bridge.raiseSignal(signal), watchSignal: (signal, watching) => { bridge.watchSignal(signal, watching); }, fork: { control: threadControl, executable: program.profile.executable } }, thread?.stdio);
+  }, failed, externalPending: () => bridge !== null && bridge.pending !== 0, ...(isProxy ? {} : { exiting: (code: number) => bridge?.dispose(code) }), signalExit: signal => { if (bridge !== null) bridge.raiseSignal(signal); else proxySignalExit(client, signal); }, watchSignal: (signal, watching) => { if (bridge !== null) bridge.watchSignal(signal, watching); else proxyWatchSignal(client, signal, watching); }, fork: { control: threadControl, executable: program.profile.executable } }, thread?.stdio);
   applicationException = (error, origin, promise) => io.applicationException(error, origin, promise);
-  const bridge = new NativeBridge(client, files, program.input, program.output, {
-    environment: thread?.tid ?? info.pid,
-    runtime: program.profile.runtime,
-    bridgeVersion: program.profile.bridgeVersion,
-    operationSet: program.profile.operationSet,
-    sharedBufferBudget: program.profile.sharedBufferBudget,
-    signal: signal => io.receiveSignal(signal), changed: () => io.changed(), failed: error => io.fail(error), uncaught: (error, deliver) => io.applicationException(error, "uncaughtException", undefined, deliver),
-    trace: frame => { if (traceEnabled) diagnosticConsole.info(JSON.stringify({ type: "native-node-api", generation: `${identity.generation}`, process: `${identity.id}`, pid: info.pid, sequence: frame.sequence, scope: `${frame.scope}`, environment: `${frame.environment}`, kind: frame.kind, operation: frame.operation })); },
-    ...(traceEnabled ? { transport: (event: NativeTransportEvent) => {
-      diagnosticConsole.info(JSON.stringify({ type: "native-node-api-transport", ...diagnosticIdentity, ...event }));
-    } } : {}),
-  });
+  if (program.hostMode.kind === "bridge") {
+    bridge = new NativeBridge(client, files, program.hostMode.input, program.hostMode.output, {
+      environment: thread?.tid ?? info.pid,
+      runtime: program.profile.runtime,
+      bridgeVersion: program.hostMode.bridgeVersion,
+      operationSet: program.profile.operationSet,
+      sharedBufferBudget: program.profile.sharedBufferBudget,
+      signal: signal => io.receiveSignal(signal), changed: () => io.changed(), failed: error => io.fail(error), uncaught: (error, deliver) => io.applicationException(error, "uncaughtException", undefined, deliver),
+      trace: frame => { if (traceEnabled) diagnosticConsole.info(JSON.stringify({ type: "native-node-api", generation: `${identity.generation}`, process: `${identity.id}`, pid: info.pid, sequence: frame.sequence, scope: `${frame.scope}`, environment: `${frame.environment}`, kind: frame.kind, operation: frame.operation })); },
+      ...(traceEnabled ? { transport: (event: NativeTransportEvent) => {
+        diagnosticConsole.info(JSON.stringify({ type: "native-node-api-transport", ...diagnosticIdentity, ...event }));
+      } } : {}),
+    });
+  } else {
+    attachProxySignals(client, signal => io.receiveSignal(signal));
+  }
   const allowed = new Set(program.profile.artifacts.filter(artifact => artifact.kind === "node-api").map(artifact => artifact.path)), launch = nativeArguments(info.args, program.profile.runtime);
-  const compiler = initializeCompiler(compilerNamespace, start["compilerModule"]);
+  const compiler = createLazyCompiler(compilerNamespace, start["compilerModule"]);
   // A program's main thread reuses the lowered ES modules of its earlier runs; its runtime keeps what it lowers anew.
   const transforms = thread === null && start["transforms"] !== undefined
     ? new ModuleTransforms(decodeTransformCacheEntries(start["transforms"]), batch => { post({ version: JS_PROCESS_PROTOCOL_VERSION, type: "transform-cache", entries: batch.entries, used: batch.used }); })
     : undefined;
   if (transforms !== undefined) flushTransforms = () => { transforms.flush(); };
-  bridge.values.bindScriptRunner(nativeScriptRunner(compiler));
+  bridge?.values.bindScriptRunner(nativeScriptRunner(compiler));
   const versions = nativeProcessVersions(program.profile), nodeVersion = versions.node;
   let workers: NativeWorkers | undefined;
   try {
-    if (traceEnabled) diagnosticConsole.info(JSON.stringify({ type: "native-node-api-js", generation: `${identity.generation}`, process: `${identity.id}`, pid: info.pid, entry: program.entry, profile: program.profile.identity, dependencies: `${program.profile.dependencyGeneration}`, runtime: program.profile.runtime, runtimeSHA256: program.profile.runtimeSHA256 }));
-    bridge.watch();
+    if (traceEnabled) diagnosticConsole.info(JSON.stringify({ type: "native-node-api-js", generation: `${identity.generation}`, process: `${identity.id}`, pid: info.pid, entry: program.entry, hostMode: program.hostMode.kind, profile: program.profile.identity, dependencies: `${program.profile.dependencyGeneration}`, runtime: program.profile.runtime, runtimeSHA256: program.profile.runtimeSHA256 }));
+    bridge?.watch();
     post({ version: 1, type: "thread-online" });
     // A trial load opens its one add-on and exits; no application code runs (ADR 0026).
-    await runLocalProcess({ entry: program.source.kind === "eval" ? program.source : { kind: program.source.kind === "probe" ? "probe" : "file", path: program.entry }, cwd: info.cwd, args: launch.args, ...(thread === null && program.source.kind === "file" ? { argvEntry: createNodePath(() => info.cwd).resolve(launch.entry) } : {}), execArgv: threadData?.execArgv ?? launch.execArgv, env: environment, ...(program.context.kind === "fork" && threadData !== null ? { ipc: threadData.port } : {}), dependencies: { generation: program.profile.dependencyGeneration, profile: program.profile.identity, roots: program.profile.roots, runtime: program.profile.runtime, moduleSearchPaths: program.profile.moduleSearchPaths } }, io, {
+    const processEntry = program.source.kind === "eval"
+      ? (thread === null
+        ? (() => {
+            if (launch.kind !== "eval" || launch.code !== program.source.code) protocol("Native eval launch does not match its source");
+            return { kind: "eval" as const, code: program.source.code, print: launch.print, filename: program.entry };
+          })()
+        : program.source)
+      : { kind: program.source.kind === "probe" ? "probe" as const : "file" as const, path: program.entry };
+    const argvEntry = thread === null && program.source.kind === "file"
+      ? (() => {
+          if (launch.kind !== "file") protocol("Native file launch missing script entry");
+          return createNodePath(() => info.cwd).resolve(launch.entry);
+        })()
+      : undefined;
+    await runLocalProcess({ entry: processEntry, cwd: info.cwd, args: launch.args, ...(argvEntry === undefined ? {} : { argvEntry }), execArgv: threadData?.execArgv ?? launch.execArgv, env: environment, ...(program.context.kind === "fork" && threadData !== null ? { ipc: threadData.port } : {}), dependencies: { generation: program.profile.dependencyGeneration, profile: program.profile.identity, roots: program.profile.roots, runtime: program.profile.runtime, moduleSearchPaths: program.profile.moduleSearchPaths } }, io, {
+      ...(nodeCa === undefined ? {} : { nodeCa }),
       socketRuntime: { runtime: program.profile.runtime, ...(autoSelectFamily === undefined ? {} : { autoSelectFamily: new Int32Array(autoSelectFamily) }) },
+      ...(timerVersion === undefined ? {} : { timerClock: guestTimerClock(client) }),
       contextScripts: "data", tty: createNativeTty(client),
       exactPromiseQueries: (program.profile.requiredCapabilities & 1) !== 0,
       umask: createProcessUmask(mask => client.sync(umaskOperation(mask)), program.profile.runtime, thread === null),
@@ -138,16 +176,18 @@ async function run(input: unknown): Promise<void> {
       dgramSockets: datagramSockets(client),
       ownership: { callSync: operation => { client.sync(operation); }, call: operation => client.call(operation) },
       workerThreads: (context, scheduler, process) => {
-        bridge.values.bindAsyncContext(context); bridge.values.bindNativeImmediate(run => { scheduler.nativeImmediate(run); });
+        if (bridge !== null) { bridge.values.bindAsyncContext(context); bridge.values.bindNativeImmediate(run => { scheduler.nativeImmediate(run); }); }
         return workers = new NativeWorkers({ client, bridge, identity, control: threadControl, thread, metadata: thread === null ? null : threadData, ...(autoSelectFamily === undefined ? {} : { autoSelectFamily }) }, context, scheduler, process);
       },
       compiler, ...(transforms === undefined ? {} : { transforms }), systemSource: ASSISTANCE_SYSTEM_SOURCE, httpParser: start["httpParserModule"],
-      metadata: { nodeVersion, execPath: program.profile.executable, argv0: program.profile.runtime === "bun" ? "node" : info.args[0] ?? program.profile.executable, versions, processBuild, isMainThread: thread === null },
+      metadata: { nodeVersion, execPath: program.profile.executable, argv0: program.profile.runtime === "bun" ? "node" : info.args[0] ?? program.profile.executable, versions, processBuild, isMainThread: thread === null,
+        ...(program.profile.runtimeBuild?.target === undefined ? {} : { target: program.profile.runtimeBuild.target }) },
       trialFailure: failure => { post({ version: JS_PROCESS_PROTOCOL_VERSION, type: "trial-failure", failure }); },
       ...(thread === null ? { lateFailure: failure => { post({ version: JS_PROCESS_PROTOCOL_VERSION, type: "late-failure", failure }); } } : { unhandledException: (error: unknown) => { if (workers === undefined) protocol("Native worker runtime is absent"); post({ version: 1, type: "thread-exception", error: workers.serializeException(error) }); } }),
-      loadNative: path => {
+      loadNative: (path, initialExports, module) => {
         if (!allowed.has(path)) throw new VMError("PROTOCOL_ERROR", `Unqualified native addon: ${path}`, { lateFailure: "unqualified-addon", subject: path.slice(path.lastIndexOf("/") + 1) });
-        return bridge.load(path);
+        if (bridge === null) protocol("Native bridge is absent");
+        return module === undefined ? bridge.load(path, initialExports) : bridge.loadModule(path, initialExports, module.filename);
       },
     });
   } catch (error) {

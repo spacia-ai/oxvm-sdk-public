@@ -14,3 +14,10 @@ it("ignores trailing undefined arguments, as the ws package passes them", () => 
   expect(listenArguments([0, null, null, undefined])).toMatchObject({ address: { address: "::", port: 0 }, backlog: 511 });
   expect(() => listenArguments([0, "127.0.0.1", 5, "extra"])).toThrow("Unsupported net.Server.listen arguments");
 });
+
+it("keeps Unix paths and TCP ports distinct for the two listen forms", () => {
+  const callback = (): void => undefined;
+  expect(listenArguments(["./site.sock", 17, callback])).toEqual({ address: "./site.sock", backlog: 17, callback });
+  expect(listenArguments([{ path: "/tmp/site.sock" }, callback])).toEqual({ address: "/tmp/site.sock", backlog: 511, callback });
+  expect(listenArguments([{ path: "/tmp/site.sock", port: 0 }]).address).toEqual({ address: "::", port: 0 });
+});

@@ -1,5 +1,6 @@
 import { bindFrameOwner, type OwnedModuleCommands, type OwnedModules } from "../../vm-adapter.js";
 import { decodeExposeOptions, previewHandle } from "../../preview-routes.js";
+import { decodePreviewFetchResponse } from "../../runtime/preview-fetch.js";
 import { decodeAccelerationNotice } from "../../runtime/js-process/late-failure.js";
 import { decodeBytes } from "../../runtime/protocol/decoders.js";
 import { imageUpdateSignal } from "../../image-update.js";
@@ -30,6 +31,7 @@ import { serveBackupDestination } from "./backup-destination.js";
 import { FrameChannel } from "./channel.js";
 import type { FrameCall } from "./channel.js";
 import { mountRuntimeFrame } from "./iframe.js";
+import { consumePreloadedRuntimeFrame } from "../../preload-vm-store.js";
 import { frameProcess } from "./process.js";
 import { pageKeepers } from "./preview-keepers.js";
 import { frameWorkspace } from "./workspace.js";
@@ -44,7 +46,7 @@ export async function createFrameVM(options: ValidatedVMOptions, runtime: Extrac
   if (!globalThis.crossOriginIsolated) {
     throw new VMError("FEATURE_NOT_AVAILABLE", "the OxVM runtime frame needs a cross-origin isolated page: serve it with Cross-Origin-Opener-Policy: same-origin and Cross-Origin-Embedder-Policy: require-corp (or credentialless)", { reason: "browser-unsupported", requirement: "cross-origin-isolation" });
   }
-  const frame = await mountRuntimeFrame(runtime.origin, options.signal);
+  const frame = await (consumePreloadedRuntimeFrame(runtime.origin, options.signal) ?? mountRuntimeFrame(runtime.origin, options.signal));
   try {
     return await connectFrameVM(frame.port, options, location.href, () => frame.remove());
   } catch (error) {
@@ -130,6 +132,17 @@ function frameVM(channel: FrameChannel, description: VMDescription, page: string
       // The previews are framed by this page, so their blocked-site reports reach this window and never the frame.
       return previewHandle({
         port: preview.port, url: new URL(preview.url), isolation: preview.isolation, lifetime: previewLifetime,
+        fetch: fetchRequest => call(
+          {
+            type: "preview.fetch",
+            preview: preview.preview,
+            path: fetchRequest.path,
+            method: fetchRequest.method,
+            ...(fetchRequest.headers.length === 0 ? {} : { headers: Object.fromEntries(fetchRequest.headers) }),
+            ...(fetchRequest.body === undefined ? {} : { body: fetchRequest.body }),
+          },
+          { decode: decodePreviewFetchResponse, ...(fetchRequest.signal === undefined ? {} : { signal: fetchRequest.signal }) },
+        ),
         setSiteAccess: (access, signal) => unit({ type: "preview.sites", preview: preview.preview, access }, signal),
         close: () => unit({ type: "preview.close", preview: preview.preview }),
       });

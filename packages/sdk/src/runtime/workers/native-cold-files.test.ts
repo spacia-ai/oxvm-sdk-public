@@ -296,3 +296,29 @@ it("publishes migrated system files with the new workspace and image in one sele
   expect(await previous.read(BASE)).toEqual(new Uint8Array([8]));
   await f.cold.complete(sourceId);
 });
+
+it("uses direct-ready fast path on a clean workspace and reuses the pinned image across warm reloads", async () => {
+  const backend = opfsWorkspaceStoreBackend(new MemoryDirectory());
+  const selections = new WorkspaceSelections(backend);
+  const { image, pins } = verifiedImage(NEXT, NEXT);
+  const isImagePinned = vi.fn((owner: { readonly snapshotId: string }, rootTreeSha256: string) =>
+    Promise.resolve(pins.has(owner.snapshotId) && rootTreeSha256 === NEXT));
+  const pinSpy = vi.spyOn(image, "pinImage");
+  const releaseSpy = vi.spyOn(image, "releaseCheckpoint");
+  const cold = new NativeColdFiles({ workspaceId: "clean", selections, rootfs: { ...image, isImagePinned } });
+
+  const first = await cold.select({ boot: "live", rootTreeSha256: NEXT, rootPersistence: "ephemeral" }, signal());
+  expect(first).toMatchObject({ directReady: true });
+  expect(first.sourceId).toMatch(/^[0-9a-f-]{36}$/u);
+  expect(cold.busy).toBe(false);
+  expect(pinSpy).toHaveBeenCalledTimes(1);
+  const session = await selections.session();
+  expect(session?.image).toBe(first.sourceId);
+
+  // Warm reload on the same clean workspace reuses the image pin without writing or releasing pins!
+  const second = await cold.select({ boot: "live", rootTreeSha256: NEXT, rootPersistence: "ephemeral" }, signal());
+  expect(second).toEqual({ sourceId: first.sourceId, directReady: true });
+  expect(cold.busy).toBe(false);
+  expect(pinSpy).toHaveBeenCalledTimes(1);
+  expect(releaseSpy).toHaveBeenCalledTimes(0);
+});

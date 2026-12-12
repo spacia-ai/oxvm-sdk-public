@@ -4,7 +4,7 @@ import { callUserspaceU32 as call, callUserspaceU64 } from "./userspace-exports.
 /** How long one run slice executes before the worker yields to its messages and timers. */
 export const RUN_SLICE_MILLISECONDS = 32;
 /** A run slice's length while the page types: the next input waits for at most one slice. */
-export const INTERACTIVE_SLICE_MILLISECONDS = 4;
+export const INTERACTIVE_SLICE_MILLISECONDS = 8;
 /** How long after terminal input the worker keeps interactive slices. */
 export const INTERACTIVE_WINDOW_MILLISECONDS = 1_000;
 
@@ -60,12 +60,14 @@ export function newOutputEndsSlice(runtime: Runtime, interactive: boolean): bool
 
 /** Between actions of a running slice the worker serves host requests the runtime raised (JS process
  * completions, I/O requests and preview replies) at this cadence, without ending the slice. */
-export const INLINE_SERVICE_MILLISECONDS = 0.25;
+export const INLINE_SERVICE_MILLISECONDS = 2;
+/** Target duration of a single non-interactive action when no host requests are pending. */
+export const NON_INTERACTIVE_ACTION_MILLISECONDS = 8;
 
 /** Guest instructions the shortest action may retire before it returns to the run loop. */
 export const ACTION_STEPS_MIN = 100_000;
 /** Guest instructions the longest action may retire. */
-export const ACTION_STEPS_MAX = 4_000_000;
+export const ACTION_STEPS_MAX = 16_000_000;
 
 /** What one action that used up its instruction budget retired, and how long it took. */
 export interface InstructionRate {
@@ -75,7 +77,7 @@ export interface InstructionRate {
 
 /**
  * The instruction budget of the next action: as many instructions as last about
- * `INLINE_SERVICE_MILLISECONDS` at the rate of the action before it.
+ * `targetMilliseconds` (default `INLINE_SERVICE_MILLISECONDS`) at the rate of the action before it.
  *
  * An action returns to the run loop only when its budget is used up or the guest reaches a boundary,
  * and the loop's checks (the slice's deadline, a compiled module, output, host attention, inline
@@ -86,7 +88,10 @@ export interface InstructionRate {
  * slow overruns the interval by one action at most. With no timed action yet, or a measurement that
  * makes no sense, it is the shortest action.
  */
-export function actionSteps(rate: InstructionRate | undefined): number {
+export function actionSteps(
+  rate: InstructionRate | undefined,
+  targetMilliseconds: number = INLINE_SERVICE_MILLISECONDS,
+): number {
   if (rate === undefined) return ACTION_STEPS_MIN;
   const { instructions, milliseconds } = rate;
   if (!Number.isFinite(instructions) || instructions <= 0 || !Number.isFinite(milliseconds) || milliseconds < 0) {
@@ -96,7 +101,7 @@ export function actionSteps(rate: InstructionRate | undefined): number {
   // A clock that saw no time pass says only that the action was short.
   const sized = milliseconds === 0
     ? doubled
-    : Math.min(doubled, Math.round(instructions / milliseconds * INLINE_SERVICE_MILLISECONDS));
+    : Math.min(doubled, Math.round(instructions / milliseconds * targetMilliseconds));
   return Math.min(ACTION_STEPS_MAX, Math.max(ACTION_STEPS_MIN, sized));
 }
 
@@ -106,6 +111,12 @@ export function actionSteps(rate: InstructionRate | undefined): number {
  * nothing about speed, so the budget halves: one grown on fast code does not wait, at full
  * length, for slow code that follows many such actions later.
  */
-export function nextActionSteps(current: number, rate: InstructionRate | undefined): number {
-  return rate === undefined ? Math.max(ACTION_STEPS_MIN, Math.floor(current / 2)) : actionSteps(rate);
+export function nextActionSteps(
+  current: number,
+  rate: InstructionRate | undefined,
+  targetMilliseconds: number = INLINE_SERVICE_MILLISECONDS,
+): number {
+  return rate === undefined
+    ? Math.max(ACTION_STEPS_MIN, Math.floor(current / 2))
+    : actionSteps(rate, targetMilliseconds);
 }

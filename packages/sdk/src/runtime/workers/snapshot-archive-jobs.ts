@@ -7,7 +7,7 @@ import { backupObjectsOf } from "./snapshot-archive/manifest.js";
 import { readBackup } from "./snapshot-archive/reader.js";
 import { writeBackup } from "./snapshot-archive/writer.js";
 import { validateBackupRootfs } from "./snapshot-archive/rootfs.js";
-import { USERSPACE_SNAPSHOT_SCHEMA } from "./snapshot-manifest.js";
+import { isUserspaceManifest } from "./snapshot-manifest.js";
 import type { SnapshotImport } from "./snapshot-import.js";
 import { isNotFound } from "./snapshot-objects.js";
 import type { SnapshotStore } from "./snapshot-store.js";
@@ -122,7 +122,7 @@ export async function inspectBackup(store: SnapshotStore, file: Blob, nowUnixMs:
     const first = await entries.next();
     if (first.done === true || first.value.kind !== "manifest") throw backupError("wrong-file", "this file is not an OxVM backup");
     const snapshot = first.value.manifest.snapshot;
-    if(snapshot.schema===USERSPACE_SNAPSHOT_SCHEMA){
+    if(isUserspaceManifest(snapshot)){
       let checked=false;
       for await(const entry of entries){
         if(signal!==undefined)throwIfCancelled(signal);
@@ -136,8 +136,8 @@ export async function inspectBackup(store: SnapshotStore, file: Blob, nowUnixMs:
       kind: snapshot.kind,
       ...(snapshot.label === undefined ? {} : { label: snapshot.label }),
       capturedAtUnixMs: snapshot.capturedAtUnixMs,
-      profile: snapshot.schema === USERSPACE_SNAPSHOT_SCHEMA ? snapshot.rootfs.image : disk?.origin === "managed" ? { id: disk.image.id, version: disk.image.version } : null,
-      machine: snapshot.schema === USERSPACE_SNAPSHOT_SCHEMA ? { memoryMiB: snapshot.compatibility.memoryBytes / MIB, vcpus: 1 } : { memoryMiB: snapshot.machine.memoryBytes / MIB, vcpus: snapshot.machine.vcpus },
+      profile: isUserspaceManifest(snapshot) ? snapshot.rootfs.image : disk?.origin === "managed" ? { id: disk.image.id, version: disk.image.version } : null,
+      machine: isUserspaceManifest(snapshot) ? { memoryMiB: snapshot.compatibility.memoryBytes / MIB, vcpus: 1 } : { memoryMiB: snapshot.machine.memoryBytes / MIB, vcpus: snapshot.machine.vcpus },
       fileBytes: file.size,
       compatible: await store.compatibility(snapshot),
     };

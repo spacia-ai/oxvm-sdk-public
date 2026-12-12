@@ -1,6 +1,6 @@
 import { expect, it, vi } from "vitest";
 import { PROTOCOL_VERSION } from "../protocol/common.js";
-import { collectRuntimeProbe, UserspaceRuntimeProbes, type RuntimeProbePorts } from "./userspace-runtime-probes.js";
+import { androidProbeLaunch, collectRuntimeProbe, UserspaceRuntimeProbes, type RuntimeProbePorts, type RuntimeProbeRun } from "./userspace-runtime-probes.js";
 
 const SHA = (digit: string) => digit.repeat(64), NVM = "/home/user/.nvm/versions/node/v24.11.0/bin/node";
 const CONFIG = '{"variables":{}}', LINES = `v24.11.0\n24.11.0\n1.51.0\n10\n\n${CONFIG}\n`;
@@ -31,6 +31,22 @@ it("takes every probe Rust asks for, runs it in Linux and reports its build", as
   expect(calls).toEqual([[SHA("a"), NVM], [SHA("b"), "/opt/bun/bin/bun"]]);
   expect(rust.reports).toEqual([{ sha256: SHA("a"), tag: 0 }, { sha256: SHA("b"), tag: 0 }]);
   probes.dispose();
+});
+
+it("starts and reports each issued loader context for the same binary separately", async () => {
+  const calls: string[] = [];
+  const records = ["b", "c"].map(digit => "OXLP\x01\0\0\0" + SHA("a") + SHA(digit) + NVM);
+  const rust = ports(records, (token, path) => {
+    expect(path).toBe(NVM);
+    calls.push(token);
+    return Promise.resolve({ stdout: new TextEncoder().encode(LINES + "android\narm64\n"), ending: { kind: "exit", code: 0 } });
+  });
+  const probes = new UserspaceRuntimeProbes(rust.value);
+  try {
+    probes.pump(); await probes.idle();
+    expect(calls).toEqual([SHA("b"), SHA("c")]);
+    expect(rust.reports).toEqual(calls.map(sha256 => ({ sha256, tag: 3 })));
+  } finally { probes.dispose(); }
 });
 
 it("polls Rust's background scheduler only while this runtime is active", async () => {
@@ -113,12 +129,12 @@ it("collects a probe's stdout in order, acknowledging each chunk, until it exits
   expect(acks).toEqual([1, 2, 3].map(sequence => ({ version: PROTOCOL_VERSION, sessionId: 7, type: "output-ack", sequence })));
 });
 
-it("kills a probe that passes its deadline, prints too much or is cancelled", async () => {
-  for (const [name, deadline, chunk, abort] of [["timeout", 0, 1, false], ["overflow", 60_000, 80 * 1024, false], ["cancelled", 60_000, 1, true]] as const) {
+it("kills a probe that prints too much or is cancelled", async () => {
+  for (const [name, chunk, abort] of [["overflow", 80 * 1024, false], ["cancelled", 1, true]] as const) {
     const channel = new MessageChannel(), controller = new AbortController();
     channel.port1.onmessage = () => {};
     let killed = 0;
-    const run = collectRuntimeProbe(channel.port2, 7, () => { killed++; channel.port1.postMessage({ version: PROTOCOL_VERSION, sessionId: 7, sequence: 2, type: "exit", termination: { kind: "signal", signal: 9 } }); }, controller.signal, deadline);
+    const run = collectRuntimeProbe(channel.port2, 7, () => { killed++; channel.port1.postMessage({ version: PROTOCOL_VERSION, sessionId: 7, sequence: 2, type: "exit", termination: { kind: "signal", signal: 9 } }); }, controller.signal);
     channel.port1.postMessage({ version: PROTOCOL_VERSION, sessionId: 7, sequence: 1, type: "stdout", data: new Uint8Array(chunk) });
     if (abort) controller.abort();
     const result = await run;
@@ -215,4 +231,138 @@ it("does not report into a retired runtime after disposal", async () => {
   expect(rust.reports).toEqual([]);
   probes.resume();
   expect(rust.reports).toEqual([]);
+});
+
+const apk = { cpuProfile: "android-arm64", executable: "/opt/runtime", rootTreeSha256: SHA("e"), cwd: "/workspace", environment: ["A=1", "B=2"] } as const;
+const request = SHA("a") + apk.executable;
+
+function pendingProbe(records = [request]) {
+  const run = Promise.withResolvers<RuntimeProbeRun>();
+  const signals: AbortSignal[] = [];
+  const rust = ports(records, (_key, _path, signal) => { signals.push(signal); return run.promise; });
+  const probes = new UserspaceRuntimeProbes(rust.value);
+  const complete = () => { run.resolve({ stdout: new TextEncoder().encode(LINES + "android\narm64\n"), ending: { kind: "exit", code: 0 } }); };
+  return { ...rust, probes, signals, complete, finish: async () => { complete(); await probes.idle(); probes.dispose(); } };
+}
+
+it.each([["binary", request, SHA("a")], ["loader", "OXLP\x01\0\0\0" + SHA("a") + SHA("b") + apk.executable, SHA("b")]] as const)(
+  "joins a repeat only until Rust receives the live %s report", async (_kind, record, key) => {
+    const f = pendingProbe([record]), signal = new AbortController().signal;
+    try {
+      const launch = androidProbeLaunch(apk, SHA("a"));
+      expect(f.probes.joinRepeatedLaunch(launch, signal)).toBeUndefined();
+      f.probes.pump(launch);
+      const join = f.probes.joinRepeatedLaunch(launch, signal);
+      expect(join).toBeInstanceOf(Promise);
+      let returned = false;
+      void join?.then(() => { returned = true; });
+      await Promise.resolve();
+      expect(returned).toBe(false);
+      f.complete();
+      await join;
+      expect(f.reports).toEqual([{ sha256: key, tag: 3 }]);
+      expect(f.probes.joinRepeatedLaunch(launch, signal)).toBeUndefined();
+    } finally { await f.finish(); }
+  },
+);
+
+it("never joins another image, environment, cwd, path, digest, terminal or x86 launch", async () => {
+  const f = pendingProbe(), signal = new AbortController().signal;
+  try {
+    f.probes.pump(androidProbeLaunch(apk, SHA("a")));
+    for (const changes of [
+      { rootTreeSha256: SHA("b") }, { executable: "/opt/other" }, { cwd: "/tmp" },
+      { environment: ["B=2", "A=1"] }, { environment: ["A=1"] },
+      { terminal: { columns: 80, rows: 24 } }, { cpuProfile: "x86-64-v2" as const },
+    ]) {
+      expect(f.probes.joinRepeatedLaunch(androidProbeLaunch({ ...apk, ...changes }, SHA("a")), signal)).toBeUndefined();
+    }
+    expect(f.probes.joinRepeatedLaunch(androidProbeLaunch(apk, undefined), signal)).toBeUndefined();
+    expect(f.probes.joinRepeatedLaunch(androidProbeLaunch(apk, SHA("c")), signal)).toBeUndefined();
+  } finally { await f.finish(); }
+});
+
+it("requires an unambiguous Rust request taken on the matching top-level admission", async () => {
+  const launch = androidProbeLaunch(apk, SHA("a"));
+  const records = ["b", "c"].map(digit => "OXLP\x01\0\0\0" + SHA("a") + SHA(digit) + apk.executable);
+  for (const [queued, origin] of [
+    [[request], undefined], [[SHA("b") + apk.executable], launch], [[SHA("a") + NVM], launch],
+    [records, launch], [[request], androidProbeLaunch({ ...apk, cpuProfile: "x86-64-v3" }, SHA("a"))],
+  ] as const) {
+    const f = pendingProbe([...queued]);
+    try {
+      f.probes.pump(origin);
+      f.probes.pump(launch);
+      expect(f.probes.joinRepeatedLaunch(launch, new AbortController().signal)).toBeUndefined();
+    } finally { await f.finish(); }
+  }
+});
+
+it("releases one cancelled caller without stopping the probe or another caller", async () => {
+  const f = pendingProbe(), caller = new AbortController(), other = new AbortController();
+  try {
+    const launch = androidProbeLaunch(apk, SHA("a"));
+    f.probes.pump(launch);
+    const first = f.probes.joinRepeatedLaunch(launch, caller.signal);
+    const second = f.probes.joinRepeatedLaunch(launch, other.signal);
+    let returned = false;
+    void second?.then(() => { returned = true; });
+    caller.abort();
+    await first;
+    expect(returned).toBe(false);
+    expect(f.signals[0]?.aborted).toBe(false);
+    expect(f.probes.joinRepeatedLaunch(launch, caller.signal)).toBeUndefined();
+    const suspended = f.probes.suspend();
+    await second;
+    expect(f.signals[0]?.aborted).toBe(true);
+    expect(f.probes.joinRepeatedLaunch(launch, other.signal)).toBeUndefined();
+    f.complete();
+    await suspended;
+    expect(f.reports).toEqual([{ sha256: SHA("a"), tag: 2 }]);
+  } finally { await f.finish(); }
+});
+
+it("bounds a repeat by both its own wait and the original Android deadline", async () => {
+  vi.useFakeTimers();
+  const f = pendingProbe(), signal = new AbortController().signal;
+  try {
+    const launch = androidProbeLaunch(apk, SHA("a"));
+    f.probes.pump(launch);
+    let returned = 0;
+    for (const [index, limit] of [120_000, 120_000, 60_000].entries()) {
+      const join = f.probes.joinRepeatedLaunch(launch, signal);
+      void join?.then(() => { returned++; });
+      await vi.advanceTimersByTimeAsync(limit - 1);
+      expect(returned).toBe(index);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(returned).toBe(index + 1);
+    }
+    expect(f.probes.joinRepeatedLaunch(launch, signal)).toBeUndefined();
+    expect(f.signals[0]?.aborted).toBe(false);
+    expect(f.reports).toEqual([]);
+  } finally { await f.finish(); vi.useRealTimers(); }
+});
+
+it("cannot join an aborted probe while it drains after resume", async () => {
+  const f = pendingProbe(), signal = new AbortController().signal;
+  try {
+    const launch = androidProbeLaunch(apk, SHA("a"));
+    f.probes.pump(launch);
+    const suspended = f.probes.suspend();
+    f.probes.resume();
+    expect(f.probes.joinRepeatedLaunch(launch, signal)).toBeUndefined();
+    f.complete();
+    await suspended;
+  } finally { await f.finish(); }
+});
+
+it("releases a repeat on probe failure and leaves the failure report intact", async () => {
+  const rust = ports([request], () => Promise.resolve({ stdout: new Uint8Array(), ending: "timeout" }));
+  const probes = new UserspaceRuntimeProbes(rust.value);
+  try {
+    const launch = androidProbeLaunch(apk, SHA("a"));
+    probes.pump(launch);
+    await probes.joinRepeatedLaunch(launch, new AbortController().signal);
+    expect(rust.reports).toEqual([{ sha256: SHA("a"), tag: 1 }]);
+  } finally { probes.dispose(); }
 });

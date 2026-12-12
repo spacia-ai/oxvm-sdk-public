@@ -102,6 +102,43 @@ This writes `/workspace/hello.txt`, runs the image's real Linux `cat`, reads its
 
 For System, supply a signed System image with `--mode system`, pass its image reference in the factory, and change the progress label to “Starting System…”. The file and command APIs are the same.
 
+### Run an Android ARM64 program
+
+Pin an engine build with Android ARM64 support. Supply a signed Userspace
+image with `cpuProfile: "android-arm64"`. The profile uses Android API 37
+and 4 KiB guest pages. Include the Android linker, Bionic, the executable,
+and its native dependencies in the image.
+
+The following example assumes the image includes Termux's `jq` package.
+
+<!-- typecheck: usage/android-demo.ts -->
+```ts
+import { createVM, type ImageRef } from "@oxvm/sdk";
+
+export async function runAndroidJq(image: ImageRef<"userspace">): Promise<string> {
+  const vm = await createVM({ mode: "userspace", target: "android-arm64", image, jitTier: "tier2" });
+  try {
+    const prefix = "/data/data/com.termux/files/usr";
+    const result = await vm.exec({
+      command: `${prefix}/bin/jq`,
+      args: ["-n", "6*7"],
+      env: { LD_LIBRARY_PATH: `${prefix}/lib` },
+      cwd: "/workspace",
+    });
+    if (result.exit.kind !== "exited" || result.exit.code !== 0) throw new Error("jq failed");
+    return new TextDecoder().decode(result.stdout);
+  } finally {
+    await vm.dispose();
+  }
+}
+```
+
+Set a `workspaceId` to keep files in browser storage across visits. Launch a
+new process after each boot. Pass `cpus` (integer `1..=8`) on cross-origin
+isolated pages to configure parallel Userspace guest CPUs; when omitted, the SDK
+uses up to 4 guest CPUs on desktop (`2` on mobile) when shared WebAssembly
+memory is available, or `1` otherwise.
+
 ## 2. Add OxVM to an existing application
 
 Install the browser library and development CLI:

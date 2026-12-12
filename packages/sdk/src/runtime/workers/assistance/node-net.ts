@@ -2,8 +2,6 @@ import type { ProcessScheduler } from "./process-scheduler.js";
 import { exactKeys, integer, record } from "../../decode.js";
 import { VMError } from "../../errors.js";
 import { decodeAssistanceSocketAddress } from "../../protocol/assistance.js";
-import type { AssistanceResult } from "../../protocol/assistance-reply.js";
-import type { ProcessIO } from "./process-io.js";
 import type { AsyncContext } from "./async-context.js";
 import { bindAsyncEvents, EventEmitter, streamError } from "./node-streams.js";
 import { nodeResult } from "./node-file-operations.js";
@@ -11,12 +9,14 @@ import { connectionOptions, createNodeSockets, socketOptions } from "./node-sock
 import type { SocketLookup, SocketNetworking } from "./node-socket-connect.js";
 import { blockedAddress, BlockList, invalidBlockList, SocketAddress } from "./node-net-address.ts";
 import { createServerHandle, normalizeArgs } from "./node-net-extras.ts";
+import { isPipeName, type NodeSocketIO, type TcpSocketInfo, type UnixListener } from "./node-unix-sockets.js";
+import { unsupportedOption } from "./node-connect-options.js";
 
-type Listener = Extract<AssistanceResult, { kind: "socket" }>;
+type Listener = TcpSocketInfo | UnixListener;
 
 export type NodeServer = EventEmitter & {
   readonly listening: boolean;
-  address(): object | null;
+  address(): object | string | null;
   ref(): NodeServer;
   unref(): NodeServer;
   listen(...args: unknown[]): NodeServer;
@@ -36,7 +36,7 @@ type NodeNet = ReturnType<typeof createNodeSockets> & {
   readonly _createServerHandle: typeof createServerHandle;
 };
 
-export function createNodeNet(io: Pick<ProcessIO, "call" | "callSync" | "retain">, context: AsyncContext, scheduler?: ProcessScheduler, networking?: SocketNetworking): NodeNet {
+export function createNodeNet(io: NodeSocketIO, context: AsyncContext, scheduler?: ProcessScheduler, networking?: SocketNetworking): NodeNet {
   const plain = createNodeSockets(io, context, scheduler, networking);
   const deliver = <Result>(callback: () => Result): Promise<Result> => scheduler === undefined
     ? Promise.resolve(callback()) : scheduler.execute(callback);
@@ -56,6 +56,7 @@ export function createNodeNet(io: Pick<ProcessIO, "call" | "callSync" | "retain"
       if (list === undefined) { super.connect(...args); return this; }
       const last = args.at(-1), callback = typeof last === "function" ? last : undefined, values = callback === undefined ? args : args.slice(0, -1);
       const options: Record<string, unknown> = typeof values[0] === "object" && values[0] !== null ? withoutBlockList(values[0]).rest : { port: values[0], ...(values[1] === undefined ? {} : { host: values[1] }) };
+      if (isPipeName(values[0]) || isPipeName(options["path"])) { super.connect(...args); return this; }
       const host = options["host"] ?? "localhost", custom = options["lookup"], lookup = callLookup(custom) ?? networking?.lookup;
       const literal = typeof host !== "string" ? undefined : isIP(host) !== 0 ? host : host === "localhost" && lookup === undefined ? "127.0.0.1" : undefined;
       if (literal !== undefined && list.check(literal, `ipv${String(isIP(literal))}`)) {
@@ -79,6 +80,7 @@ export function createNodeNet(io: Pick<ProcessIO, "call" | "callSync" | "retain"
   class Server extends EventEmitter {
     #state: "idle" | "opening" | "listening" | "closing" = "idle";
     #listener: Listener | undefined;
+    #pipeName: string | null = null;
     readonly #connections = new Set<InstanceType<typeof sockets.Socket>>();
     readonly #allowHalfOpen: boolean;
     readonly #pauseOnConnect: boolean;
@@ -103,9 +105,10 @@ export function createNodeNet(io: Pick<ProcessIO, "call" | "callSync" | "retain"
     }
 
     get listening(): boolean { return this.#state === "listening"; }
-    address(): object | null {
-      const address = this.#listener?.local;
-      return address === undefined ? null : { ...address, family: address.address.includes(":") ? "IPv6" : "IPv4" };
+    address(): object | string | null {
+      if (this.#listener?.kind !== "socket") return this.#pipeName;
+      const address = this.#listener.local;
+      return { ...address, family: address.address.includes(":") ? "IPv6" : "IPv4" };
     }
     ref(): this { this.#referenced = true; this.#reference(); return this; }
     unref(): this { this.#referenced = false; this.#release?.(); this.#release = undefined; return this; }
@@ -114,14 +117,16 @@ export function createNodeNet(io: Pick<ProcessIO, "call" | "callSync" | "retain"
     listen(...args: unknown[]): this {
       if (this.#state !== "idle") throw Object.assign(new Error("Listen method has been called more than once"), { code: "ERR_SERVER_ALREADY_LISTEN" });
       const { address, backlog, callback } = listenArguments(args);
+      if (typeof address === "string") {
+        if (io.unixSockets === undefined) throw unsupportedOption("path", "net.Server.listen", "net.Server.listen");
+        this.#pipeName = address;
+      }
       if (callback !== undefined) this.once("listening", () => { Reflect.apply(callback, this, []); });
       this.#state = "opening"; this.#reference();
       const run = context.capture();
       void (async () => {
         try {
-          const result = nodeResult(await io.call({ kind: "socket-listen", address, backlog }, false));
-          if (result.kind !== "socket" || result.peer !== null) throw new VMError("PROTOCOL_ERROR", "Linux did not return a listener");
-          this.#listener = result;
+          this.#listener = await openListener(io, address, backlog);
           if (this.#state === "closing") { await this.#stop(); return; }
           this.#state = "listening";
         } catch (error) {
@@ -163,7 +168,9 @@ export function createNodeNet(io: Pick<ProcessIO, "call" | "callSync" | "retain"
 
     async #stop(): Promise<void> {
       try {
-        if (this.#listener !== undefined) nodeResult(await io.call({ kind: "socket-close", fd: this.#listener.fd }));
+        const listener = this.#listener;
+        if (listener?.kind === "unix") await io.unixSockets?.close(listener);
+        else if (listener !== undefined) nodeResult(await io.call({ kind: "socket-close", fd: listener.fd }));
       } catch (error) { await deliver(() => this.emit("error", streamError(error))); }
       finally {
         this.#listener = undefined;
@@ -182,11 +189,10 @@ export function createNodeNet(io: Pick<ProcessIO, "call" | "callSync" | "retain"
       while (this.#state === "listening" && this.#listener !== undefined) {
         let socket: InstanceType<typeof sockets.Socket>;
         try {
-          const result = nodeResult(await io.call({ kind: "socket-accept", fd: this.#listener.fd }, false));
-          if (result.kind !== "socket" || result.peer === null) throw new VMError("PROTOCOL_ERROR", "Invalid accepted Linux socket");
-          if (!this.listening) { nodeResult(await io.call({ kind: "socket-close", fd: result.fd })); return; }
-          try { socket = new sockets.Socket({ fd: result.fd, allowHalfOpen: this.#allowHalfOpen }); }
-          catch (error) { nodeResult(await io.call({ kind: "socket-close", fd: result.fd })); throw error; }
+          const fd = await acceptSocket(io, this.#listener);
+          if (!this.listening) { nodeResult(await io.call({ kind: "socket-close", fd })); return; }
+          try { socket = new sockets.Socket({ fd, allowHalfOpen: this.#allowHalfOpen }); }
+          catch (error) { nodeResult(await io.call({ kind: "socket-close", fd })); throw error; }
         } catch (error) { if (this.listening) await deliver(() => this.emit("error", streamError(error))); return; }
         this.#connections.add(socket);
         socket.once("close", () => { this.#connections.delete(socket); this.#closed(); });
@@ -199,6 +205,26 @@ export function createNodeNet(io: Pick<ProcessIO, "call" | "callSync" | "retain"
   return { ...sockets, Server, createServer: (options?: unknown, listener?: unknown) => new Server(options, listener),
     isIP, isIPv4: (value: unknown) => isIP(value) === 4, isIPv6: (value: unknown) => isIP(value) === 6,
     BlockList, SocketAddress, Stream: Socket, _normalizeArgs: normalizeArgs, _createServerHandle: createServerHandle };
+}
+
+async function openListener(io: NodeSocketIO, address: ReturnType<typeof listenArguments>["address"], backlog: number): Promise<Listener> {
+  if (typeof address === "string") {
+    if (io.unixSockets === undefined) throw new VMError("PROTOCOL_ERROR", "Unix socket owner is absent");
+    return io.unixSockets.listen(address, backlog);
+  }
+  const result = nodeResult(await io.call({ kind: "socket-listen", address, backlog }, false));
+  if (result.kind !== "socket" || result.peer !== null) throw new VMError("PROTOCOL_ERROR", "Linux did not return a listener");
+  return result;
+}
+
+async function acceptSocket(io: NodeSocketIO, listener: Listener): Promise<number> {
+  if (listener.kind === "unix") {
+    if (io.unixSockets === undefined) throw new VMError("PROTOCOL_ERROR", "Unix socket owner is absent");
+    return io.unixSockets.accept(listener);
+  }
+  const result = nodeResult(await io.call({ kind: "socket-accept", fd: listener.fd }, false));
+  if (result.kind !== "socket" || result.peer === null) throw new VMError("PROTOCOL_ERROR", "Invalid accepted Linux socket");
+  return result.fd;
 }
 
 /** Node reads `blockList` when it is truthy and refuses anything but a BlockList. */
@@ -241,21 +267,29 @@ export function listenArguments(input: readonly unknown[]) {
   const last = args.at(-1); const callback = typeof last === "function" ? last : undefined;
   if (callback !== undefined) args.pop();
   while (args.length > 1 && absent(args.at(-1))) args.pop();
-  let port: unknown; let host: unknown; let backlog: unknown;
+  let port: unknown; let host: unknown; let backlog: unknown; let path: unknown;
   if (typeof args[0] === "object" && args[0] !== null) {
     if (args.length !== 1) throw new TypeError("Unsupported net.Server.listen arguments");
     const options = record(args[0], "net.listen options");
-    exactKeys(options, ["port"], ["host", "backlog"]);
+    exactKeys(options, [], ["port", "path", "host", "backlog"]);
+    if (options["port"] === undefined) path = options["path"];
     port = options["port"]; host = options["host"]; backlog = options["backlog"];
+  } else if (isPipeName(args[0])) {
+    if (args.length > 2) throw new TypeError("Unsupported net.Server.listen arguments");
+    [path, backlog] = args;
   } else {
     if (args.length < 1 || args.length > 3) throw new TypeError("Unsupported net.Server.listen arguments");
     [port, host, backlog] = args;
     if (host === null) host = undefined;
     if (typeof host === "number" && backlog === undefined) { backlog = host; host = undefined; }
   }
+  const limit = backlog === undefined ? 511 : integer(backlog, "listen backlog", 0, 0x7fff_ffff);
+  if (path !== undefined) {
+    if (!isPipeName(path)) throw new TypeError("Invalid net.Server listen path");
+    return { address: path, backlog: limit, callback };
+  }
   if (typeof port === "string" && /^[0-9]+$/u.test(port)) port = Number(port);
   if (host === undefined) host = "::";
   else if (host === "localhost") host = "127.0.0.1";
-  return { address: decodeAssistanceSocketAddress({ address: host, port }, true),
-    backlog: backlog === undefined ? 511 : integer(backlog, "listen backlog", 0, 0x7fff_ffff), callback };
+  return { address: decodeAssistanceSocketAddress({ address: host, port }, true), backlog: limit, callback };
 }

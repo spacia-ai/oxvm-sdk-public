@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import { MemoryDirectory, MemoryFile } from "./opfs-double.test-support.js";
 import { SnapshotCatalog } from "./snapshot-catalog.js";
-import { encodeSnapshotManifest, type ObjectRef, type SnapshotManifest } from "./snapshot-manifest.js";
+import { encodeSnapshotManifest, USERSPACE_SNAPSHOT_SCHEMA, type ObjectRef, type SnapshotManifest } from "./snapshot-manifest.js";
 import { sha256Hex } from "./snapshot-content.js";
 import { SnapshotObjects, writeOpfsFile } from "./snapshot-objects.js";
 import {decodeShippedInstallIdentity} from "../protocol/shipped-source.js";
@@ -156,7 +156,7 @@ describe("snapshot catalog", () => {
     await context.catalog.commit(named);
     await context.catalog.commit(manifest(context, SECOND));
     // A newer OxVM rewrote FIRST in a later schema; SECOND's manifest cannot be read at all.
-    await recommit(context.root, FIRST, { ...JSON.parse(new TextDecoder().decode(encodeSnapshotManifest(named))), schema: 5 });
+    await recommit(context.root, FIRST, { ...JSON.parse(new TextDecoder().decode(encodeSnapshotManifest(named))), schema: USERSPACE_SNAPSHOT_SCHEMA + 1 });
     await recommit(context.root, SECOND, "{");
 
     const entries = await context.catalog.list();

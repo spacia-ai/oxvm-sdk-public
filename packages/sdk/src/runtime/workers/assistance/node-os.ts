@@ -7,9 +7,15 @@ import { nodeUtil } from "./node-util.js";
 
 const monotonicNow = performance.now.bind(performance);
 
+export function nodeSystem(target?: "android-arm64") {
+  return target === "android-arm64"
+    ? { platform: "android", arch: "arm64", machine: "aarch64" } as const
+    : { platform: "linux", arch: "x64", machine: "x86_64" } as const;
+}
+
 /** Linux remains the resource authority. No browser hardware or cached snapshot
  * participates in Next's worker sizing or memory decisions. */
-export function createNodeOs(files: LinuxFiles, env: Readonly<Record<string, string>>, interfaces?: ProcessRuntimeIO["networkInterfaces"], now: () => number = monotonicNow) {
+export function createNodeOs(files: LinuxFiles, env: Readonly<Record<string, string>>, interfaces?: ProcessRuntimeIO["networkInterfaces"], now: () => number = monotonicNow, system = nodeSystem()) {
   const read = (path: string) => readLinuxText(files, path);
   function optional(path: string): string | undefined {
     try { return read(path); }
@@ -39,7 +45,7 @@ export function createNodeOs(files: LinuxFiles, env: Readonly<Record<string, str
     ...createOsExtras(files, { now, identity: createProcessIdentity(files), inspect: (value, options) => nodeUtil.inspect(value, options) }),
     constants: { signals: linuxSignalConstants(), errno: { ...linuxErrnoConstants } },
     EOL: "\n", devNull: "/dev/null",
-    arch: () => "x64", platform: () => "linux", type: () => "Linux", machine: () => "x86_64", endianness: () => "LE",
+    arch: () => system.arch, platform: () => system.platform, type: () => "Linux", machine: () => system.machine, endianness: () => "LE",
     release: () => read("/proc/sys/kernel/osrelease").trimEnd(),
     version: () => read("/proc/sys/kernel/version").trimEnd(),
     hostname: () => read("/proc/sys/kernel/hostname").trimEnd(),

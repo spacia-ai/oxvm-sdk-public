@@ -1,5 +1,6 @@
 import type { LinuxProcessInfo, LinuxProcesses, NativeChild, NativeChildSpec } from "../../js-process-types.js";
 import type { ProcessExit } from "../../contracts.js";
+import { integer } from "../decode.ts";
 import { decodeProcessId } from "../../values.js";
 import { type LinuxOperation, type LinuxResult, descriptor, noValue, operation, protocol, Reader, Writer } from "./codec.js";
 import { knownLinuxSignal } from "../process-signals.js";
@@ -48,7 +49,7 @@ export const processOperations = {
   /** OXJR 61: waitpid(pid); the reply value is the wait status. */
   wait: (pid: number): LinuxOperation<ProcessExit> => operation(61, new Writer().u32(pid), decodeExit),
   /** OXJR 62: kill(pid, signal). */
-  signal: (pid: number, signal: number): LinuxOperation<void> => operation(62, new Writer().u32(pid).u8(signal), noValue),
+  signal: (pid: number, signal: number): LinuxOperation<void> => operation(62, new Writer().u32(integer(pid, "kill target", -0x8000_0000, 0x7fff_ffff) >>> 0).u8(signal), noValue),
 };
 export function process(client: LinuxClient): LinuxProcesses {
   return {

@@ -283,7 +283,7 @@ it("refuses trace 18 refusals Rust cannot record", () => {
   expect(() => decodeJSProcessTrace(trace18([refusal({ ordinal: 1n })], 1))).toThrow();
   expect(() => decodeJSProcessTrace(trace18([refusal(), refusal()]))).toThrow();
   expect(() => decodeJSProcessTrace(trace18([refusal()]).subarray(0, -1))).toThrow();
-  expect(() => decodeJSProcessTrace(new Writer().raw(new TextEncoder().encode("OXJT")).u32(22).u64(0n).u32(0).u32(0).u32(0).u32(0).finish())).toThrow("version mismatch");
+  expect(() => decodeJSProcessTrace(new Writer().raw(new TextEncoder().encode("OXJT")).u32(26).u64(0n).u32(0).u32(0).u32(0).u32(0).finish())).toThrow("version mismatch");
 });
 
 /** A trace 19 placement of a node launch: no roots, then the deciding add-on and what it lacks. */
@@ -339,4 +339,33 @@ it("reads trace 20's separate counts of overwritten service rows and overwritten
   expect(decodeJSProcessTrace(trace(0n, 3n)).droppedDecisions).toBe(3n);
   // Before trace 20 the rows shared one queue, so the split is not known.
   expect(decodeJSProcessTrace(placement19(1, writer => writer.u64(2n).u64(3n).u64(8n).u8(1))).droppedDecisions).toBeNull();
+});
+
+it("reports signed Android Node profiles only on matching native placement rows", () => {
+  function trace(identity: string, subject = 0, version = 20, dependency = 15n, reason = 51) {
+    const w = new Writer().raw(new TextEncoder().encode("OXJT")).u32(version).u64(0);
+    if (version >= 20) w.u64(0);
+    w.u32(0).u32(2).u32(0).u32(0);
+    w.u64(1).u32(2).u32(2).u64(2).u8(0).u8(0).u32(reason).u32(0).path("").path("").u8(0).u32(0).path("").path("");
+    return w.u64(2).u32(4).u32(4).u64(4).u8(subject).u8(1).u64(1).u64(1).u64(dependency).u8(1)
+      .u32(0).path("/workspace/ordinary.mjs").path(identity).u8(0).u32(0).path("").path("").finish();
+  }
+  for (const version of [20, 21]) for (const profile of ["android-node24-v1", "android-node24-v2", "android-node24-v3"]) {
+    expect(decodeJSProcessTrace(trace(profile, 0, version)).placements[1]).toMatchObject({ subject: "node", profile, placement: "browser", dependencyGeneration: 15n });
+  }
+  for (const bytes of [trace("android-node24-v1", 1), trace("unknown"), trace("android-node24-v1", 0, 19),
+    trace("android-node24-v1", 0, 20, 0n), trace("android-node24-v1", 0, 21, 15n, 255)]) {
+    expect(() => decodeJSProcessTrace(bytes)).toThrow();
+  }
+});
+
+it("admits detached spawn from OXJT 23 and guest timer waits from OXJT 24", () => {
+  const service = (version: number, number: number) => new Writer().raw(new TextEncoder().encode("OXJT")).u32(version).u64(0n).u64(0n)
+    .u32(1).u32(0).u32(0).u32(0).u64(1n).u64(2n).u64(3n).u64(4n).u32(10).u32(10)
+    .u32(number).u32(1).u32(0).finish();
+  expect(decodeJSProcessTrace(service(23, 65557)).events[0]?.operation).toEqual({ kind: "spawn-detached" });
+  expect(decodeJSProcessTrace(service(23, 65538)).events[0]?.operation).toEqual({ kind: "spawn" });
+  expect(() => decodeJSProcessTrace(service(22, 65557))).toThrow("Invalid JS service operation");
+  expect(() => decodeJSProcessTrace(service(23, 65558))).toThrow("Invalid JS service operation");
+  expect(decodeJSProcessTrace(service(24, 65558)).events[0]?.operation).toEqual({ kind: "sleep-until" });
 });

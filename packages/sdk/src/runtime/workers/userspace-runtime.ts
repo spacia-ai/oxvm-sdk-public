@@ -19,7 +19,7 @@ import { DEFAULT_JIT_INSTALL_MODE, type SystemJitInstallMode } from "../protocol
 import { callUserspaceU32 as call } from "./userspace-exports.js";
 import type { ExecutionTimingMode } from "../protocol/common.js";
 
-export async function instantiateRuntime(compiled: WebAssembly.Module, source: string, executionTiming: ExecutionTimingMode, jitInstall: SystemJitInstallMode = DEFAULT_JIT_INSTALL_MODE, onJitDegraded?: (degradation: JitDegradation) => void, translator: (warmEntries: boolean) => JitTranslatorClient = warmEntries => new JitTranslatorClient(browserJitTranslatorHost(warmEntries))) {
+export async function instantiateRuntime(compiled: WebAssembly.Module, source: string, executionTiming: ExecutionTimingMode, jitInstall: SystemJitInstallMode = DEFAULT_JIT_INSTALL_MODE, onJitDegraded?: (degradation: JitDegradation) => void, translator: (warmEntries: boolean) => JitTranslatorClient = warmEntries => new JitTranslatorClient(browserJitTranslatorHost(warmEntries)), deferTranslator = false, target?: "android-arm64") {
   const holder: { memory?: WebAssembly.Memory } = {};
   const unavailableDisk = () => 1;
   // The shared build runs on a memory the host creates, so a translator instance can join it.
@@ -75,9 +75,11 @@ export async function instantiateRuntime(compiled: WebAssembly.Module, source: s
   if (call(loaded, "oxidevm_userspace_api_version") !== USERSPACE_API_VERSION) {
     throw new VMError("CORE_LOAD_FAILED", "Userspace Wasm API is unsupported");
   }
-  for (const name of ["oxidevm_jit_aliases_ptr", "oxidevm_jit_aliases_len", "oxidevm_jit_aliases_ack"]) {
-    if (typeof loaded.exports[name] !== "function") {
-      throw new VMError("CORE_LOAD_FAILED", "Userspace JIT alias exports are missing");
+  if (target !== "android-arm64") {
+    for (const name of ["oxidevm_jit_aliases_ptr", "oxidevm_jit_aliases_len", "oxidevm_jit_aliases_ack"]) {
+      if (typeof loaded.exports[name] !== "function") {
+        throw new VMError("CORE_LOAD_FAILED", "Userspace JIT alias exports are missing");
+      }
     }
   }
   const jitPolicy = userspaceJitEnginePolicy();
@@ -91,10 +93,13 @@ export async function instantiateRuntime(compiled: WebAssembly.Module, source: s
   );
   jitRuntime.initialize();
   // Only a deferred install leaves the guest interpreting while a module is prepared.
-  if (sharedMemory !== undefined && jitInstall !== "immediate") jitRuntime.startTranslator(compiled, sharedMemory);
+  if (!deferTranslator && sharedMemory !== undefined && jitInstall !== "immediate") {
+    jitRuntime.startTranslator(compiled, sharedMemory);
+  }
   const core = createCore(
     record(loaded.exports, "Userspace Wasm exports"), memoryExport, source,
     USERSPACE_JIT_CACHE_BYTES, jitPolicy,
+    target === "android-arm64" ? "userspace-arm64" : "userspace-x86_64",
   );
   const checkpoints = new UserspaceCheckpoints({ instance: loaded, memory: memoryExport }, () => {
     jitRuntime.invalidate(); jitRuntime.clearCatalogBindings(core);

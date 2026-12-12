@@ -10,8 +10,51 @@ interface PinnedBytesOptions {
   readonly cache?: PinnedAssetCache;
 }
 
+export interface PinnedWasmAsset {
+  readonly bytes: Uint8Array<ArrayBuffer>;
+  readonly module?: Promise<WebAssembly.Module>;
+}
+
+function isWasmContentType(response: Response): boolean {
+  return response.headers.get("content-type")?.toLowerCase().includes("application/wasm") === true;
+}
+
+function startStreamingCompile(response: Response): Promise<WebAssembly.Module> | undefined {
+  if (!response.ok || !isWasmContentType(response) || typeof WebAssembly.compileStreaming !== "function") {
+    return undefined;
+  }
+  const compiling = WebAssembly.compileStreaming(response.clone());
+  // Prevent unhandled rejections if byte verification rejects before a caller awaits `module`.
+  void compiling.catch(() => undefined);
+  return compiling;
+}
+
+function cacheResponse(url: URL, bytes: Uint8Array<ArrayBuffer>): Response {
+  const isWasm = url.pathname.endsWith(".wasm");
+  return isWasm
+    ? new Response(new Blob([bytes], { type: "application/wasm" }), { headers: { "Content-Type": "application/wasm" } })
+    : new Response(new Blob([bytes]));
+}
+
 /** Bounded, pinned bytes. An immutable Blob URL keeps verification and execution together. */
 export async function fetchPinnedBytes(url: URL, digest: string, asset: "engine" | "image" | "compiler", signal?: AbortSignal, progress?: (progress: BootProgress) => void, options: PinnedBytesOptions = {}): Promise<Uint8Array<ArrayBuffer>> {
+  return (await fetchPinnedAsset(url, digest, asset, false, signal, progress, options)).bytes;
+}
+
+/** Fetches a pinned `.wasm` asset and overlaps streaming Wasm compilation with SHA-256 verification. */
+export function fetchPinnedWasmAsset(url: URL, digest: string, signal?: AbortSignal, progress?: (progress: BootProgress) => void, options: PinnedBytesOptions = {}): Promise<PinnedWasmAsset> {
+  return fetchPinnedAsset(url, digest, "engine", true, signal, progress, options);
+}
+
+async function fetchPinnedAsset(
+  url: URL,
+  digest: string,
+  asset: "engine" | "image" | "compiler",
+  streamCompile: boolean,
+  signal?: AbortSignal,
+  progress?: (progress: BootProgress) => void,
+  options: PinnedBytesOptions = {},
+): Promise<PinnedWasmAsset> {
   const { expectedBytes } = options;
   abortIfRequested(signal);
   const code = asset === "image" ? "PROTOCOL_ERROR" : "CORE_LOAD_FAILED";
@@ -21,7 +64,11 @@ export async function fetchPinnedBytes(url: URL, digest: string, asset: "engine"
     let cachedFailure: { readonly error: unknown } | undefined;
     const cached = await cache?.match(key).catch(() => undefined);
     if (cached !== undefined) {
-      try { return await readPinnedResponse(cached, digest, asset, signal, undefined, expectedBytes); }
+      const compiling = streamCompile ? startStreamingCompile(cached) : undefined;
+      try {
+        const bytes = await readPinnedResponse(cached, digest, asset, signal, undefined, expectedBytes);
+        return compiling === undefined ? { bytes } : { bytes, module: compiling };
+      }
       catch (error) {
         abortIfRequested(signal);
         cachedFailure = { error };
@@ -33,12 +80,13 @@ export async function fetchPinnedBytes(url: URL, digest: string, asset: "engine"
       if (error instanceof TypeError && cachedFailure !== undefined) throw cachedFailure.error;
       throw error;
     });
+    const compiling = streamCompile ? startStreamingCompile(response) : undefined;
     const bytes = await readPinnedResponse(response, digest, asset, signal, progress, expectedBytes);
     if (cache !== undefined && (options.cache !== "reserve-workspace"
       || (await availableStorageBytes() ?? Infinity) >= DISK_RESERVE_BYTES + bytes.length)) {
-      await cache.put(key, new Response(new Blob([bytes]))).catch(() => undefined);
+      await cache.put(key, cacheResponse(url, bytes)).catch(() => undefined);
     }
-    return bytes;
+    return compiling === undefined ? { bytes } : { bytes, module: compiling };
   } catch (error) {
     abortIfRequested(signal);
     if (error instanceof VMError) throw error;

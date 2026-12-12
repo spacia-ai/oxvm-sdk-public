@@ -1,6 +1,11 @@
 import { JIT_CONTEXT_LENGTH, JIT_PROFILE_MODULE_IDS_OFFSET, type CoreJitAction, type decodeJitAliasEvents } from "../../core-abi.js";
 import { VMError } from "../../errors.js";
-import { findContiguousJitSlots, JIT_DISPATCH_TABLE_ENTRIES } from "../../jit-cache.js";
+import {
+  findContiguousJitSlots,
+  growJitDispatchTables,
+  JIT_DISPATCH_TABLE_ENTRIES,
+  jitDispatchTableCapacity,
+} from "../../jit-cache.js";
 import type { SystemJitEvictionReason } from "../../protocol.js";
 import { decodeSystemJitAliasSuffix, decodeSystemJitModuleForInstall, jitModuleInstructionCount, type JitModuleTraceMap } from "../../protocol/system-trace-jit.js";
 import {
@@ -189,7 +194,7 @@ export function installJitBlock(
     JitBlock,
     | "cacheKey" | "bindingKey" | "artifactCacheKey" | "artifact" | "key" | "tier" | "instructions"
     | "profileModuleId" | "compileGeneration" | "codeUnit" | "bindingId"
-  > & Partial<Pick<JitBlock, "bindings" | "executableBytes" | "executablePrefixReusable">>,
+  > & Partial<Pick<JitBlock, "bindings" | "executableBytes" | "executablePrefixReusable" | "eagerWithoutExecutableBytes">>,
   trace: unknown,
   recordTrace: unknown,
 ): JitBlock {
@@ -312,8 +317,29 @@ export function retainJitBlockAlias(
     throw new VMError("VM_FAULT", "JIT alias module length changed before registration");
   }
   assertExecutableArtifactBytes(block.executableBytes, moduleBytes, action.artifactModuleLength);
+  const capturedPrefix = block.eagerWithoutExecutableBytes === true && block.executableBytes === undefined
+    ? action.artifactModuleLength < moduleBytes.byteLength
+      ? moduleBytes.slice(0, action.artifactModuleLength)
+      : null
+    : undefined;
+  if (capturedPrefix === null) return false;
+  const base = reusableAliasMap(loaded, block, action.artifactModuleLength);
+  const reused = base === undefined
+    ? undefined
+    : decodeSystemJitAliasSuffix(moduleBytes.subarray(action.artifactModuleLength), base);
+  if (reused !== undefined) {
+    return retainValidatedJitBlockAlias(loaded, block, action, bindingKey, reused, true, capturedPrefix);
+  }
   const decoded = decodeSystemJitModuleForInstall(moduleBytes, action.artifactModuleLength);
-  return retainValidatedJitBlockAlias(loaded, block, action, bindingKey, decoded.moduleMap, decoded.executablePrefixReusable);
+  return retainValidatedJitBlockAlias(
+    loaded,
+    block,
+    action,
+    bindingKey,
+    decoded.moduleMap,
+    decoded.executablePrefixReusable,
+    capturedPrefix,
+  );
 }
 
 /** Validate each fresh journal payload before an existing binding can take its replay return. */
@@ -384,6 +410,7 @@ function reusableAliasMap(loaded: Core, block: JitBlock, artifactModuleLength: n
 function retainValidatedJitBlockAlias(
   loaded: Core, block: JitBlock, action: CompiledJitAction,
   bindingKey: string, decoded: JitModuleTraceMap, canonical: boolean,
+  capturedPrefix?: Uint8Array,
 ): boolean {
   const moduleMap = { ...decoded, artifactIdentity: { cacheKey: action.artifactCacheKey, moduleLength: action.artifactModuleLength } };
   if (
@@ -398,27 +425,49 @@ function retainValidatedJitBlockAlias(
   }
   if (existing === undefined) pruneRetiredJitBindings(loaded, block);
   if (!canonical && block.executablePrefixReusable === true) block.executablePrefixReusable = false;
-  if (existing !== undefined) return true;
-  const metadataBytes = bindingMetadataBytes(bindingKey, moduleMap.bindingIdentity?.id);
-  const previousMap = block.profileModuleId === null ? undefined : loaded.profileJitModules.get(block.profileModuleId);
-  retainProfileJitModule(loaded, { ...moduleMap, instructions: block.instructions, operations: previousMap?.operations ?? moduleMap.operations }, action.cacheKey);
+  const metadataBytes = existing === undefined
+    ? bindingMetadataBytes(bindingKey, moduleMap.bindingIdentity?.id)
+    : 0;
+  const prefixBytes = capturedPrefix?.byteLength ?? 0;
+  const proofBytes = capturedPrefix !== undefined && canonical && block.executablePrefixReusable === undefined
+    ? EXECUTABLE_PREFIX_PROOF_BYTES
+    : 0;
+  const additionalBytes = metadataBytes + prefixBytes + proofBytes;
+  if (existing !== undefined && capturedPrefix === undefined) return true;
+  if (existing === undefined) {
+    const previousMap = block.profileModuleId === null ? undefined : loaded.profileJitModules.get(block.profileModuleId);
+    const instructions = block.instructions.length === 0 ? moduleMap.instructions : block.instructions;
+    retainProfileJitModule(loaded, { ...moduleMap, instructions, operations: previousMap?.operations ?? moduleMap.operations }, action.cacheKey);
+  }
   if (loaded.jitBlocks.get(block.key) !== block && loaded.dormantJitBlocks.get(block.key) !== block) return false;
-  if (jitBlockBytes(loaded) + metadataBytes > loaded.jitCacheBytes) {
+  if (jitBlockBytes(loaded) + additionalBytes > loaded.jitCacheBytes) {
     // Resident aliases already ran. Their caller must keep the active slot until completion.
     return false;
   }
-  const binding = {
-    bindingId: moduleMap.bindingIdentity?.id,
-    metadataBytes,
-    cacheKey: action.cacheKey,
-    key: bindingKey,
-    tier: moduleMap.tier,
-    instructions: block.instructions,
-    profileModuleId: moduleMap.profileModuleId,
-    compileGeneration: block.compileGeneration,
-  };
-  block.bindings.set(bindingKey, binding);
-  adjustBindingBytes(loaded, block, metadataBytes);
+  if (capturedPrefix !== undefined) {
+    block.executableBytes = capturedPrefix;
+    block.eagerWithoutExecutableBytes = undefined;
+    if (canonical && block.executablePrefixReusable === undefined) {
+      block.executablePrefixReusable = true;
+    }
+    if (block.instructions.length === 0) {
+      block.instructions = moduleMap.instructions;
+    }
+  }
+  if (existing === undefined) {
+    const binding = {
+      bindingId: moduleMap.bindingIdentity?.id,
+      metadataBytes,
+      cacheKey: action.cacheKey,
+      key: bindingKey,
+      tier: moduleMap.tier,
+      instructions: block.instructions,
+      profileModuleId: moduleMap.profileModuleId,
+      compileGeneration: block.compileGeneration,
+    };
+    block.bindings.set(bindingKey, binding);
+  }
+  if (additionalBytes !== 0) adjustBindingBytes(loaded, block, additionalBytes);
   return true;
 }
 
@@ -519,8 +568,10 @@ export function evictJitBlock(
     loaded.jitRecordingTable.set(block.slot, null);
   }
   loaded.jitBlockBytes -= block.byteLength;
-  // A dispatch-slot victim keeps its code in the dormant tier; anything else releases it.
-  if (reason === "dispatch-slot") rememberDormantJitBlock(loaded, block);
+  // A dispatch-slot victim keeps its code in the dormant tier unless it was eagerly installed
+  // without executable prefix bytes (unregister clears Rust's lack-of-bytes guard, so reactivating
+  // it without prefix bytes would break subsequent OXJB alias events).
+  if (reason === "dispatch-slot" && !block.eagerWithoutExecutableBytes) rememberDormantJitBlock(loaded, block);
   else releaseJitCodeMember(loaded.jitCode, block.codeUnit);
   loaded.runtimeStats.evictions += 1n;
   loaded.traceProfile.worker.moduleEvictions += 1;
@@ -561,29 +612,36 @@ export function rollbackStagedJitBlock(loaded: Core, block: JitBlock): void {
 }
 
 function reserveJitSlot(loaded: Core): number {
+  const capacity = jitDispatchTableCapacity(loaded.jitTable, loaded.jitRecordingTable);
   const reusable = findContiguousJitSlots(
     loaded.jitBlocksBySlot,
     1,
-    loaded.nextJitSlot,
-    JIT_DISPATCH_TABLE_ENTRIES,
+    loaded.nextJitSlot % capacity,
+    capacity,
   );
   if (reusable !== null) {
-    loaded.nextJitSlot = (reusable + 1) % JIT_DISPATCH_TABLE_ENTRIES;
+    loaded.nextJitSlot = (reusable + 1) % capacity;
     return reusable;
   }
-  const victim = selectSecondChanceJitBlock(loaded);
+  const grown = growJitDispatchTables(loaded.jitTable, loaded.jitRecordingTable);
+  if (grown > capacity) {
+    loaded.nextJitSlot = (capacity + 1) % grown;
+    return capacity;
+  }
+  const victim = selectSecondChanceJitBlock(loaded, capacity);
   evictJitBlock(loaded, victim, "dispatch-slot");
   return victim.slot;
 }
 
 export function selectSecondChanceJitBlock(
   loaded: Pick<Core, "jitBlocksBySlot" | "nextJitSlot">,
+  capacity = JIT_DISPATCH_TABLE_ENTRIES,
 ): JitBlock {
   // ponytail: CLOCK trades exact LRU for constant-work hits; use an intrusive
   // list only if victim/recompile profiles justify its extra hot-path writes.
-  for (let probes = 0; probes <= JIT_DISPATCH_TABLE_ENTRIES; probes += 1) {
-    const slot = loaded.nextJitSlot;
-    loaded.nextJitSlot = (slot + 1) % JIT_DISPATCH_TABLE_ENTRIES;
+  for (let probes = 0; probes <= capacity; probes += 1) {
+    const slot = loaded.nextJitSlot % capacity;
+    loaded.nextJitSlot = (slot + 1) % capacity;
     const block = loaded.jitBlocksBySlot.get(slot);
     if (block === undefined) {
       throw new VMError("VM_FAULT", "JIT dispatch slot cache is corrupt");

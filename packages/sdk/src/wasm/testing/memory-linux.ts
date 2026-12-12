@@ -1,4 +1,4 @@
-import type { ClockHost, FileDescriptor, LinuxFiles, LinuxFileStat, LinuxPath, LinuxProcessInfo, LinuxProcesses, LinuxSockets, LinuxSocketAddress, LinuxSyncFiles, ProcessSync, RandomHost, SeekOrigin } from "../../js-process-types.js";
+import type { ClockHost, FileDescriptor, LinuxFileBatchOp, LinuxFileBatchResult, LinuxFileBatchStepResult, LinuxFiles, LinuxFileStat, LinuxPath, LinuxProcessInfo, LinuxProcesses, LinuxSockets, LinuxSocketAddress, LinuxSyncFiles, ProcessSync, RandomHost, SeekOrigin } from "../../js-process-types.js";
 import { LinuxError, descriptor } from "../../runtime/js-process/codec.js";
 import { MemoryTree, memoryAtFiles, writeAt, type MemoryFile, type TreeHandle } from "./memory-files.js";
 import { VMError } from "../../runtime/errors.js";
@@ -268,23 +268,65 @@ export function fakeLinux(config: FakeLinuxConfig): FakeLinux {
     table.delete(fd);
   };
   const key = (address: LinuxSocketAddress): string => address.family === "unix" ? `unix:${address.path}` : `tcp:${String(address.port)}`;
+  const ftruncateSync = (fd: FileDescriptor, length: bigint | number): void => {
+    const item = handle(fd);
+    if (item.kind !== "file") throw new LinuxError(22);
+    const size = Number(length);
+    if (!Number.isSafeInteger(size) || size < 0) throw new LinuxError(22);
+    const nextBytes = new Uint8Array(size);
+    nextBytes.set(item.file.bytes.subarray(0, Math.min(size, item.file.bytes.length)));
+    item.file.bytes = nextBytes;
+  };
+  const lstatSync = (path: LinuxPath): LinuxFileStat => {
+    const name = text(path);
+    const file = written.get(name);
+    if (file !== undefined) return { ...STAT, mode: 0o100000 | file.mode, size: BigInt(file.bytes.length), inode: file.inode };
+    if (directories.has(name)) return { ...STAT, mode: 0o040755 };
+    if (sockets.has(name)) return { ...STAT, mode: 0o140755, inode: inodes.get(name) ?? 1n };
+    const mode = removedFiles.has(name) ? undefined : config.paths?.[name];
+    if (mode === undefined) throw new LinuxError(2);
+    return { ...STAT, mode };
+  };
+  const batchSync = (ops: readonly LinuxFileBatchOp[]): LinuxFileBatchResult => {
+    if (ops.length === 0 || ops.length > 64) throw new VMError("INVALID_ARGUMENT", "A file batch takes 1 to 64 operations");
+    const results: LinuxFileBatchStepResult[] = [];
+    for (let index = 0; index < ops.length; index++) {
+      const op = ops[index];
+      if (op === undefined) throw new VMError("INVALID_ARGUMENT", "Missing batch operation");
+      try {
+        switch (op.kind) {
+          case "open": results.push({ kind: "open", fd: openPath(op.path, op.flags, op.mode) }); break;
+          case "close": close(op.fd); results.push({ kind: "close" }); break;
+          case "pread": results.push({ kind: "pread", bytes: at.pread(op.fd, op.count, op.offset) }); break;
+          case "pwrite": results.push({ kind: "pwrite", written: at.pwrite(op.fd, op.bytes, op.offset) }); break;
+          case "fstat": results.push({ kind: "fstat", stat: fstat(op.fd) }); break;
+          case "lstat": results.push({ kind: "lstat", stat: lstatSync(op.path) }); break;
+          case "ftruncate": ftruncateSync(op.fd, op.length); results.push({ kind: "ftruncate" }); break;
+          case "fdatasync":
+          case "fsync":
+            if (index + 1 !== ops.length) throw new VMError("INVALID_ARGUMENT", `${op.kind} must be the final batch op`);
+            syncFlush(op.fd);
+            results.push({ kind: op.kind });
+            break;
+        }
+      } catch (error: unknown) {
+        if (error instanceof LinuxError) return { results, error: { index, errno: error.errno } };
+        throw error;
+      }
+    }
+    return { results };
+  };
 
   const files: LinuxFiles = {
     open: (path, flags, mode) => Promise.resolve().then(() => openPath(path, flags, mode)), read,
     write: (fd, bytes, options) => Promise.resolve().then(() => write(fd, bytes, options)),
+    pread: (fd, count, offset) => Promise.resolve().then(() => at.pread(fd, count, offset)),
+    pwrite: (fd, bytes, offset) => Promise.resolve().then(() => at.pwrite(fd, bytes, offset)),
     seek: (fd, offset, origin) => Promise.resolve().then(() => seek(fd, offset, origin)),
     close: fd => { close(fd); return Promise.resolve(); },
     dup: unmodelled, pipe: unmodelled,
     stat: path => { const mode = config.paths?.[text(path)]; return mode === undefined ? Promise.reject(new LinuxError(2)) : Promise.resolve({ ...STAT, mode }); },
-    lstat: path => {
-      const name = text(path);
-      const file = written.get(name);
-      if (file !== undefined) return Promise.resolve({ ...STAT, mode: 0o100000 | file.mode, size: BigInt(file.bytes.length), inode: file.inode });
-      if (directories.has(name)) return Promise.resolve({ ...STAT, mode: 0o040755 });
-      if (sockets.has(name)) return Promise.resolve({ ...STAT, mode: 0o140755, inode: inodes.get(name) ?? 1n });
-      const mode = removedFiles.has(name) ? undefined : config.paths?.[name];
-      return mode === undefined ? Promise.reject(new LinuxError(2)) : Promise.resolve({ ...STAT, mode });
-    },
+    lstat: path => Promise.resolve().then(() => lstatSync(path)),
     fstat: fd => Promise.resolve().then(() => fstat(fd)), readdir: unmodelled, realpath: unmodelled,
     mkdir: path => {
       const name = text(path);
@@ -309,6 +351,8 @@ export function fakeLinux(config: FakeLinuxConfig): FakeLinux {
       return Promise.reject(new LinuxError(2));
     },
     fsync: fd => Promise.resolve().then(() => { syncFlush(fd); }),
+    fdatasync: fd => Promise.resolve().then(() => { syncFlush(fd); }),
+    batch: ops => Promise.resolve().then(() => batchSync(ops)),
     chmod: (path, mode) => {
       const name = text(path), file = written.get(name);
       if (file === undefined) return Promise.reject(new LinuxError(2));
@@ -317,7 +361,8 @@ export function fakeLinux(config: FakeLinuxConfig): FakeLinux {
       return Promise.resolve();
     },
     fchmod: unmodelled, truncate: unmodelled,
-    ftruncate: unmodelled, utimes: unmodelled, link: unmodelled, symlink: unmodelled, readlink: unmodelled,
+    ftruncate: (fd, length) => Promise.resolve().then(() => { ftruncateSync(fd, length); }),
+    utimes: unmodelled, link: unmodelled, symlink: unmodelled, readlink: unmodelled,
     readFile: path => { const file = written.get(text(path)); return file === undefined ? Promise.reject(new LinuxError(2)) : Promise.resolve(Uint8Array.from(file.bytes)); },
     writeFile: (path, bytes) => {
       const name = text(path);
@@ -329,10 +374,15 @@ export function fakeLinux(config: FakeLinuxConfig): FakeLinux {
     writeAll: (fd, bytes, options) => { writeAll(fd, bytes, options); return Promise.resolve(); },
   };
   const filesSync: LinuxSyncFiles = {
-    open: openPath, read: readSync, write, seek, close, dup: unmodelled, pipe: unmodelled,
-    stat: unmodelled, lstat: unmodelled, fstat, readdir: unmodelled, realpath: unmodelled,
-    mkdir: () => undefined, rename: unmodelled, unlink: unmodelled, fsync: syncFlush, chmod: unmodelled, fchmod: unmodelled,
-    truncate: unmodelled, ftruncate: unmodelled, utimes: unmodelled, link: unmodelled, symlink: unmodelled, readlink: unmodelled,
+    open: openPath, read: readSync, write,
+    pread: (fd, count, offset) => at.pread(fd, count, offset),
+    pwrite: (fd, bytes, offset) => at.pwrite(fd, bytes, offset),
+    seek, close, dup: unmodelled, pipe: unmodelled,
+    stat: unmodelled, lstat: lstatSync, fstat, readdir: unmodelled, realpath: unmodelled,
+    mkdir: () => undefined, rename: unmodelled, unlink: unmodelled,
+    fsync: syncFlush, fdatasync: syncFlush, batch: batchSync,
+    chmod: unmodelled, fchmod: unmodelled,
+    truncate: unmodelled, ftruncate: ftruncateSync, utimes: unmodelled, link: unmodelled, symlink: unmodelled, readlink: unmodelled,
     readFile: path => { const file = written.get(text(path)); if (file === undefined) throw new LinuxError(2); return Uint8Array.from(file.bytes); },
     writeFile: (path, bytes) => {
       if (config.writeFailure !== undefined) throw new LinuxError(config.writeFailure);

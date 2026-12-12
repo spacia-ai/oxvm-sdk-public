@@ -35,7 +35,8 @@ import { prepareManagedDisk, prepareCurrentManagedImage } from "./managed-image-
 import { StorageDiskBridge } from "./storage-disk-bridge.js";
 import { RootfsNetworkClient } from "./rootfs-network-channel.js";
 import { RootfsStore } from "./rootfs-store.js";
-import { inspectStartImage,inspectStoredNativeStart } from "./startup-image.js";
+import { managedImageUrl } from "../managed-image.js";
+import { inspectStartImage, inspectStoredNativeStartWithCache } from "./startup-image.js";
 import {
   type UserspaceStorageRequest,
   type UserspaceStorageValue,
@@ -63,8 +64,10 @@ import { WorkspaceStore } from "./workspace-store.js";
 import { WorkspaceSelections } from "./workspace-selections.js";
 import { serveUserspaceStorage } from "./userspace-storage-server.js";
 import { UserspaceRootStorage } from "./userspace-root-storage.js";
+import { StorageMaintenanceScheduler } from "./storage-maintenance.js";
 import { openAccelerationKnowledgeDatabase, readAccelerationKnowledge, writeAccelerationKnowledge, type AccelerationKnowledgeBackend } from "./acceleration-knowledge.js";
 import { readTransformCache, writeTransformCache } from "./transform-cache-files.js";
+import { StorageVolumes } from "./storage-volumes.js";
 import { retireWorkspaceTransfer } from "./workspace-transfer.js";
 import { descend, parentDirectory, indexedDbWorkspaceStoreBackend, opfsWorkspaceStoreBackend, reserveWorkspaceWrites, indexedDbRead, indexedDbWrite, indexedDbRemove, indexedDbKeys } from "./workspace-backend.js";
 
@@ -121,6 +124,7 @@ let ephemeralWorkspaceId: string | undefined;
 let releaseLocalDataLock: (() => Promise<void>) | undefined;
 let userspaceStorage: ReturnType<typeof serveUserspaceStorage> | undefined;
 let userspaceRootStorage: UserspaceRootStorage | undefined;
+let storageVolumes: StorageVolumes | undefined;
 let lastRequestId = 0;
 let queue = Promise.resolve();
 const active = new Map<number, { readonly controller: AbortController; readonly type: StorageRequest["type"]; running: boolean }>();
@@ -160,19 +164,40 @@ function receive(value: unknown): void {
   active.set(request.id, { controller: new AbortController(), type: request.type, running: false });
   // A backup job takes one queue turn per chunk, so other requests run between its chunks.
   if (isArchiveJob(request.type)) void respond(request);
-  else queue = queue.then(() => respond(request));
+  else {
+    maintenance.enterForeground();
+    queue = queue.then(() => respond(request));
+  }
 }
 
 function isArchiveJob(type: StorageRequest["type"]): boolean {
   return type === "snapshot-export" || type === "snapshot-import" || type === "snapshot-install-shipped";
 }
 
-/** Runs `turn` as one turn of the storage queue, after everything queued before it. */
-function enqueue<T>(turn: () => Promise<T>): Promise<T> {
+function enqueueRaw<T>(turn: () => Promise<T>): Promise<T> {
   const work = queue.then(turn);
   queue = work.then(() => undefined, () => undefined);
   return work;
 }
+
+/** Runs `turn` as one turn of the storage queue, after everything queued before it. */
+function enqueue<T>(turn: () => Promise<T>): Promise<T> {
+  maintenance.enterForeground();
+  return enqueueRaw(turn).finally(() => {
+    maintenance.leaveForeground();
+  });
+}
+
+const maintenance = new StorageMaintenanceScheduler<SnapshotStore>({
+  idleDelayMs: 50,
+  enqueue: enqueueRaw,
+  isCurrent: store => snapshotStore === store,
+  run: async (store, holdWorkspaceReserve) => {
+    await store.maintain();
+    await managedDisk?.holdReserve();
+    if (holdWorkspaceReserve) await workspaceReserve?.hold();
+  },
+});
 
 async function respond(request: StorageRequest): Promise<void> {
   let response: WorkerResponse;
@@ -196,6 +221,7 @@ async function respond(request: StorageRequest): Promise<void> {
     };
   }
   active.delete(request.id);
+  if (!isArchiveJob(request.type)) maintenance.leaveForeground();
   self.postMessage(response);
   if (request.type === "dispose") self.close();
 }
@@ -364,11 +390,17 @@ async function handle(request: StorageRequest): Promise<unknown> {
     case "prepare-userspace-rootfs": {
       const store = rootfsStore;
       if (store === undefined) throw new VMError("FEATURE_NOT_AVAILABLE", "managed Userspace rootfs requires OPFS and a network worker");
-      const selection=request.cachedOnly===true||storage.kind!=="opfs"||request.boot==="fresh-image"||request.boot==="update-image"?null:await inspectStoredNativeStart(await navigator.storage.getDirectory(),activeScope(),{
+      const selection=request.cachedOnly===true||storage.kind!=="opfs"||request.boot==="fresh-image"||request.boot==="update-image"?null:await inspectStoredNativeStartWithCache(await navigator.storage.getDirectory(),activeScope(),{
         workspaceId:storage.workspaceId,mode:"userspace",resume:request.boot==="pre-resume"?"pre-resume":"latest",
         manifestUrl:request.manifestUrl,manifestSHA256:request.manifestSHA256??"0".repeat(64),trustedKeyId:request.trustedKeyId,trustedPublicKey:request.trustedPublicKey,
       },active.get(request.id)?.controller.signal??AbortSignal.abort());
-      if(selection!==null)await store.inspectRequestedImage(request.manifestUrl,{keyId:request.trustedKeyId,publicKey:new Uint8Array(request.trustedPublicKey)},request.manifestSHA256,active.get(request.id)?.controller.signal,true);
+      const sameRequested = selection !== null
+        && request.manifestSHA256 !== undefined
+        && selection.manifestSHA256 === request.manifestSHA256
+        && selection.manifestUrl === managedImageUrl(request.manifestUrl).href;
+      if (selection !== null && !sameRequested) {
+        await store.inspectRequestedImage(request.manifestUrl, { keyId: request.trustedKeyId, publicKey: new Uint8Array(request.trustedPublicKey) }, request.manifestSHA256, active.get(request.id)?.controller.signal, true);
+      }
       const installed = selection === null && request.imagePreparation === "before-ready" && request.boot !== "fresh-image" && request.boot !== "update-image"
         ? await store.inspectCachedImage(request.manifestUrl, { keyId: request.trustedKeyId, publicKey: new Uint8Array(request.trustedPublicKey) }, request.manifestSHA256) : undefined;
       // The page's manifest bytes describe the requested image, so a start of a retained one reads its own copy.
@@ -376,7 +408,8 @@ async function handle(request: StorageRequest): Promise<unknown> {
         keyId: request.trustedKeyId,
         publicKey: new Uint8Array(request.trustedPublicKey),
       }, selection?.manifestSHA256??installed?.manifestSHA256??request.manifestSHA256, selection!==null||installed!==undefined||request.cachedOnly===true,active.get(request.id)?.controller.signal,request.imagePreparation,
-      selection===null&&installed===undefined?request.manifestBytes:undefined);
+      selection===null&&installed===undefined?request.manifestBytes:undefined,
+      selection?.verifiedOxrf);
       const prepared=activeRootfs;
       preparedUserspace = prepared;
       return prepared;
@@ -432,16 +465,21 @@ async function handle(request: StorageRequest): Promise<unknown> {
       return store.readDelta(request.workspaceBaseSha256, active.get(request.id)?.controller.signal);
     }
     case "release-workspace-reserve":
+      maintenance.cancelReserve();
       workspaceReserve?.close();
       return undefined;
     case "dispose":
+      maintenance.cancelAll();
       await stopEphemeralSweep();
       await closeSnapshotChannel();
       await closeUserspaceStorageChannel();
+      await storageVolumes?.closeAll();
+      storageVolumes = undefined;
       if (storage.kind === "indexeddb-fallback") {
         (await storage.database).close();
         (await storage.overlayDatabase).close();
       }
+      await rootfsStore?.flushBackground();
       rootfsStore?.close();
       rootfsStore = undefined;
       workspaceStore = undefined;
@@ -480,6 +518,8 @@ async function initialize(request: Extract<StorageRequest, { readonly type: "ini
   await stopEphemeralSweep();
   await closeSnapshotChannel();
   await closeUserspaceStorageChannel();
+  await storageVolumes?.closeAll();
+  storageVolumes = undefined;
   releaseWorkspaceLock?.();
   releaseWorkspaceLock = undefined;
   await acquireWorkspaceLock(request.storage, workspaceId);
@@ -492,21 +532,26 @@ async function initialize(request: Extract<StorageRequest, { readonly type: "ini
   workspaceSelections = undefined;
   initialStart=undefined;
   storage = { kind: "uninitialized" };
+  let managedImagesDir: FileSystemDirectoryHandle;
   try {
     const origin = await navigator.storage.getDirectory();
     const oxidevm = await origin.getDirectoryHandle(storageDirectoryName(request.storage), { create: true });
-    const workspaces = await oxidevm.getDirectoryHandle("workspaces", {
-      create: true,
-    });
-    const overlays = await oxidevm.getDirectoryHandle("workspace-overlays", {
-      create: true,
-    });
+    const [workspaces, overlays, managedImages] = await Promise.all([
+      oxidevm.getDirectoryHandle("workspaces", { create: true }),
+      oxidevm.getDirectoryHandle("workspace-overlays", { create: true }),
+      oxidevm.getDirectoryHandle("managed-images", { create: true }),
+    ]);
+    managedImagesDir = managedImages;
+    const [root, overlayRoot] = await Promise.all([
+      workspaces.getDirectoryHandle(workspaceId, { create: true }),
+      overlays.getDirectoryHandle(workspaceId, { create: true }),
+    ]);
     storage = {
       kind: "opfs",
       workspaceId,
-      root: await workspaces.getDirectoryHandle(workspaceId, { create: true }),
+      root,
       oxidevm,
-      overlayRoot: await overlays.getDirectoryHandle(workspaceId, { create: true }),
+      overlayRoot,
     };
   } catch (error) {
     if (error instanceof TypeError) {
@@ -521,6 +566,7 @@ async function initialize(request: Extract<StorageRequest, { readonly type: "ini
       const backend = workspaceSelections.backend;
       workspaceStore = new WorkspaceStore(backend);
       userspaceRootStorage = new UserspaceRootStorage(backend);
+      storageVolumes = new StorageVolumes({ kind: "memory", workspaceId });
       if (rootfsNetworkPort !== undefined) {
         rootfsStore = RootfsStore.indexedDb(new RootfsNetworkClient(rootfsNetworkPort), storageName(request.storage, "userspace-rootfs"));
       }
@@ -534,39 +580,49 @@ async function initialize(request: Extract<StorageRequest, { readonly type: "ini
     }
     throw error;
   }
-  const estimate = nextUserspaceStoragePort === undefined ? null : (await readBrowserQuota(navigator.storage)).estimate;
+  const [quotaReport, openedReserve] = await Promise.all([
+    nextUserspaceStoragePort === undefined ? Promise.resolve(null) : readBrowserQuota(navigator.storage),
+    nextUserspaceStoragePort === undefined
+      ? Promise.resolve(undefined)
+      : SpaceReserve.open(storage.overlayRoot, DISK_RESERVE_BYTES, false),
+  ]);
+  const estimate = quotaReport?.estimate ?? null;
   const rawWorkspace = opfsWorkspaceStoreBackend(storage.overlayRoot, (estimate?.quota ?? Infinity) < DISK_RESERVE_BYTES);
-  initialStart=await InitialStart.open(storage.root,rawWorkspace);
   workspaceSelections = new WorkspaceSelections(rawWorkspace);
-  if (nextUserspaceStoragePort !== undefined) workspaceReserve = await SpaceReserve.open(storage.overlayRoot, DISK_RESERVE_BYTES, false);
+  workspaceReserve = openedReserve;
   const backend = reserveWorkspaceWrites(workspaceSelections.backend, workspaceReserve);
   workspaceStore = new WorkspaceStore(backend);
   userspaceRootStorage = new UserspaceRootStorage(backend);
+  storageVolumes = new StorageVolumes({ kind: "opfs", oxidevm: storage.oxidevm, workspaceId });
   if (rootfsNetworkPort !== undefined) {
     rootfsStore = RootfsStore.opfs(storage.oxidevm, new RootfsNetworkClient(rootfsNetworkPort), workspaceReserve);
   }
   const nativeRoots = rootfsStore;
-  snapshotStore = await SnapshotStore.open(storage.root, {
-    images: await storage.oxidevm.getDirectoryHandle("managed-images", { create: true }),
-    bases: managedBases,
-    workspaceId,
-    clock: SYSTEM_CLOCK,
-    workspace: {
-      base: () => preparedImage?.workspaceBaseSha256,
-      read: (base) => workspaceStore === undefined ? Promise.resolve(undefined) : workspaceStore.readGeneration(base),
-    },
-    ...(request.machine === undefined ? {} : { machine: request.machine }),
-    image: () => request.machine?.mode === "userspace" ? preparedUserspace : preparedImage,
-    quota: () => readBrowserQuota(navigator.storage),
-    ...(nextUserspaceStoragePort === undefined || nativeRoots === undefined ? {} : { native: {
-      rootfs: nativeRoots, selections: workspaceSelections, cachedImages: availableRoot => nativeRoots.cachedCheckpointIdentities(availableRoot),
-    } }),
-  });
-  // The first cold start or restore claims the reserve after its image is available.
-  scheduleSnapshotMaintenance(snapshotStore, false);
-  startEphemeralSweep(storage.oxidevm, request.storage);
-  // A staged backup lives until the next export or session.
-  await clearStagedExports(await stagedExports());
+  const [openedInitialStart, openedSnapshotStore] = await Promise.all([
+    InitialStart.open(storage.root, rawWorkspace),
+    SnapshotStore.open(storage.root, {
+      images: managedImagesDir,
+      bases: managedBases,
+      workspaceId,
+      clock: SYSTEM_CLOCK,
+      workspace: {
+        base: () => preparedImage?.workspaceBaseSha256,
+        read: (base) => workspaceStore === undefined ? Promise.resolve(undefined) : workspaceStore.readGeneration(base),
+      },
+      ...(request.machine === undefined ? {} : { machine: request.machine }),
+      image: () => request.machine?.mode === "userspace" ? preparedUserspace : preparedImage,
+      quota: () => readBrowserQuota(navigator.storage),
+      ...(nextUserspaceStoragePort === undefined || nativeRoots === undefined ? {} : { native: {
+        rootfs: nativeRoots, selections: workspaceSelections, cachedImages: availableRoot => nativeRoots.cachedCheckpointIdentities(availableRoot),
+      } }),
+    }),
+  ]);
+  initialStart = openedInitialStart;
+  snapshotStore = openedSnapshotStore;
+  // Defer non-critical OPFS housekeeping (staged-export cleanup, snapshot maintenance, orphaned
+  // ephemeral sweep) until after initial boot and first-command readiness so it never contends
+  // with cold/warm rootfs preparation.
+  schedulePostInitMaintenance(openedSnapshotStore, storage.oxidevm, request.storage);
   openSnapshotChannel(nextSnapshotPort);
   if (nextUserspaceStoragePort !== undefined) openUserspaceStorageChannel(nextUserspaceStoragePort);
   if (bridgeBuffer !== undefined && bridgePort !== undefined) {
@@ -576,6 +632,26 @@ async function initialize(request: Extract<StorageRequest, { readonly type: "ini
       () => managedDisk,
     );
   }
+}
+
+let postInitMaintenanceTimer: ReturnType<typeof setTimeout> | undefined;
+
+function schedulePostInitMaintenance(
+  store: SnapshotStore,
+  oxidevm: FileSystemDirectoryHandle,
+  scope: StorageScope,
+): void {
+  if (postInitMaintenanceTimer !== undefined) {
+    clearTimeout(postInitMaintenanceTimer);
+    postInitMaintenanceTimer = undefined;
+  }
+  postInitMaintenanceTimer = setTimeout(() => {
+    postInitMaintenanceTimer = undefined;
+    if (snapshotStore !== store) return;
+    void stagedExports().then(dir => clearStagedExports(dir)).catch(() => undefined);
+    scheduleSnapshotMaintenance(store, false);
+    startEphemeralSweep(oxidevm, scope);
+  }, 200);
 }
 
 /**
@@ -591,6 +667,10 @@ function startEphemeralSweep(oxidevm: FileSystemDirectoryHandle, scope: StorageS
 
 /** Disposal waits for the sweep, so nothing of this worker deletes after it lets go of its leases. */
 async function stopEphemeralSweep(): Promise<void> {
+  if (postInitMaintenanceTimer !== undefined) {
+    clearTimeout(postInitMaintenanceTimer);
+    postInitMaintenanceTimer = undefined;
+  }
   const sweep = ephemeralSweep;
   ephemeralSweep = undefined;
   sweep?.controller.abort();
@@ -673,12 +753,31 @@ async function handleUserspaceStorage(request: UserspaceStorageRequest, signal: 
       await writeAccelerationKnowledge(backend, request.namespace, request.data);
       return undefined;
     }
-    case "read-transform-cache":
-      return storage.kind === "opfs" ? await readTransformCache(storage.oxidevm, storage.workspaceId, request.namespace) : undefined;
-    case "write-transform-cache":
+    case "read-transform-cache": {
+      if (storage.kind !== "opfs") return undefined;
+      const sharedKey = preparedUserspace?.workspaceBaseSha256 ?? preparedUserspace?.rootTreeSha256;
+      const store = rootfsStore;
+      return await readTransformCache(storage.oxidevm, storage.workspaceId, request.namespace, {
+        ...(sharedKey === undefined ? {} : { sharedKey }),
+        ...(store === undefined
+          ? {}
+          : {
+              readSeed: () =>
+                store.read(`/.oxvm-transform-seed/${request.namespace}.json`, signal).then(
+                  file => file.bytes,
+                  () => undefined,
+                ),
+            }),
+      });
+    }
+    case "write-transform-cache": {
       // Only OPFS keeps them: the IndexedDB fallback lowers every module again.
-      if (storage.kind === "opfs") await writeTransformCache(storage.oxidevm, storage.workspaceId, request.namespace, request.data);
+      if (storage.kind === "opfs") {
+        const sharedKey = preparedUserspace?.workspaceBaseSha256 ?? preparedUserspace?.rootTreeSha256;
+        await writeTransformCache(storage.oxidevm, storage.workspaceId, request.namespace, request.data, sharedKey);
+      }
       return undefined;
+    }
     case "read-workspace-snapshot": {
       const store = workspaceStore;
       if (store === undefined) throw new VMError("STORAGE_ERROR", "workspace overlay store is unavailable");
@@ -696,6 +795,22 @@ async function handleUserspaceStorage(request: UserspaceStorageRequest, signal: 
       if (roots === undefined) throw new VMError("STORAGE_ERROR", "rootfs store is unavailable");
       const delta = await roots.buildWorkspaceDelta(request.data);
       return store.commit(request.workspaceBaseSha256, request.data, delta, signal);
+    }
+    case "list-volumes": {
+      if (storageVolumes === undefined) throw new VMError("STORAGE_ERROR", "Module volume storage is unavailable");
+      return storageVolumes.listVolumesBytes();
+    }
+    case "open-volume": {
+      if (storageVolumes === undefined) throw new VMError("STORAGE_ERROR", "Module volume storage is unavailable");
+      return storageVolumes.openVolumeMountRecord(request.volumeId, request.volumeName, request.mountPath);
+    }
+    case "read-volume-range": {
+      if (storageVolumes === undefined) throw new VMError("STORAGE_ERROR", "Module volume storage is unavailable");
+      return storageVolumes.readRange(request.volumeName, request.relPath, request.offset, request.length);
+    }
+    case "commit-volume-batch": {
+      if (storageVolumes === undefined) throw new VMError("STORAGE_ERROR", "Module volume storage is unavailable");
+      return storageVolumes.commitBatchBytes(request.volumeName, request.batch);
     }
   }
 }
@@ -837,6 +952,7 @@ async function handleSnapshot(request: SnapshotStorageRequest, signal: AbortSign
       finally {rootfsStore?.retireWorkspaceBase();}
       return undefined;
     case "collect":
+      maintenance.cancelAll();
       await store.maintain();
       // What the collection freed goes to the guest's disk reserve first.
       await managedDisk?.holdReserve();
@@ -874,17 +990,11 @@ function readWorkspaceSelection(selection: Parameters<typeof checkpointWorkspace
 }
 
 function scheduleSnapshotMaintenance(store: SnapshotStore, holdWorkspaceReserve = true): void {
-  queue = queue
-    .then(async () => {
-      if (snapshotStore !== store) return;
-      await store.maintain();
-      await managedDisk?.holdReserve();
-      if (holdWorkspaceReserve) await workspaceReserve?.hold();
-    })
-    .catch(() => undefined);
+  maintenance.schedule(store, holdWorkspaceReserve);
 }
 
 async function closeSnapshotChannel(): Promise<void> {
+  maintenance.cancelAll();
   await snapshotChannel?.close();
   await workspacePublications.close();
   snapshotChannel = undefined;

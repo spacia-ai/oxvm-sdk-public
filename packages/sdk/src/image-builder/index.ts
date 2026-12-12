@@ -33,6 +33,7 @@ export { decodeSHA256 as decodeImageDigest } from "../values.js";
 export { buildRootfsPacks, packImage, type BuiltRootfsPacks, type ImagePackReport, type RootfsPackLayout } from "./rootfs-packs.js";
 export {isAuthoringName as isSnapshotProcessName} from "../snapshot-authoring-receipt.js";
 export { createAccelerationProfile, type AccelerationProfileOptions } from "./acceleration.js";
+export { createBionicLibraryPathProfile, type BionicLibraryPathProfileOptions } from "./bionic-library-path.js";
 export { BlobCache, defaultModuleCacheDir } from "./modules/cache.js";
 export { lockedModule, resolveLocked, resolveSource } from "./modules/resolve.js";
 export type { Resolution, ResolveContext } from "./modules/resolve.js";

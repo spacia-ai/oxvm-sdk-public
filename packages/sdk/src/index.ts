@@ -5,6 +5,7 @@ export type {ShippedSnapshotLocation, ShippedSnapshotRef} from "./shipped-snapsh
 export type * from "./snapshot-authoring.js";
 export { defaultImage } from "./default-image.js";
 export { createVM } from "./vm.js";
+export { preloadVM } from "./preload-vm.js";
 export type { ImageLocation, ImageRef, ImageInfo, TrustedImageKey } from "./image.js";
 export type { RuntimeMode, ImagePreparation, CPUProfile, SHA256, ProcessId } from "./values.js";
 export { VMError } from "./runtime/errors.js";

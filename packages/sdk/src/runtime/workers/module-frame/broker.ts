@@ -93,17 +93,31 @@ export class ModuleBroker {
     let compiled = this.#compiled.get(key);
     if (compiled === undefined) {
       const compile = this.#ports.compile ?? (bytes => WebAssembly.compile(bytes));
-      compiled = file.blob.arrayBuffer().then(bytes => isCoreModule(bytes) ? compile(bytes) : null).catch(() => null);
+      // Peek only the 8-byte Wasm header so large non-Wasm data bundles (e.g. pglite.data) are never copied into JS RAM here.
+      compiled = (file.blob.size < 8
+        ? Promise.resolve<WebAssembly.Module | null>(null)
+        : file.blob.slice(0, 8).arrayBuffer()
+            .then(head => isCoreModule(head) ? file.blob.arrayBuffer().then(bytes => compile(bytes)) : null))
+        .catch(() => null);
       this.#compiled.set(key, compiled);
     }
     return compiled;
   }
 
   async #withModules(start: ProcessStart): Promise<RunnerLaunch> {
-    const artifacts: Record<string, RunnerVerifiedFile> = {};
-    for (const [name, file] of Object.entries(start.launch.artifacts)) artifacts[name] = { blob: file.blob, module: await this.#module(start.keys[name] ?? protocol("Missing artifact key"), file) };
-    // The TLS module is compiled once per frame, the first time a module with a network reach starts (ADR 0029).
-    const tls = start.launch.tls === null || start.tls === null ? null : { blob: start.launch.tls.blob, module: await this.#module(start.tls, start.launch.tls) };
+    const entries = Object.entries(start.launch.artifacts);
+    const launchTls = start.launch.tls;
+    const tlsPromise = launchTls === null || start.tls === null
+      ? Promise.resolve<RunnerVerifiedFile | null>(null)
+      : this.#module(start.tls, launchTls).then((module): RunnerVerifiedFile => ({ blob: launchTls.blob, module }));
+    const [compiledArtifacts, tls] = await Promise.all([
+      Promise.all(entries.map(async ([name, file]) => {
+        const key = start.keys[name] ?? protocol("Missing artifact key");
+        return [name, { blob: file.blob, module: await this.#module(key, file) }] as const;
+      })),
+      tlsPromise,
+    ]);
+    const artifacts: Record<string, RunnerVerifiedFile> = Object.fromEntries(compiledArtifacts);
     return { ...start.launch, artifacts, tls };
   }
 

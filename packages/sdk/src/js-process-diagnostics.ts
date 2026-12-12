@@ -7,9 +7,11 @@ import { Reader, protocol } from "./runtime/js-process/codec.js";
 import { decodeProcessId, type ProcessId } from "./values.js";
 import { integer } from "./runtime/decode.js";
 import type { NativeProcessProfile } from "./runtime/userspace-command-abi.js";
+import { isAndroidNodeProfile, isNativeProfileIdentity } from "./runtime/native-profile-identity.js";
 import { readNativeRoots } from "./runtime/userspace-command-abi.js";
 import { lateFailureDetail, lateFailureKind, type LateFailureKind } from "./runtime/js-process/late-failure.js";
 import { isModuleCommandName, moduleCommandPath } from "./runtime/module-command-names.js";
+import { readTrialArtifact, type NativeTrialArtifact } from "./runtime/js-process/trial-trace.js";
 import type { ModuleReach } from "./wasm/reach.js";
 
 /** Rust's closed bridge service operations by number; 65550 (a signal's host disposition) exists from trace 17, 65551
@@ -20,7 +22,7 @@ const serviceOperations = [
   [65547, "umask"], [65548, "path-search"], [65549, "poll-pipes"], [65550, "signal-disposition"], [65551, "utimensat-at"],
   [65552, "poll-timed"],
   [65553, "openat-mode"], [65554, "getdents-at"],
-  [65555, "pread-vectors"], [65556, "read-vectors"],
+  [65555, "pread-vectors"], [65556, "read-vectors"], [65557, "spawn-detached"], [65558, "sleep-until"], [65559, "file-batch"],
 ] as const;
 type ServiceOperation = typeof serviceOperations[number][1];
 const serviceOperationKinds: ReadonlyMap<number, ServiceOperation> = new Map(serviceOperations);
@@ -62,7 +64,7 @@ const rejectionReasons: ReadonlyMap<number, AccelerationRejectionReason> = new M
  * (empty when none is named). */
 export interface AccelerationAddonObservation { readonly path: string; readonly detail: string }
 /** The newest reason code of each trace version that has placements. */
-const lastReason: ReadonlyMap<number, number> = new Map([[15, 38], [16, 40], [17, 42], [18, 42], [19, 54], [20, 54]]);
+const lastReason: ReadonlyMap<number, number> = new Map([[15, 38], [16, 40], [17, 42], [18, 42], [19, 54], [20, 54], [21, 54], [22, 54], [23, 54], [24, 54], [25, 54]]);
 /** A module command runs in Linux for its own reasons (41, 42), a full command table (36) or the command context gate (1-10). */
 const moduleCommandReasons: ReadonlySet<number> = new Set([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 36, 41, 42]);
 type LinuxPlacement = { readonly placement: "linux"; readonly reason: AccelerationRejectionReason; readonly environment: AccelerationEnvironmentRejection | null; readonly addon: AccelerationAddonObservation | null };
@@ -74,7 +76,9 @@ export type JSProcessPlacementEvent = {
 } & (
   /** A `node` or `bun` launch; `runtime` repeats the subject. */
   ({ readonly subject: "node" | "bun"; readonly runtime: "node" | "bun" } & (LinuxPlacement
-    | { readonly placement: "browser"; readonly generation: bigint; readonly incarnationId: bigint; readonly dependencyGeneration: bigint; readonly basis: NativeProcessProfile["basis"] }))
+    | { readonly placement: "browser"; readonly generation: bigint; readonly incarnationId: bigint; readonly dependencyGeneration: bigint; readonly basis: NativeProcessProfile["basis"];
+        /** Present for an Android native trial. Null means the older engine did not record file identities. */
+        readonly trialArtifact?: NativeTrialArtifact | null }))
   /** Trace 17 (ADR 0027): the engine stub of a module command, which runs either in Linux or as its page module's
    * worker for `registration`. Its `entry` is the stub's path; it has no JavaScript runtime. */
   | ({ readonly subject: "module-command"; readonly runtime: null } & (LinuxPlacement
@@ -137,7 +141,7 @@ export function decodeJSProcessTrace(bytes: Uint8Array): JSProcessTrace {
   const r = new Reader(bytes);
   if (new TextDecoder().decode(r.raw(4)) !== "OXJT") protocol("JS trace magic mismatch");
   const version = r.u32();
-  if (version < 15 || version > 21) protocol("JS trace version mismatch");
+  if (version < 15 || version > 25) protocol("JS trace version mismatch");
   const dropped = r.u64(), droppedDecisions = version < 20 ? null : r.u64(), count = r.u32(), placementCount = r.u32(), failureCount = r.u32(), refusalCount = version < 18 ? 0 : r.u32(), events: JSProcessTraceEvent[] = [], placements: JSProcessPlacementEvent[] = [];
   // Trace 20 bounds the service events and the decisions apart; earlier traces bound them together.
   const decisionCount = placementCount + failureCount + refusalCount;
@@ -164,7 +168,8 @@ export function decodeJSProcessTrace(bytes: Uint8Array): JSProcessTrace {
 
 function serviceOperation(number: number, version: number): JSProcessTraceEvent["operation"] {
   if (number < 65536) return { kind: "syscall", number };
-  const supported = (version >= 17 || number !== 65550) && (version >= 21 || number < 65553);
+  const supported = (version >= 17 || number !== 65550) && (version >= 21 || number < 65553)
+    && (version >= 23 || number < 65557) && (version >= 24 || number < 65558) && (version >= 25 || number < 65559);
   const kind = supported ? serviceOperationKinds.get(number) : undefined;
   return kind === undefined ? protocol("Invalid JS service operation") : { kind };
 }
@@ -180,7 +185,7 @@ function linuxReason(r: Reader, version: number): readonly [number, Acceleration
 function nativePlacement(r: Reader, version: number, common: PlacementIdentity & { readonly subject: "node" | "bun"; readonly runtime: "node" | "bun" }, placement: number): JSProcessPlacementEvent {
   if (placement === 0) {
     const [code, reason] = linuxReason(r, version);
-    const metadata = placementMetadata(r, version);
+    const metadata = placementMetadata(r, version, common.subject);
     if (code === 41 || code === 42) protocol("A module command reason names a node or bun launch");
     if (metadata.environment !== null && reason !== "unsupported-environment") protocol("Environment detail has an unrelated rejection reason");
     if (metadata.addon !== null && !addonReasons.has(reason)) protocol("Add-on detail has an unrelated rejection reason");
@@ -190,13 +195,14 @@ function nativePlacement(r: Reader, version: number, common: PlacementIdentity &
   if (generation === 0n || incarnationId === 0n || dependencyGeneration === 0n || dependencyGeneration >= 1n << 62n || basisCode > (version < 19 ? 1 : 3)) protocol("Invalid browser placement identity");
   // Trace 19: a trial load vouched for an add-on (verified), or the launch is a trial load itself.
   const basis = basisCode === 0 ? "qualified" as const : basisCode === 1 ? "no-addons" as const : basisCode === 2 ? "verified" as const : "trial" as const;
-  const { environment, addon, ...metadata } = placementMetadata(r, version);
+  const { environment, addon, ...metadata } = placementMetadata(r, version, common.subject);
   if (environment !== null || addon !== null) protocol("Admitted process carries a rejection detail");
   if (metadata.profile === null) protocol("Admitted process has no capability profile");
   const entry = metadata.entry;
-  if (entry !== null && !entry.startsWith("/workspace/")
+  const trialArtifact = basis === "trial" ? readTrialArtifact(r, version, entry, metadata.profile) : undefined;
+  if (trialArtifact === undefined && entry !== null && !entry.startsWith("/workspace/")
     && metadata.codeRoots?.some(root => root.kind === "image" && (entry === root.path || entry.startsWith(root.path + "/"))) !== true) protocol("Admitted entry is outside the qualified code roots");
-  return { ...common, ...metadata, placement: "browser", generation, incarnationId, dependencyGeneration, basis };
+  return { ...common, ...metadata, placement: "browser", generation, incarnationId, dependencyGeneration, basis, ...(trialArtifact === undefined ? {} : { trialArtifact }) };
 }
 
 /** Trace 17 and later (subject 2 is refused earlier): a module command's stub ran in Linux or as its page module. */
@@ -204,12 +210,12 @@ function modulePlacement(r: Reader, version: number, identity: PlacementIdentity
   const common = { ...identity, subject: "module-command" as const, runtime: null };
   if (placement === 0) {
     const [code, reason] = linuxReason(r, version);
-    const { environment, ...metadata } = placementMetadata(r, version);
+    const { environment, ...metadata } = placementMetadata(r, version, common.subject);
     if (!moduleCommandReasons.has(code) || environment !== null || metadata.addon !== null || metadata.profile !== null || metadata.entry === null) protocol("Invalid module command placement");
     return { ...common, ...metadata, placement: "linux", reason, environment };
   }
   const generation = r.u64(), incarnationId = r.u64(), registration = r.u32();
-  const { environment, addon, ...metadata } = placementMetadata(r, version), name = metadata.entry?.slice("/usr/local/bin/".length) ?? "";
+  const { environment, addon, ...metadata } = placementMetadata(r, version, common.subject), name = metadata.entry?.slice("/usr/local/bin/".length) ?? "";
   if (generation === 0n || incarnationId === 0n || registration === 0 || environment !== null || addon !== null || metadata.profile !== null
     || !isModuleCommandName(name) || metadata.entry !== moduleCommandPath(name)) protocol("Invalid module command placement");
   return { ...common, ...metadata, placement: "browser-module", generation, incarnationId, registration };
@@ -257,9 +263,9 @@ function refusalDestination(family: number, port: number, address: Uint8Array): 
   return protocol("Invalid refused destination");
 }
 
-function placementMetadata(r: Reader, version: number): Pick<JSProcessPlacementEvent, "parentPid" | "entry" | "profile" | "codeRoots"> & { readonly environment: AccelerationEnvironmentRejection | null; readonly addon: AccelerationAddonObservation | null } {
+function placementMetadata(r: Reader, version: number, subject: JSProcessPlacementEvent["subject"]): Pick<JSProcessPlacementEvent, "parentPid" | "entry" | "profile" | "codeRoots"> & { readonly environment: AccelerationEnvironmentRejection | null; readonly addon: AccelerationAddonObservation | null } {
   const parent = r.u32(), entry = r.text(4095), identity = r.text(255), tag = r.u8();
-  if (identity !== "" && identity !== "node24-bun1-v1" && identity !== "native-parity-fixture-v1") protocol("Invalid placement capability profile");
+  if (identity !== "" && (!isNativeProfileIdentity(identity) || isAndroidNodeProfile(identity) && (subject !== "node" || version < 20))) protocol("Invalid placement capability profile");
   if (entry !== "" && (!entry.startsWith("/") || /[\0\r\n]/u.test(entry) || entry.split("/").slice(1).some(part => part === "" || part === "." || part === ".."))) protocol("Invalid placement entry");
   let environment: AccelerationEnvironmentRejection | null = null;
   if (tag !== 0) {

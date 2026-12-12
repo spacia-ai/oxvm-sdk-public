@@ -1,7 +1,8 @@
-import type { PreviewHandle, PreviewOptions, PreviewSiteAccess } from "./contracts.js";
+import type { PreviewFetchOptions, PreviewFetchResponse, PreviewHandle, PreviewOptions, PreviewSiteAccess } from "./contracts.js";
 import type { RuntimeVM, PreviewHandle as RuntimePreviewHandle } from "./runtime/vm-types.js";
 import { exactKeys, record } from "./runtime/decode.js";
 import { VMError } from "./runtime/errors.js";
+import { decodePreviewFetchRequest, type DecodedPreviewFetchRequest } from "./runtime/preview-fetch.js";
 import { requireUsableHandle, watchHandleBlockedSites, type PreviewHandleEnds } from "./preview-blocked-sites.js";
 import { decodePreviewSiteAccess } from "./preview-site-access.js";
 
@@ -50,6 +51,12 @@ export class PreviewRoutes {
     const session = handle;
     return previewHandle({
       port, url: session.url, isolation: this.isolation, lifetime: this.#lifetime.signal,
+      fetch: request => session.fetch(request.path, {
+        method: request.method,
+        ...(request.headers.length === 0 ? {} : { headers: Object.fromEntries(request.headers) }),
+        ...(request.body === undefined ? {} : { body: request.body }),
+        ...(request.signal === undefined ? {} : { signal: request.signal }),
+      }),
       setSiteAccess: (access, change) => session.setSiteAccess(access, change === undefined ? {} : { signal: change }),
       close: () => this.#release(owned),
     });
@@ -97,6 +104,8 @@ export interface PreviewHandleOwner {
   readonly isolation: PreviewOptions["isolation"];
   /** Aborts when the VM's disposal begins. */
   readonly lifetime: AbortSignal;
+  /** Executes one validated loopback HTTP/1.1 request against the preview's exposed port. */
+  fetch(request: DecodedPreviewFetchRequest): Promise<PreviewFetchResponse>;
   /** Applies a canonical site access to the session the exposure shares. */
   setSiteAccess(access: PreviewSiteAccess, signal: AbortSignal | undefined): Promise<void>;
   /** Releases the exposure; called at most once. */
@@ -113,6 +122,14 @@ export function previewHandle(owner: PreviewHandleOwner): PreviewHandle {
   const ends: PreviewHandleEnds = { closed: closed.signal, lifetime: owner.lifetime };
   return {
     port: owner.port, url: owner.url, isolation: owner.isolation,
+    fetch: async (path: string, options?: PreviewFetchOptions) => {
+      const decoded = decodePreviewFetchRequest(path, options, "INVALID_ARGUMENT");
+      requireUsableHandle(ends);
+      const signal = decoded.signal === undefined
+        ? AbortSignal.any([closed.signal, owner.lifetime])
+        : AbortSignal.any([closed.signal, owner.lifetime, decoded.signal]);
+      return owner.fetch({ ...decoded, signal });
+    },
     setSiteAccess: async (access, options) => {
       const signal = signalOption(publicOptions(options, "setSiteAccess", ["signal"]), "setSiteAccess");
       const canonical = decodePreviewSiteAccess(access, "INVALID_ARGUMENT");

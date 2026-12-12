@@ -30,7 +30,11 @@ export type UserspaceStorageRequest =
   | { readonly type: "read-acceleration-knowledge"; readonly namespace: string }
   | { readonly type: "write-acceleration-knowledge"; readonly namespace: string; readonly data: Uint8Array<ArrayBuffer> }
   | { readonly type: "read-transform-cache"; readonly namespace: string }
-  | { readonly type: "write-transform-cache"; readonly namespace: string; readonly data: Uint8Array<ArrayBuffer> };
+  | { readonly type: "write-transform-cache"; readonly namespace: string; readonly data: Uint8Array<ArrayBuffer> }
+  | { readonly type: "list-volumes" }
+  | { readonly type: "open-volume"; readonly volumeId: number; readonly volumeName: string; readonly mountPath: string }
+  | { readonly type: "read-volume-range"; readonly volumeName: string; readonly relPath: string; readonly offset: number; readonly length: number }
+  | { readonly type: "commit-volume-batch"; readonly volumeName: string; readonly batch: Uint8Array<ArrayBuffer> };
 
 export interface UserspaceRootfsRead {
   readonly sha256: string;
@@ -95,6 +99,27 @@ export class UserspaceStorageClient {
 
   async writeTransformCache(namespace: string, data: Uint8Array<ArrayBuffer>, signal?: AbortSignal): Promise<void> {
     requireUndefined(await this.#request({ type: "write-transform-cache", namespace, data }, signal));
+  }
+
+  /** Lists persisted decoupled module OPFS volumes for this workspace (`SL-007`). */
+  listVolumes(signal?: AbortSignal): Promise<Uint8Array<ArrayBuffer>> {
+    return this.#request({ type: "list-volumes" }, signal).then(requireBytes);
+  }
+
+  /** Opens one module volume and returns its `OXVM` v1 metadata mount record (`SL-007`). */
+  openVolume(volumeId: number, volumeName: string, mountPath: string, signal?: AbortSignal): Promise<Uint8Array<ArrayBuffer>> {
+    return this.#request({ type: "open-volume", volumeId, volumeName, mountPath }, signal).then(requireBytes);
+  }
+
+  /** Reads a byte range from a persisted file in a module volume (`SL-007`). */
+  readVolumeRange(volumeName: string, relPath: string, offset: number, length: number, signal?: AbortSignal): Promise<Uint8Array<ArrayBuffer>> {
+    return this.#request({ type: "read-volume-range", volumeName, relPath, offset, length }, signal).then(requireBytes);
+  }
+
+  /** Commits an `OXVB` v1 dirty batch to a module volume (`SL-007`), transferring the buffer zero-copy. */
+  commitVolumeBatch(volumeName: string, batch: Uint8Array<ArrayBuffer>, signal?: AbortSignal): Promise<number> {
+    const owned = batch.byteOffset === 0 && batch.byteLength === batch.buffer.byteLength ? batch : new Uint8Array(batch);
+    return this.#request({ type: "commit-volume-batch", volumeName, batch: owned }, signal, [owned.buffer]).then(requireGeneration);
   }
 
   readWorkspace(path: string): Promise<Uint8Array<ArrayBuffer>> {
@@ -323,6 +348,40 @@ export function decodeUserspaceStorageIncoming(value: unknown):
     if (!TRANSFORM_CACHE_NAMESPACE.test(namespace)) throw new VMError("PROTOCOL_ERROR", "Invalid transform cache namespace");
     return type === "read-transform-cache" ? { id, type, namespace }
       : { id, type, namespace, data: new Uint8Array(decodeBytes(message["data"])) };
+  }
+  if (type === "list-volumes") {
+    exactKeys(message, ["version", "id", "type"]);
+    return { id, type };
+  }
+  if (type === "open-volume") {
+    exactKeys(message, ["version", "id", "type", "volumeId", "volumeName", "mountPath"]);
+    return {
+      id,
+      type,
+      volumeId: integer(message["volumeId"], "volume id", 1, 16),
+      volumeName: string(message["volumeName"], "volume name"),
+      mountPath: string(message["mountPath"], "volume mount path"),
+    };
+  }
+  if (type === "read-volume-range") {
+    exactKeys(message, ["version", "id", "type", "volumeName", "relPath", "offset", "length"]);
+    return {
+      id,
+      type,
+      volumeName: string(message["volumeName"], "volume name"),
+      relPath: string(message["relPath"], "volume relative path"),
+      offset: integer(message["offset"], "volume read offset", 0, 1024 ** 4),
+      length: integer(message["length"], "volume read length", 0, 128 * 1024 * 1024),
+    };
+  }
+  if (type === "commit-volume-batch") {
+    exactKeys(message, ["version", "id", "type", "volumeName", "batch"]);
+    return {
+      id,
+      type,
+      volumeName: string(message["volumeName"], "volume name"),
+      batch: new Uint8Array(decodeBytes(message["batch"])),
+    };
   }
   throw new VMError("PROTOCOL_ERROR", "unknown Userspace storage operation");
 }

@@ -47,6 +47,14 @@ it("reports a build in Rust's layout, how a probe failed, or that a save ended i
   expect(() => encodeRuntimeProbeReport("x", { kind: "cancelled" })).toThrow();
 });
 
+it("keeps the Android ARM64 probe distinct from a Linux build and rejects an unknown target", () => {
+  const fields = ["v24.22.3", "24.22.3", "1.51.0", "10", "", CONFIG];
+  const android = parseRuntimeProbeOutput(output([...fields, "android", "arm64"]), { kind: "exit", code: 0 });
+  expect(android).toMatchObject({ kind: "build", build: { target: "android-arm64" } });
+  expect(encodeRuntimeProbeReport(SHA, android)[command(12, text(SHA)).length]).toBe(3);
+  expect(parseRuntimeProbeOutput(output([...fields, "android", "x64"]), { kind: "exit", code: 0 })).toEqual({ kind: "failed", detail: "invalid output" });
+});
+
 it("reads the probe's six lines and names every other ending", () => {
   const exited = { kind: "exit", code: 0 } as const;
   expect(parseRuntimeProbeOutput(output(["v24.11.0", "24.11.0", "1.51.0", "10", "", CONFIG]), exited)).toEqual({ kind: "build", build: { version: "v24.11.0", node: "24.11.0", uv: "1.51.0", napi: "10", bun: "", config: CONFIG } });
@@ -61,4 +69,13 @@ it("reads the probe's six lines and names every other ending", () => {
   }
   expect(parseRuntimeProbeOutput(text("v24.11.0\n24.11.0\n1.51.0\n10\n\n" + CONFIG), exited)).toEqual({ kind: "failed", detail: "invalid output" });
   expect(parseRuntimeProbeOutput(Uint8Array.of(0xff, 0x0a), exited)).toEqual({ kind: "failed", detail: "invalid output" });
+});
+
+it("decodes the binary digest separately from the issued Bionic launch token", () => {
+  const token = "1".repeat(64), path = "/data/pkg/runtime.so";
+  const record = (key: string, binary = SHA, file = path) => text("OXLP\u0001\u0000\u0000\u0000" + binary + key + file);
+  expect(decodeRuntimeProbeRequest(record(token))).toEqual({ sha256: SHA, token, path });
+  for (const invalid of [record(token.slice(1)), record("X".repeat(64)), record(token, SHA, "/data/../node"), record(token, SHA, ""), record(SHA)]) {
+    expect(() => decodeRuntimeProbeRequest(invalid)).toThrow();
+  }
 });

@@ -12,7 +12,7 @@ import { canonicalUserspaceRootfsBytes, decodeUserspaceRootfsManifest, userspace
 const state = vi.hoisted(() => ({
   engine: Promise.resolve(), prepared: new Array<Record<string, unknown>>(),
   /** Whether the pinned release lists the shared Userspace module (schema 6), and what then reached each owner. */
-  sharedPinned: false, compiled: new Map<string, WebAssembly.Module>(), admitted: new Array<unknown>(), started: new Array<{ readonly wasmUrl: string; readonly wasmModule?: WebAssembly.Module }>(),
+  sharedPinned: false, compiled: new Map<string, WebAssembly.Module>(), admitted: new Array<unknown>(), started: new Array<{ readonly wasmUrl: string; readonly wasmModule?: WebAssembly.Module; readonly licenseAdmission?: { readonly runtimeOrigin: string; readonly embedderOrigin: string; readonly nowSeconds: number; readonly token?: string } }>(),
 }));
 vi.mock("./license-admission.js", () => ({ admitLicense: (module: unknown) => { state.admitted.push(module); return Promise.resolve({ tier: "development" }); } }));
 vi.mock("./runtime/userspace-process.js", async () => {
@@ -22,7 +22,7 @@ vi.mock("./runtime/userspace-process.js", async () => {
 });
 vi.mock("./engine.generated.js", async importOriginal => {
   const pinned = await importOriginal<typeof EngineGenerated>();
-  const shared = { name: "oxidevm_userspace_shared.wasm", mode: "userspace", bytes: 8, sha256: "f".repeat(64) };
+  const shared = { name: "oxidevm_userspace_x86_64_shared.wasm", mode: "userspace", bytes: 8, sha256: "f".repeat(64) };
   return { ...pinned, engineRelease: { ...pinned.engineRelease, get artifacts() {
     // The real pin may or may not list the shared module; each test decides for itself.
     const others = pinned.engineRelease.artifacts.filter(artifact => artifact.name !== shared.name);
@@ -127,9 +127,9 @@ it("reports the image's progress after the engine's while both download at once"
 });
 
 it.each([
-  ["the shared build when the context is isolated and the release has it", true, true, "oxidevm_userspace_shared.wasm"],
-  ["the ordinary build when the context is not isolated", false, true, "oxidevm_userspace.wasm"],
-  ["the ordinary build when the release has no shared build", true, false, "oxidevm_userspace.wasm"],
+  ["the shared build when the context is isolated and the release has it", true, true, "oxidevm_userspace_x86_64_shared.wasm"],
+  ["the ordinary build when the context is not isolated", false, true, "oxidevm_userspace_x86_64.wasm"],
+  ["the ordinary build when the release has no shared build", true, false, "oxidevm_userspace_x86_64.wasm"],
 ] as const)("compiles, admits and hands the Userspace worker %s", async (_case, isolated, pinned, name) => {
   vi.stubGlobal("crossOriginIsolated", isolated); state.sharedPinned = pinned;
   const served = await servedImage();
@@ -137,8 +137,18 @@ it.each([
   const module = state.compiled.get(name);
   expect([...state.compiled.keys()]).toEqual([name]);
   expect(module).toBeInstanceOf(WebAssembly.Module);
-  expect(state.admitted).toEqual([module]);
+  expect(state.admitted).toEqual([]);
   expect(state.started).toHaveLength(1);
   expect(state.started[0]?.wasmUrl).toBe(`blob:${name}`);
   expect(state.started[0]?.wasmModule).toBe(module);
+  expect(state.started[0]?.licenseAdmission).toMatchObject({ runtimeOrigin: "https://app.example.test", embedderOrigin: "https://app.example.test" });
+});
+
+it("reuses one oxidevm-storage worker across retained-start inspection and VM initialization on durable workspaces", async () => {
+  const served = await servedImage();
+  await expect(createVM({ mode: "userspace", workspaceId: "site-reuse", restorePoint: "none", image: served.image, commandInterceptors: "off" })).rejects.toMatchObject({ message: STOP });
+  const storageWorkers = ScriptedWorker.instances.filter(worker => worker.options.name === "oxidevm-storage" || worker.options.name === "oxidevm-start-image-inspection");
+  expect(storageWorkers).toHaveLength(1);
+  expect(storageWorkers[0]?.options.name).toBe("oxidevm-storage");
+  expect(storageWorkers[0]?.operations.slice(0, 2)).toEqual(["inspect-start-image", "initialize"]);
 });

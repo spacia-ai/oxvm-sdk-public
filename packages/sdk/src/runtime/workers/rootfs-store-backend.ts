@@ -1,38 +1,90 @@
 import { VMError } from "../errors.js";
 import { availableStorageBytes, DISK_RESERVE_BYTES, refusedWrite } from "./browser-quota.js";
-import { decodeManagedGzip, managedBodyStream, readManagedBody } from "./managed-image-fetch.js";
+import { decodeManagedGzip, readManagedBody } from "./managed-image-fetch.js";
 import { tryWriteImmutableOpfsBody } from "./opfs-body.js";
 
 const PACKED_MANIFESTS = "manifests-gzip-v1";
 const MIN_PACKED_MANIFEST = 1024 ** 2;
 export const MAX_ROOTFS_MANIFEST_BYTES = 128 * 1024 ** 2;
+const UTF8_ENCODER = new TextEncoder();
+const HEX_BYTES = Array.from({ length: 256 }, (_, byte) => byte.toString(16).padStart(2, "0"));
 
 /** The origin's disk reserve, which gives its space back once when an image write is refused. */
 export interface RootfsSpaceReserve { release(): boolean }
-export type Scope = "root" | "blobs" | "manifests" | "workspace-bases" | "pins" | "packs" | "pack-layouts" | "transports" | "installations";
+export type Scope = "root" | "blobs" | "manifests" | "workspace-bases" | "pins" | "packs" | "pack-layouts" | "transports" | "installations" | "oxrf-cache-v1";
 type OpfsScope = Scope | typeof PACKED_MANIFESTS;
 export type Backend =
   | { readonly kind: "opfs"; readonly root: FileSystemDirectoryHandle; readonly reserve?: RootfsSpaceReserve }
   | { readonly kind: "indexeddb"; readonly database: Promise<IDBDatabase> };
-/** An activated workspace base and its checkpoint pins share the fetched signed bytes. */
-export async function activate(backend: Backend, url: URL, digest: string, rootTreeSha256: string, encoded: Uint8Array<ArrayBuffer>): Promise<void> {
+
+function sameBytes(left: Uint8Array | undefined, right: Uint8Array): boolean {
+  if (left === undefined || left.byteLength !== right.byteLength) return false;
+  for (let i = 0; i < right.byteLength; i += 1) {
+    if (left[i] !== right[i]) return false;
+  }
+  return true;
+}
+
+/** Lightweight existence check for a cached manifest (raw or gzip-packed) without reading or gunzipping it. */
+export async function manifestExists(backend: Backend, digest: string): Promise<boolean> {
   const file = `${digest}.json`;
-  const encoder = new TextEncoder();
-  const marker = encoder.encode(JSON.stringify({ file, manifestUrl: url.href }));
-  const base = encoder.encode(url.href);
-  const saved = await read(backend, "manifests", file, encoded.length);
-  const reusable = saved !== undefined && saved.length === encoded.length && encoded.every((byte, i) => byte === saved[i]);
+  if (backend.kind === "indexeddb") {
+    return (await read(backend, "manifests", file, MAX_ROOTFS_MANIFEST_BYTES)) !== undefined;
+  }
+  const hasIn = async (scope: OpfsScope): Promise<boolean> => {
+    try {
+      const directory = await opfsDirectory(backend.root, scope, false);
+      await directory.getFileHandle(file);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const [raw, packed] = await Promise.all([hasIn("manifests"), hasIn(PACKED_MANIFESTS)]);
+  return raw || packed;
+}
+
+/** An activated workspace base and its checkpoint pins share the fetched signed bytes. */
+export async function activate(
+  backend: Backend,
+  url: URL,
+  digest: string,
+  rootTreeSha256: string,
+  encoded?: Uint8Array<ArrayBuffer>,
+  alreadyStored = false,
+  deferManifestPack = false,
+): Promise<void> {
+  const file = `${digest}.json`;
+  const marker = UTF8_ENCODER.encode(JSON.stringify({ file, manifestUrl: url.href }));
+  const base = UTF8_ENCODER.encode(url.href);
+  if (alreadyStored || encoded === undefined) {
+    const [existingMarker, existingBase] = await Promise.all([
+      read(backend, "root", "active.json", 65_536),
+      read(backend, "workspace-bases", file, 65_536),
+    ]);
+    if (sameBytes(existingMarker, marker) && sameBytes(existingBase, base)) {
+      if (alreadyStored || await manifestExists(backend, digest)) return;
+    }
+  }
+  let reusable = alreadyStored;
+  if (!reusable && encoded !== undefined) {
+    const saved = await read(backend, "manifests", file, encoded.length);
+    reusable = sameBytes(saved, encoded);
+  }
   if (backend.kind === "indexeddb") {
     const database = await backend.database;
     await idbWrite(database, (store) => {
-      if (!reusable) store.put(encoded, key("manifests", file));
+      if (!reusable && encoded !== undefined) store.put(encoded, key("manifests", file));
       store.put(base, key("workspace-bases", file));
       store.put(marker, key("root", "active.json"));
     });
     return;
   }
-  await write(backend, "root", "intent.json", encoder.encode(JSON.stringify({ file, rootTreeSha256 })));
-  if (!reusable) await write(backend, "manifests", file, encoded);
+  await write(backend, "root", "intent.json", UTF8_ENCODER.encode(JSON.stringify({ file, rootTreeSha256 })));
+  if (!reusable && encoded !== undefined) {
+    if (deferManifestPack) await writeUnpacked(backend, "manifests", file, encoded);
+    else await write(backend, "manifests", file, encoded);
+  }
   await write(backend, "workspace-bases", file, base);
   await write(backend, "root", "active.json", marker);
   await remove(backend, "root", "intent.json");
@@ -149,10 +201,24 @@ function idbRead(database: IDBDatabase, name: string): Promise<Uint8Array<ArrayB
 }
 
 export async function write(backend: Backend, scope: Scope, name: string, bytes: Uint8Array<ArrayBuffer>, mayBorrowReserve?: () => boolean): Promise<void> {
-  const reserve = backend.kind === "opfs" ? backend.reserve : undefined;
   const packed = backend.kind === "opfs" && scope === "manifests"
     ? await packManifest(backend.root, name, bytes) : undefined;
-  const body = packed ?? bytes;
+  await writeBody(backend, scope, packed === undefined ? scope : PACKED_MANIFESTS, name, packed ?? bytes, mayBorrowReserve);
+}
+
+async function writeUnpacked(backend: Backend, scope: Scope, name: string, bytes: Uint8Array<ArrayBuffer>, mayBorrowReserve?: () => boolean): Promise<void> {
+  await writeBody(backend, scope, scope, name, bytes, mayBorrowReserve);
+}
+
+async function writeBody(
+  backend: Backend,
+  logicalScope: Scope,
+  opfsScope: OpfsScope,
+  name: string,
+  body: Uint8Array<ArrayBuffer>,
+  mayBorrowReserve?: () => boolean,
+): Promise<void> {
+  const reserve = backend.kind === "opfs" ? backend.reserve : undefined;
   const available = reserve === undefined && mayBorrowReserve === undefined ? undefined : await availableStorageBytes();
   if (available !== undefined) {
     // A pack's allocation can exceed the logical file that triggered a demand read.
@@ -163,11 +229,11 @@ export async function write(backend: Backend, scope: Scope, name: string, bytes:
   }
   if (backend.kind === "indexeddb") {
     const database = await backend.database;
-    await idbWrite(database, (store) => { store.put(bytes, key(scope, name)); });
+    await idbWrite(database, (store) => { store.put(body, key(logicalScope, name)); });
     return;
   }
-  const directory = await opfsDirectory(backend.root, packed === undefined ? scope : PACKED_MANIFESTS, true);
-  const immutable = scope === "blobs" || scope === "packs";
+  const directory = await opfsDirectory(backend.root, opfsScope, true);
+  const immutable = logicalScope === "blobs" || logicalScope === "packs";
   const persist = () => writeFile(directory, name, body, immutable);
   const commit = async () => {
     try { await persist(); }
@@ -179,7 +245,28 @@ export async function write(backend: Backend, scope: Scope, name: string, bytes:
   };
   const locks = immutable && typeof navigator === "object" ? navigator.locks : undefined;
   if (locks === undefined) await commit();
-  else await locks.request(`oxidevm-rootfs-body:${scope}:${name}`, { mode: "exclusive" }, commit);
+  else await locks.request(`oxidevm-rootfs-body:${logicalScope}:${name}`, { mode: "exclusive" }, commit);
+}
+
+/** Compacts a deferred raw OPFS manifest into `manifests-gzip-v1/` and removes the raw copy once committed. */
+export async function compactRawManifest(
+  backend: Backend,
+  name: string,
+  bytes: Uint8Array<ArrayBuffer>,
+): Promise<void> {
+  if (backend.kind !== "opfs") return;
+  const packed = await compressManifestBytes(name, bytes);
+  if (packed === undefined) return;
+  let rawDirectory: FileSystemDirectoryHandle;
+  try {
+    rawDirectory = await opfsDirectory(backend.root, "manifests", false);
+    await rawDirectory.getFileHandle(name);
+  } catch {
+    return;
+  }
+  const packedDirectory = await opfsDirectory(backend.root, PACKED_MANIFESTS, true);
+  await writeFile(packedDirectory, name, packed, false);
+  await rawDirectory.removeEntry(name).catch(() => undefined);
 }
 
 async function packManifest(root: FileSystemDirectoryHandle, name: string,
@@ -194,10 +281,26 @@ async function packManifest(root: FileSystemDirectoryHandle, name: string,
   } catch (error) {
     if (!(error instanceof DOMException) || error.name !== "NotFoundError") throw error;
   }
+  return compressManifestBytes(name, bytes);
+}
+
+async function compressManifestBytes(
+  name: string,
+  bytes: Uint8Array<ArrayBuffer>,
+): Promise<Uint8Array<ArrayBuffer> | undefined> {
+  if (bytes.length < MIN_PACKED_MANIFEST || bytes.length > MAX_ROOTFS_MANIFEST_BYTES
+    || !/^[a-f0-9]{64}\.json$/u.test(name)
+    || typeof CompressionStream !== "function") return undefined;
   let encoded: Uint8Array<ArrayBuffer>;
   try {
+    const input = new ReadableStream<Uint8Array<ArrayBuffer>>({
+      start(controller) {
+        controller.enqueue(bytes);
+        controller.close();
+      },
+    });
     encoded = await readManagedBody(
-      managedBodyStream(bytes).pipeThrough(new CompressionStream("gzip")), bytes.length - 5,
+      input.pipeThrough(new CompressionStream("gzip")), bytes.length - 5,
     );
   } catch {
     return undefined;
@@ -268,5 +371,7 @@ function idbWrite(database: IDBDatabase, start: (store: IDBObjectStore) => void)
 
 export async function sha256(bytes: Uint8Array<ArrayBuffer>): Promise<string> {
   const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
-  return [...digest].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+  let out = "";
+  for (let i = 0; i < digest.length; i += 1) out += HEX_BYTES[digest[i] ?? 0] ?? "00";
+  return out;
 }

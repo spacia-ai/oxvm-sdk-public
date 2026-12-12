@@ -1,8 +1,8 @@
 import { readdir, readFile, rm, writeFile, stat } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { dirname, join, posix, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import ts from "typescript";
-import { transform } from "esbuild";
+import { build, transform, type Plugin as EsbuildPlugin } from "esbuild";
 import { minifyJavaScript } from "./production-javascript.ts";
 import { isEntryPoint } from "./entry-point.ts";
 
@@ -50,10 +50,75 @@ export async function minifyDistribution(directory: string): Promise<number> {
   return count;
 }
 
+function rewriteRelativeImportMetaUrls(outputDirectory: string): EsbuildPlugin {
+  const urlPattern = /new\s+URL\(\s*(["'])(\.\.?\/[^"']+)\1\s*,\s*import\.meta\.url\s*\)/gu;
+  return {
+    name: "oxidevm-rewrite-worker-urls",
+    setup(pluginBuild) {
+      pluginBuild.onLoad({ filter: /\.js$/ }, async args => {
+        const contents = await readFile(args.path, "utf8");
+        const sourceDir = dirname(args.path);
+        if (sourceDir === outputDirectory || !contents.includes("import.meta.url")) {
+          return { contents, loader: "js" };
+        }
+        const rewritten = contents.replace(urlPattern, (_match, quote: string, specifier: string) => {
+          const absoluteTarget = resolve(sourceDir, specifier);
+          const rel = relative(outputDirectory, absoluteTarget).split(sep).join(posix.sep);
+          const normalized = rel.startsWith(".") ? rel : `./${rel}`;
+          return `new URL(${quote}${normalized}${quote}, import.meta.url)`;
+        });
+        return { contents: rewritten, loader: "js" };
+      });
+    },
+  };
+}
+
+/**
+ * Bundles standalone browser worker entrypoints under `runtime/workers/*.worker.js` into single
+ * self-contained ESM modules so non-Vite consumers and browser harnesses avoid loading hundreds
+ * of unbundled ESM worker modules over HTTP/1.1 during VM startup.
+ */
+export async function bundleWorkerEntrypoints(directory: string): Promise<number> {
+  const workersDir = join(directory, "runtime/workers");
+  let entries;
+  try {
+    entries = await readdir(workersDir, { withFileTypes: true });
+  } catch (error: unknown) {
+    if (error instanceof Error && "code" in error && error.code === "ENOENT") return 0;
+    throw error;
+  }
+  const workerFiles = entries
+    .filter(entry => entry.isFile() && entry.name.endsWith(".worker.js"))
+    .map(entry => join(workersDir, entry.name))
+    .sort();
+  if (workerFiles.length === 0) return 0;
+  const outputs = await Promise.all(workerFiles.map(async entryPath => {
+    const result = await build({
+      entryPoints: [entryPath],
+      bundle: true,
+      format: "esm",
+      platform: "browser",
+      target: "es2024",
+      minify: true,
+      keepNames: true,
+      sourcemap: false,
+      legalComments: "eof",
+      write: false,
+      plugins: [rewriteRelativeImportMetaUrls(workersDir)],
+    });
+    const output = result.outputFiles[0];
+    if (output === undefined) throw new Error(`esbuild produced no output for ${entryPath}`);
+    return [entryPath, output.text] as const;
+  }));
+  await Promise.all(outputs.map(([entryPath, text]) => writeFile(entryPath, text)));
+  return outputs.length;
+}
+
 if (isEntryPoint(import.meta.url)) {
   const directory = process.argv[2];
   if (directory === undefined || process.argv.length !== 3) throw new Error("usage: node scripts/minify-distribution.ts <package dist directory>");
   const path = resolve(import.meta.dirname, "..", directory);
   await minifyGuestPrograms(path);
-  console.log(`Minified ${String(await minifyDistribution(path))} JavaScript modules; source maps removed.`);
+  const bundled = await bundleWorkerEntrypoints(path);
+  console.log(`Minified ${String(await minifyDistribution(path))} JavaScript modules (${String(bundled)} bundled workers); source maps removed.`);
 }

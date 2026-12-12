@@ -1,3 +1,4 @@
+import type { FileOpenModes } from "./node-file-operations.js";
 import { VMError, deserializeError, serializeUnknownError } from "../../errors.js";
 import type { ListenableSignal } from "../../process-signals.js";
 import { ASSISTANCE_LIMITS, decodeAssistanceOperation, encodeAssistanceRequest, isAssistanceSupervisoryOperation, type AssistanceIdentity, type AssistanceOperation, type AssistanceRequest } from "../../protocol/assistance.js";
@@ -6,6 +7,7 @@ import { decodeAssistanceEvent, type AssistanceEvent } from "../../protocol/assi
 import { assistanceReplyCapacity, decodeAssistanceReply, matchAssistanceReply, type AssistanceResult } from "../../protocol/assistance-reply.js";
 import { closeMailbox, publishRequest, waitForReply } from "./mailbox.js";
 import { unavailableNodeApi } from "./node-capability.js";
+import type { NodeUnixSockets } from "./node-unix-sockets.js";
 import { decodeForkReplyBytes, encodeForkRequest, type ForkReply, type ForkRequest } from "../../protocol/assistance-fork.js";
 import type { ChildSignal, ExitSignal, ForkTermination } from "../../protocol/assistance-broker.js";
 import type { LinuxSignal } from "../../process-signals.js";
@@ -412,6 +414,7 @@ export type ProcessRuntimeIO = Pick<ProcessIO,
   "setInput" | "setChildEvents" | "setSignals" | "forkSync" | "forkInput" |
   "forkOutputAck" | "setForkEvents" | "fail" | "terminate" | "halt" | "setExceptionHandler" | "applicationException"
 > & {
+  readonly unixSockets?: NodeUnixSockets;
   /** A signal without a listener ends the process. The assisted runtime only delivers SIGHUP, SIGINT and SIGTERM. */
   signalExit(signal: number): void;
   /** Native Node only: a listener for `signal` came or its last one went (bridge 16), or is refused (bridge 15). */
@@ -419,7 +422,9 @@ export type ProcessRuntimeIO = Pick<ProcessIO,
   ready(readRequested: Promise<undefined>, closed: AbortSignal): void;
   networkInterfaces?(): NetworkInterfaces;
   signalProcess?(pid: number, signal: number): void;
-  readonly copyOpenMode?: 10;
+  readonly openModes?: FileOpenModes;
+  /** Available only when the engine can create a new Linux session before exec. */
+  spawnDetachedSync?(input: Extract<AssistanceOperation, { kind: "spawn" }>, stdio: NonNullable<NativeChildSpec["stdio"]>): AssistanceResult;
   spawnSync?(input: Extract<AssistanceOperation, { kind: "spawn" }>, stdio: NonNullable<NativeChildSpec["stdio"]>): AssistanceResult;
   captureSync?(input: Extract<AssistanceOperation, { kind: "spawn" }>, bytes: Uint8Array, maxBuffer: number, options?: { readonly runtime: "bun"; readonly path?: string }): CapturedProcess;
   output(stream: "stdout" | "stderr", bytes: Uint8Array): Promise<void> | void;

@@ -14,7 +14,7 @@ import { commonJSNames, commonJSSource, commonJSValues } from "./commonjs-namesp
 import { importAttributes, validateImportAttributes } from "./import-attributes.ts";
 import { createNodeUrl } from "./node-url.ts";
 import { typelessPackageWarning } from "./module-detection.ts";
-import { moduleLocation, type LocalModuleFiles, type ModuleFormat, type ModuleSource } from "./module-files.ts";
+import { moduleLocation, moduleURL, readDataModule, type LocalModuleFiles, type ModuleFormat, type ModuleSource } from "./module-files.ts";
 import { realmEvaluator } from "./node-vm.ts";
 import { installModuleApi } from "./node-module-api.ts";
 import { createModuleHooks } from "./node-module-hooks.ts";
@@ -71,24 +71,49 @@ export function createLocalModuleLoader(
   const { onNextMemoryException, realExports, process: owner, readSource, hooksRealm, transforms } = options;
   /** Each lowered module's cache key; a module without one is lowered as before. */
   const transformKeys = new WeakMap<ModuleRecord, string>();
-  const builtins: Record<string, object> = { ...builtinValues };
+  // Preserve own lazy getter descriptors from `builtinValues` so unused built-ins never materialize at startup.
+  const builtins: Record<string, object> = Object.defineProperties({}, Object.getOwnPropertyDescriptors(builtinValues));
   const modules = new Map<string, ModuleRecord>();
+  let mainIdentity: string | undefined;
   /** Identities with a query or fragment that `resolve` answered with: SystemJS hands them back to be resolved again. */
   const issued = new Set<string>();
   const currentDirectory = typeof cwd === "string" ? () => cwd : cwd;
   const urls = createNodeUrl(currentDirectory);
+  const href = (identity: string): string => moduleURL(identity, file => urls.pathToFileURL(file).href);
   const sources = hooksRealm?.sources ?? new ExecutableSources(path => files.read(path).source, currentDirectory);
   const functionSources = hooksRealm?.functionSources ?? new FunctionSources();
   const registry = hooksRealm?.registry ?? new RegisteredHooks();
-  const environment: Record<string, unknown> = {};
-  // Fixed, bundled SystemJS artifact. Production callers live only in the
-  // isolated process worker; neither the IDE nor control worker evaluates code.
-  const bootstrap = new Evaluator("self", "global", systemSource);
-  Reflect.apply(bootstrap, undefined, [environment, environment]);
-  const system = record(environment["System"], "SystemJS runtime");
-  const register = callable(system["register"], "register");
-  const getRegister = callable(system["getRegister"], "getRegister");
-  const importModule = callable(system["import"], "import");
+  interface SystemRuntime {
+    readonly system: Readonly<Record<string, unknown>>;
+    readonly register: (...args: unknown[]) => unknown;
+    readonly getRegister: () => unknown;
+    readonly importModule: (...args: unknown[]) => unknown;
+  }
+  let systemRuntime: SystemRuntime | undefined;
+  function ensureSystem(): SystemRuntime {
+    if (systemRuntime !== undefined) return systemRuntime;
+    const environment: Record<string, unknown> = {};
+    // Fixed, bundled SystemJS artifact. Production callers live only in the
+    // isolated process worker; neither the IDE nor control worker evaluates code.
+    const bootstrap = new Evaluator("self", "global", systemSource);
+    Reflect.apply(bootstrap, undefined, [environment, environment]);
+    const system = record(environment["System"], "SystemJS runtime");
+    const register = callable(system["register"], "register");
+    const getRegister = callable(system["getRegister"], "getRegister");
+    const importModule = callable(system["import"], "import");
+    // SystemJS asks again for what `prepare` resolved: the answer is the prepared record, so a resolve hook runs once.
+    Object.defineProperty(system, "resolve", { value: (specifier: unknown, parent?: string) => {
+      if (typeof specifier === "string") {
+        if (parent === undefined && modules.has(specifier)) return specifier;
+        const dependency = parent === undefined ? undefined : modules.get(parent)?.dependencies.get(specifier);
+        if (dependency !== undefined) return dependency.path;
+      }
+      return resolve(specifier, parent, "import");
+    } });
+    Object.defineProperty(system, "instantiate", { value: instantiate });
+    systemRuntime = { system, register, getRegister, importModule };
+    return systemRuntime;
+  }
 
   function resolve(value: unknown, parent = `${currentDirectory().replace(/\/$/u, "")}/entry.cjs`, kind: "require" | "import" = "require"): string {
     const specifier = string(value, "module specifier");
@@ -96,8 +121,18 @@ export function createLocalModuleLoader(
     // NUL separates an identity's file from its query; a program's own specifier never carries one.
     if (specifier.includes("\0")) throw Object.assign(new TypeError("A module specifier must be a string without null bytes"), { code: "ERR_INVALID_ARG_VALUE" });
     parent = moduleLocation(parent).path;
+    if (kind === "import" && specifier.startsWith("data:")) {
+      readDataModule(specifier);
+      return specifier;
+    }
     const builtin = specifier.startsWith("node:") ? specifier.slice(5) : specifier;
     if (Object.hasOwn(builtins, builtin)) return `node:${builtin}`;
+    if (kind === "import" && parent.startsWith("data:") && !isNodeBuiltin(specifier) && !specifier.startsWith("file:")) {
+      if (specifier.startsWith("node:")) throw Object.assign(new Error(`No such built-in module: ${specifier}`), { code: "ERR_UNKNOWN_BUILTIN_MODULE" });
+      const absolute = URL.parse(specifier);
+      if (absolute !== null) throw Object.assign(new Error(`Only URLs with a scheme in: file and data are supported by the default ESM loader. Received protocol '${absolute.protocol}'`), { code: "ERR_UNSUPPORTED_ESM_URL_SCHEME" });
+      throw Object.assign(new TypeError(`Failed to resolve module specifier "${specifier}" from "${parent}": Invalid relative URL or base scheme is not hierarchical.`), { code: "ERR_UNSUPPORTED_RESOLVE_REQUEST" });
+    }
     if (specifier.startsWith("node:") || isNodeBuiltin(specifier)) throw unsupportedBuiltin(specifier, parent);
     if (files.dependencies === undefined && !(specifier.startsWith("/") || specifier.startsWith("./") || specifier.startsWith("../") || (kind === "import" && specifier.startsWith("file:")))) {
       throw unsupported(specifier, "installed-package and builtin resolution is not available", parent);
@@ -160,7 +195,7 @@ export function createLocalModuleLoader(
     const identity = hooks.resolve(specifier, parent, "import");
     if (identity.startsWith("node:")) return builtins[identity.slice(5)];
     const file = moduleLocation(identity).path;
-    return files.read(file, "import").format === "module" ? requireModule(identity, parent) : commonjs.require(file, parent ?? file);
+    return file.startsWith("data:") || files.read(file, "import").format === "module" ? requireModule(identity, parent) : commonjs.require(file, parent ?? file);
   }
   const lookup: unknown = Reflect.get(files, "lookup");
   const modulePaths = createModulePaths({
@@ -175,7 +210,7 @@ export function createLocalModuleLoader(
     if (parent?.endsWith("/__oxidevm_resolve__.cjs") === true) return resolve(request, parent);
     return hooks.resolve(request, parent, "require");
   }, admit, (sourceText, path, module, require) => {
-    const script = lowerScriptImports(sourceText, path, files, code => lowerEvaluatedSource(compiler, code, path));
+    let script = lowerScriptImports(sourceText, path, files, code => lowerEvaluatedSource(compiler, code, path));
     sources.registerApplication(path, sourceText);
     if (script.memoryException) onNextMemoryException?.(path);
     const compile = (body: string) => new Evaluator("exports", "require", "module", "__filename", "__dirname", script.importName, body);
@@ -187,6 +222,7 @@ export function createLocalModuleLoader(
         original = true;
       } catch (error) {
         if (prototypeOf(error) !== syntaxErrorPrototype) throw error;
+        if (script.bypassed) script = lowerScriptImports(sourceText, path, files, code => lowerEvaluatedSource(compiler, code, path), true);
       }
     }
     const body = original ? sources.emitScript(script.code, path, "commonjs")
@@ -227,8 +263,36 @@ export function createLocalModuleLoader(
   }
 
   function requireOwn(path: string): unknown {
+    if (path === mainIdentity) return commonjs.importMain(path);
     ownRequire = path;
     try { return commonjs.require(path, path); } finally { ownRequire = undefined; }
+  }
+
+  function moduleMeta(identity: string) {
+    const { path } = moduleLocation(identity);
+    if (path.startsWith("node:")) return { url: path };
+    const data = path.startsWith("data:");
+    const meta = {
+      ...(data ? {} : { dirname: path.slice(0, path.lastIndexOf("/")) || "/", filename: path }),
+      main: identity === mainIdentity,
+      resolve(specifier: unknown) {
+        const name = String(specifier);
+        const unhookedData = data && !hooks.active && !loading.active;
+        const absolute = unhookedData ? URL.parse(name) : null;
+        if (absolute !== null && absolute.protocol !== "file:") return absolute.href;
+        if (unhookedData && isNodeBuiltin(name)) return `node:${name}`;
+        try { return href(loading.metaResolve(name, path)); }
+        catch (error) {
+          // Node returns the file URL even when the file does not exist or names a directory.
+          if (absolute?.protocol === "file:" && error instanceof Error && "code" in error &&
+            (error.code === "ERR_MODULE_NOT_FOUND" || error.code === "ERR_UNSUPPORTED_DIR_IMPORT")) return absolute.href;
+          throw error;
+        }
+      },
+      url: href(identity),
+    };
+    Object.setPrototypeOf(meta, null);
+    return meta;
   }
 
   /** Makes a module's record and those of its imports. Each question to the hooks is a step: `require` answers it
@@ -288,7 +352,7 @@ export function createLocalModuleLoader(
     return replaced.get(root) ?? root;
   }
 
-  async function importLocal(specifier: unknown, parent?: string, options?: unknown): Promise<Record<string, unknown>> {
+  async function importLocal(specifier: unknown, parent?: string, options?: unknown, isMain = false): Promise<Record<string, unknown>> {
     if (typeof specifier === "symbol") throw new TypeError("Cannot convert a Symbol value to a string");
     const request = String(specifier);
     const attributes = importAttributes(options);
@@ -296,6 +360,7 @@ export function createLocalModuleLoader(
     const waiting = loading.waiting();
     if (waiting !== undefined) await waiting;
     const awaited = loading.active, path = awaited ? await loading.resolve(request, parent, attributes) : hooks.resolve(request, parent, "import");
+    if (isMain && !modules.has(path)) mainIdentity = path;
     const created: string[] = [];
     let module: ModuleRecord;
     if (awaited) module = await prepareAwaited(path, attributes);
@@ -316,25 +381,18 @@ export function createLocalModuleLoader(
     visit(module);
     linkModuleGraph(graph, (dependency, name, importer) => dependency.path.startsWith("node:") &&
       realExports?.[dependency.path.slice(5)]?.includes(name) === true ? unsupportedExport(dependency.path, name, importer.path) : undefined);
+    const { system, importModule } = ensureSystem();
     await Reflect.apply(importModule, system, [path]);
     return record(module.namespace, "module namespace");
   }
 
-  // SystemJS asks again for what `prepare` resolved: the answer is the prepared record, so a resolve hook runs once.
-  Object.defineProperty(system, "resolve", { value: (specifier: unknown, parent?: string) => {
-    if (typeof specifier === "string") {
-      if (parent === undefined && modules.has(specifier)) return specifier;
-      const dependency = parent === undefined ? undefined : modules.get(parent)?.dependencies.get(specifier);
-      if (dependency !== undefined) return dependency.path;
-    }
-    return resolve(specifier, parent, "import");
-  } });
   /** A module's compiled registration and its body, made once: SystemJS and the synchronous evaluator share them. */
   const declarations = new WeakMap<ModuleRecord, { readonly dependencies: string[]; readonly setters: unknown; readonly execute: () => unknown }>();
   function declaration(module: ModuleRecord) {
     const known = declarations.get(module);
     if (known !== undefined) return known;
-    const { path, suffix } = moduleLocation(module.path);
+    const { system, register, getRegister } = ensureSystem();
+    const { path } = moduleLocation(module.path);
     const lowerParts = (definition: ModuleRecord["definition"]) => ({
       registration: transformSource(compiler, definition.code, "module", path, definition.map),
       implementation: transformSource(compiler, definition.implementation.code, "commonjs", path, definition.implementation.map),
@@ -372,11 +430,7 @@ export function createLocalModuleLoader(
     const execute = instantiateModule(module, (runtime: unknown) => registeredFactory({
       ...record(runtime, "module runtime"),
       dynamicImport: (specifier: unknown, options?: unknown) => importLocal(specifier, path, options),
-      meta: path.startsWith("node:") ? { url: path } : {
-        url: urls.pathToFileURL(path).href + suffix, filename: path, dirname: path.slice(0, path.lastIndexOf("/")) || "/",
-        // Node answers at once with a URL; SystemJS's own `meta.resolve` returns a promise of a path.
-        resolve: (specifier: unknown) => { const found = loading.metaResolve(String(specifier), path); if (found.startsWith("node:")) return found; const location = moduleLocation(found); return urls.pathToFileURL(location.path).href + location.suffix; },
-      },
+      meta: moduleMeta(module.path),
     }, implementationFactory));
     const made = { dependencies, setters: declared["setters"], execute };
     declarations.set(module, made);
@@ -415,7 +469,6 @@ export function createLocalModuleLoader(
       return { setters: declared.setters, execute: () => runBody(module) };
     }, undefined];
   };
-  Object.defineProperty(system, "instantiate", { value: instantiate });
 
   /** Node 24's `require()` of an ES module: the graph links and runs synchronously, in dependency order. A graph
    * with an unevaluated top-level `await`, or a module this same evaluation has not finished, is refused with
@@ -470,8 +523,13 @@ export function createLocalModuleLoader(
     requireHooks,
     preload: commonjs.preload,
     import: importLocal,
-    evaluateScript(source: string, install: (name: string, value: unknown) => void): unknown {
-      const entry = commonjs.createEvalEntry();
+    async importPreloads(urls: readonly string[]): Promise<void> {
+      const parent = currentDirectory().replace(/\/?$/u, "/");
+      for (const url of urls) await importLocal(url, parent);
+    },
+    importMain: (path: string) => importLocal(urls.pathToFileURL(path).href, undefined, undefined, true),
+    evaluateScript(source: string, install: (name: string, value: unknown) => void, filename = "[worker eval]"): unknown {
+      const entry = commonjs.createEvalEntry(filename);
       for (const [name, value] of Object.entries(entry)) install(name, value);
       try {
         const script = lowerScriptImports(source, entry.__filename);
@@ -485,6 +543,43 @@ export function createLocalModuleLoader(
         if (error instanceof SyntaxError && typeof error.stack === "string" && !error.stack.includes(entry.__filename)) error.stack = `${entry.__filename}\n${error.stack}`;
         throw error;
       }
+    },
+    async evaluateModule(source: string, filename = "[eval1]"): Promise<Record<string, unknown>> {
+      const waiting = loading.waiting();
+      if (waiting !== undefined) await waiting;
+      const evalPath = `${currentDirectory().replace(/\/$/u, "")}/${filename}`;
+      sources.registerApplication(evalPath, source);
+      const marker = functionSources.register(source);
+      const root = createModuleRecord(evalPath, lowerModuleBindings(source, evalPath, marker), "module");
+      const created: string[] = [evalPath];
+      modules.set(evalPath, root);
+      try {
+        const awaited = loading.active;
+        for (const dependency of root.definition.dependencies) {
+          if (awaited) {
+            const target = await loading.resolve(dependency.source, evalPath, dependency.attributes);
+            root.dependencies.set(dependency.source, await prepareAwaited(target, dependency.attributes));
+          } else {
+            const target = hooks.resolve(dependency.source, evalPath, "import");
+            root.dependencies.set(dependency.source, prepare(target, created, dependency.attributes));
+          }
+        }
+      } catch (error) {
+        for (const added of created) modules.delete(added);
+        throw error;
+      }
+      const graph = new Set<ModuleRecord>();
+      const visit = (entry: ModuleRecord): void => {
+        if (graph.has(entry)) return;
+        graph.add(entry);
+        for (const dependency of entry.dependencies.values()) visit(dependency);
+      };
+      visit(root);
+      linkModuleGraph(graph, (dependency, name, importer) => dependency.path.startsWith("node:") &&
+        realExports?.[dependency.path.slice(5)]?.includes(name) === true ? unsupportedExport(dependency.path, name, importer.path) : undefined);
+      const { system, importModule } = ensureSystem();
+      await Reflect.apply(importModule, system, [evalPath]);
+      return record(root.namespace, "module namespace");
     },
   };
 }

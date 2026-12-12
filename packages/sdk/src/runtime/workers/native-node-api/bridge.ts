@@ -1,12 +1,14 @@
 import type { FileDescriptor, LinuxSyncFiles } from "../../../js-process-types.js";
 import { descriptor, protocol, Reader, viewBytes, writeBytes, type LinuxOperation } from "../../js-process/codec.js";
 import { files } from "../../js-process/file-operations.js";
+import { lateFailureError } from "../../js-process/late-failure.js";
 import { integer } from "../../decode.js";
 import { decodeNativeFrame, encodeNativeFrame, NATIVE_ASYNC_LIMIT, NATIVE_FRAME_VERSION, NATIVE_MAX_FRAME, type NativeFrame } from "./codec.js";
 import { nativeCallbackSlots, type NativeBridgeVersion } from "../../native-bridge-version.js";
 import { VMError } from "../../errors.js";
 import { NativeValues } from "./values.js";
-import { decodeNativeMetadata, encodeNativeString } from "./strings.js";
+import { decodeNativeMetadata } from "./strings.js";
+import { encodeLoadPath, encodeModuleLoad } from "./load.js";
 import { nativeMapSize, nativeSetSize } from "./collection-size.js";
 import { nativeOperationRunsNoJavaScript } from "./handover.js";
 
@@ -104,7 +106,18 @@ export class NativeBridge {
       try { handler(); } finally { this.#deliveringException = previous; }
     });
   }
-  load(path: string): unknown { return this.#call("load", () => [this.values.add({})], encodeNativeString(path, "utf8")); }
+  load(path: string, initialExports: object = {}): unknown {
+    return this.#call("load", () => [this.values.add(initialExports)], { path, bytes: encodeLoadPath(path) });
+  }
+  /** Open the admitted library at path. Only the N-API environment sees moduleFilename. */
+  loadModule(path: string, initialExports: object, moduleFilename: string | undefined): unknown {
+    if (this.#version < 19) {
+      if (moduleFilename === path) return this.load(path, initialExports);
+      throw lateFailureError("unavailable-builtin", "This helper cannot set a separate N-API module filename", "process.dlopen");
+    }
+    const { bytes, pathLength } = encodeModuleLoad(path, moduleFilename);
+    return this.#call("load", () => [this.values.add(initialExports), pathLength], { path, bytes });
+  }
   createEnvironment(channels: readonly number[]): number {
     return integer(this.#call("create-environment", () => {
       const arrayLike = { __proto__: null, length: channels.length };
@@ -236,7 +249,7 @@ export class NativeBridge {
       this.#turn = false; this.#compared = false;
     }
   }
-  #call(name: NativeInvocation, argumentsForScope: () => readonly bigint[], bytes = new Uint8Array()): unknown {
+  #call(name: NativeInvocation, argumentsForScope: () => readonly bigint[], load?: { path: string; bytes: Uint8Array }): unknown {
     if (this.#closed) protocol("Native process is retired");
     if (this.#failure !== undefined) throw this.#failure;
     // Pending application exceptions must still permit teardown and signal delivery.
@@ -246,11 +259,11 @@ export class NativeBridge {
     this.#watching?.abort();
     const scope = BigInt(sequence); this.values.createScope(scope);
     const pending: PendingInvocation = { operation: name, completion: undefined }; apply(invocationSet, this.#invocations, [sequence, pending]);
-    if (name === "load") apply(loadingSet, this.#loading, [scope, decodeNativeMetadata(bytes)]);
+    if (load !== undefined) apply(loadingSet, this.#loading, [scope, load.path]);
     try {
       let result: unknown;
       try {
-        const invocation = { kind: 1, sequence, scope, environment: 0n, operation: name, status: 0, args: this.values.withScope(scope, argumentsForScope), bytes };
+        const invocation = { kind: 1, sequence, scope, environment: 0n, operation: name, status: 0, args: this.values.withScope(scope, argumentsForScope), bytes: load?.bytes ?? new Uint8Array() };
         this.events.trace?.(invocation);
         this.#write(invocation);
         for (;;) {

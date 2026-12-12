@@ -78,7 +78,11 @@ export class UserspaceRootStorage {
       case "read-acceleration-knowledge":
       case "write-acceleration-knowledge":
       case "read-transform-cache":
-      case "write-transform-cache": return invalid("Operation does not belong to root storage");
+      case "write-transform-cache":
+      case "list-volumes":
+      case "open-volume":
+      case "read-volume-range":
+      case "commit-volume-batch": return invalid("Operation does not belong to root storage");
     }
   }
 

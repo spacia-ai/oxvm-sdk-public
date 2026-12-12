@@ -6,7 +6,7 @@ import { defineImage } from "../image.js";
 import type { RuntimeMode } from "../values.js";
 import { VMError } from "../runtime/errors.js";
 import { record } from "../runtime/decode.js";
-import { canonicalUserspaceRootfsBytes, decodeUserspaceRootfsManifest } from "../runtime/userspace-rootfs.js";
+import { ANDROID_ARM64_ROOTFS_SCHEMA, USERSPACE_ROOTFS_SCHEMA, canonicalUserspaceRootfsBytes, decodeUserspaceRootfsManifest } from "../runtime/userspace-rootfs.js";
 import { canonicalManagedImageBytes, decodeManagedImageManifest } from "../runtime/managed-image.js";
 import type { BuildImageOptions, ImageBuildResult, ImageRecipe } from "./contracts.js";
 import { atomicBundle } from "./atomic.js";
@@ -81,14 +81,15 @@ export async function buildDistribution(recipe: ImageRecipe, options: BuildImage
         notices: await writeArtifact(bundle, "evidence", reviewed.notices), correspondingSources, reproducibility };
       const previous = Object.fromEntries(Object.entries(record(decodeBundleJSON(new Uint8Array(await readFile(join(bundle, "manifest.json")))), "built manifest")).filter(([key])=>key!=="packs"));
       const { nativeUtilities, ...withoutNativeUtilities } = previous;
-      const source={...(recipe.mode === "userspace" ? withoutNativeUtilities : previous),provenance,...(recipe.mode==="userspace"?{schemaVersion:6}:{})};
+      const android = recipe.mode === "userspace" && recipe.cpuProfile === "android-arm64";
+      const source={...(recipe.mode === "userspace" ? withoutNativeUtilities : previous),provenance,...(recipe.mode==="userspace"?{schemaVersion:android ? ANDROID_ARM64_ROOTFS_SCHEMA : 6}:{})};
       const base = new URL(output.image.manifestUrl, "https://image.invalid");
-      const manifest=recipe.mode==="userspace"?{...source,schemaVersion:9,
+      const manifest=recipe.mode==="userspace"?{...source,schemaVersion:android ? ANDROID_ARM64_ROOTFS_SCHEMA : USERSPACE_ROOTFS_SCHEMA,
         ...(nativeUtilities === undefined ? {} : { nativeUtilities }),
         packs:await buildRootfsPacks(bundle,source,base,options.signal,{kind:"locality",first:recipe.packFirst ?? []})}:source;
       const canonical = recipe.mode === "userspace" ? canonicalUserspaceRootfsBytes(decodeUserspaceRootfsManifest(manifest, base))
         : canonicalManagedImageBytes(decodeManagedImageManifest(manifest, base));
-      const manifestBytes = `${JSON.stringify({ ...manifest, provenance: { ...provenance, signature: sign(null, canonical, signing.key).toString("base64url") } }, null, 2)}\n`;
+      const manifestBytes = `${JSON.stringify({ ...manifest, provenance: { ...provenance, signature: sign(null, canonical, signing.key).toString("base64url") } })}\n`;
       const digest = hash(manifestBytes);
       const image = defineImage({ mode: recipe.mode, manifestUrl: imageManifestURL(recipe.id, digest, options.publicBaseUrl), manifestSHA256: digest, trust: signing.trust });
       const lock = record(decodeBundleJSON(new Uint8Array(await readFile(join(bundle, "image.lock.json")))), "image lock");

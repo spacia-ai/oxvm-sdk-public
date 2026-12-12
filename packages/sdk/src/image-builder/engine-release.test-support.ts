@@ -12,17 +12,28 @@ const MODULES = [
 ] as const;
 /** The sixth module of a schema-6 release: the shared-memory build of the Userspace engine. */
 const SHARED_USERSPACE_MODULE = { name: "oxidevm_userspace_shared.wasm", mode: "userspace" } as const;
-type SyntheticModule = (typeof MODULES)[number] | typeof SHARED_USERSPACE_MODULE;
+/** The eight modules of a schema-7 release: single-ISA x86-64 and ARM64 Userspace builds. */
+const SCHEMA_7_MODULES = [
+  { name: "oxidevm_core.wasm", mode: "system" },
+  { name: "oxidevm_core_shared.wasm", mode: "system" },
+  { name: "oxidevm_netstack.wasm", mode: "system" },
+  { name: "oxidevm_tls.wasm", mode: "userspace" },
+  { name: "oxidevm_userspace_x86_64.wasm", mode: "userspace" },
+  { name: "oxidevm_userspace_x86_64_shared.wasm", mode: "userspace" },
+  { name: "oxidevm_userspace_arm64.wasm", mode: "userspace" },
+  { name: "oxidevm_userspace_arm64_shared.wasm", mode: "userspace" },
+] as const;
+type SyntheticModule = (typeof MODULES)[number] | typeof SHARED_USERSPACE_MODULE | (typeof SCHEMA_7_MODULES)[number];
 const NATIVE_UTILITIES = { identity: "oxidevm-rust-toybox", abi: 1, catalogSha256: "e".repeat(64) } as const;
 
 export interface SyntheticEngineRelease {
   /** SHA-256 of `releaseJson`, as the engine names a release. */
   readonly id: string;
   readonly manifest: {
-    readonly schemaVersion: 4 | 6;
+    readonly schemaVersion: 4 | 6 | 7;
     readonly engineSource: { readonly commit: string; readonly dirty: boolean; readonly nativeInputsSHA256: string };
     readonly identities: { readonly coreApi: number; readonly jitAbi: number; readonly userspaceApi: number; readonly netstackApi: number; readonly tlsApi: number };
-    /** Present in a schema-6 release only. */
+    /** Present in schema-6 and schema-7 releases only. */
     readonly nativeUtilities?: typeof NATIVE_UTILITIES;
     readonly artifacts: readonly { readonly name: SyntheticModule["name"]; readonly mode: SyntheticModule["mode"]; readonly bytes: number; readonly sha256: string }[];
   };
@@ -45,17 +56,20 @@ function standInModule(variant: number, index: number): Uint8Array {
 
 /**
  * A release laid out the way the engine's release builder writes one, with tiny valid stand-in modules: schema 4 with
- * five modules by default, or schema 6 with its native utility suite and the shared Userspace module. A different
- * `variant` changes every module and therefore the release ID.
+ * five modules by default, schema 6 with the shared Userspace module, or schema 7 with single-ISA Userspace modules.
+ * A different `variant` changes every module and therefore the release ID.
  */
-export function syntheticEngineRelease(variant = 0, identities: Identities = { coreApi: 16, jitAbi: 59, userspaceApi: 29, netstackApi: 2, tlsApi: 1 }, schemaVersion: 4 | 6 = 4): SyntheticEngineRelease {
-  const modules: readonly SyntheticModule[] = schemaVersion === 6 ? [...MODULES, SHARED_USERSPACE_MODULE] : MODULES;
+export function syntheticEngineRelease(variant = 0, identities: Identities = { coreApi: 16, jitAbi: 59, userspaceApi: 29, netstackApi: 2, tlsApi: 1 }, schemaVersion: 4 | 6 | 7 = 4): SyntheticEngineRelease {
+  const modules: readonly SyntheticModule[] =
+    schemaVersion === 7 ? SCHEMA_7_MODULES
+    : schemaVersion === 6 ? [...MODULES, SHARED_USERSPACE_MODULE]
+    : MODULES;
   const entries = modules.map(({ name, mode }, index) => ({ name, mode, bytes: standInModule(variant, index) }));
   const manifest = {
     schemaVersion,
     engineSource: { commit: "c".repeat(40), dirty: false, nativeInputsSHA256: "d".repeat(64) },
     identities: { coreApi: identities.coreApi, jitAbi: identities.jitAbi, userspaceApi: identities.userspaceApi, netstackApi: identities.netstackApi, tlsApi: identities.tlsApi },
-    ...(schemaVersion === 6 ? { nativeUtilities: NATIVE_UTILITIES } : {}),
+    ...(schemaVersion === 4 ? {} : { nativeUtilities: NATIVE_UTILITIES }),
     artifacts: entries.map(({ name, mode, bytes }) => ({ name, mode, bytes: bytes.length, sha256: sha256(bytes) })),
   };
   const releaseJson = new TextEncoder().encode(`${JSON.stringify(manifest, null, 2)}\n`);

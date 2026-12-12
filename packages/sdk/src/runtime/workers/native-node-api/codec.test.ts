@@ -6,7 +6,7 @@ import { JS_MAILBOX_BYTES } from "../../js-process/codec.js";
 it("carries a large native payload without increasing Linux mailbox transfer bounds", () => {
   const frame: NativeFrame = { kind: 3, sequence: 1, scope: 1n, environment: 0n, operation: "napi_create_string_utf8", status: 0, args: [], bytes: new Uint8Array(JS_MAILBOX_BYTES + 1).fill(120) };
   const encoded = encodeNativeFrame(frame);
-  expect(new DataView(encoded.buffer).getUint32(8, true)).toBe(18);
+  expect(new DataView(encoded.buffer).getUint32(8, true)).toBe(19);
   // A process whose host helper speaks bridge 15 (no `bridge` row in its profile) writes and reads version 15 frames.
   const fifteen = encodeNativeFrame(frame, 15);
   expect(new DataView(fifteen.buffer).getUint32(8, true)).toBe(15);
@@ -17,11 +17,32 @@ it("carries a large native payload without increasing Linux mailbox transfer bou
   expect(fields).toEqual(expected);
   expect(payload.byteLength).toBe(expectedPayload.byteLength);
   expect(payload.every((byte, index) => byte === expectedPayload[index])).toBe(true);
-  for (const version of [12, 13, 14, 15, 16, 17, 19]) {
+  for (const version of [12, 13, 14, 15, 16, 17, 18, 20]) {
     const wrongVersion = encoded.slice(4); new DataView(wrongVersion.buffer).setUint32(4, version, true);
     expect(() => decodeNativeFrame(wrongVersion)).toThrow(/version/u);
   }
   expect(() => encodeNativeFrame({ ...frame, bytes: new Uint8Array(NATIVE_MAX_FRAME) })).toThrow(/exceeds/u);
+});
+
+it("checks the bridge 19 load boundary when it writes or reads a frame", () => {
+  const frame: NativeFrame = { kind: 1, sequence: 1, scope: 1n, environment: 0n, operation: "load", status: 0, args: [1n, 2n], bytes: Uint8Array.of(47, 97, 47, 98) };
+  const encoded = encodeNativeFrame(frame, 19);
+  expect(decodeNativeFrame(encoded.subarray(4), 19)).toEqual(frame);
+  for (const invalid of [[47, 0xc2, 47, 98], [47, 97, 47, 0xc0, 0xaf], [47, 97, 47, 0xed, 0xa0, 0x80], [47, 97, 47, 0xf4, 0x90, 0x80, 0x80]]) {
+    expect(() => encodeNativeFrame({ ...frame, bytes: Uint8Array.from(invalid) }, 19)).toThrow(/UTF-8/u);
+  }
+  for (const version of [15, 16, 17, 18] as const) {
+    expect(() => encodeNativeFrame(frame, version)).toThrow();
+    const body = encoded.slice(4);
+    new DataView(body.buffer).setUint32(4, version, true);
+    expect(() => decodeCapturedNativeFrame(body, version)).toThrow();
+  }
+  for (const args of [[], [0n, 2n], [1n, 0n], [1n, 1n], [1n, 5n], [1n, 0x1_0000_0002n], [1n, 2n, 2n]]) {
+    expect(() => encodeNativeFrame({ ...frame, args })).toThrow();
+  }
+  for (const bytes of [Uint8Array.of(47, 0), Uint8Array.of(47, 97, 47, 0)]) {
+    expect(() => encodeNativeFrame({ ...frame, bytes })).toThrow();
+  }
 });
 
 it("preserves module identity only on Node-API request and response frames", () => {

@@ -38,8 +38,9 @@ export function startNativeBackend(
     for (const port of [snapshot, options.storagePort, options.networkPort, options.nativeExecutionPort]) port?.close();
   };
   return {
-    backend: { control, terminate, revokeNetwork: () => Promise.resolve(), dispose: () => { terminate(); return Promise.resolve(); },
+    backend: { control, terminate, markMounted: () => undefined, revokeNetwork: () => Promise.resolve(), dispose: () => { terminate(); return Promise.resolve(); },
       attachProcess: () => Promise.reject(new Error("Process attachment not configured by this fixture")) },
     initialized: after.then(() => undefined),
+    license: after.then(() => options.licenseAdmission === undefined ? undefined : { tier: "development" as const }),
   };
 }

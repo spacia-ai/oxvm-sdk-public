@@ -48,6 +48,7 @@ export async function testImage(bundleDir: string, options: BrowserImageTestOpti
   try {
   server = await startImageTestServer({ bundleDir: read.bundle, manifestPath, engineDir, ...(engineCompliance === undefined ? {} : { engineCompliance }), browserDir: fileURLToPath(new URL("../../assets/qualification/", import.meta.url)), configuration: {
     image: { mode: options.image.mode, manifestUrl: manifestPath, manifestSHA256: options.image.manifestSHA256, trust: options.image.trust }, smokeTest, "license-evidence": license, "reproducible-build": reproduction,
+    ...(read.manifest.cpuProfile === "android-arm64" ? { target: "android-arm64" } : {}),
   } });
     abortIfRequested(options.signal);
     const runner = await loadImageBrowserRunner(); const browserResult = record(await runner.runImageBrowser(server.origin, options.browser, profile, options.signal), "image browser result");

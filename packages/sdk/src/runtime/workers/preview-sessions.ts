@@ -1,4 +1,4 @@
-import type { PreviewRuntimePort } from "./preview-http.js";
+import type { PreviewRuntimePort, PreviewSessionOptions } from "./preview-http.js";
 import { servePreviewSession } from "./preview-http.js";
 import { PreviewCookieJar } from "./preview-cookies.js";
 
@@ -19,13 +19,17 @@ export class PreviewSessions {
   readonly #sessions = new Map<string, Session>();
 
   /** `hostPage`: asks for the origin of the page that owns the VM and frames the preview. */
-  expose(session: string, guestPort: number, sessionPort: MessagePort, runtime: PreviewRuntimePort, origin: URL, hostPage?: () => string | undefined): void {
-    const state = this.#sessions.get(session) ?? { origin, jar: new PreviewCookieJar(origin.hostname, undefined, hostPage), transports: new Set<() => void>() };
+  expose(session: string, guestPort: number, sessionPort: MessagePort, runtime: PreviewRuntimePort, origin: URL,
+    options: Pick<PreviewSessionOptions, "guestHostname"> & { readonly hostPage?: () => string | undefined } = {},
+  ): void {
+    const state = this.#sessions.get(session) ?? { origin, jar: new PreviewCookieJar(origin.hostname, undefined, options.hostPage), transports: new Set<() => void>() };
     if (state.transports.size >= MAX_PREVIEW_TRANSPORTS) {
       const oldest = state.transports.values().next().value;
       if (oldest !== undefined) { oldest(); state.transports.delete(oldest); }
     }
-    state.transports.add(servePreviewSession(sessionPort, guestPort, runtime, { origin: state.origin, jar: state.jar }));
+    state.transports.add(servePreviewSession(sessionPort, guestPort, runtime, {
+      origin: state.origin, jar: state.jar, ...(options.guestHostname === undefined ? {} : { guestHostname: options.guestHostname }),
+    }));
     this.#sessions.set(session, state);
   }
 

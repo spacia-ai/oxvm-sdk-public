@@ -48,8 +48,7 @@ describe("suspending a system VM for a mode switch", () => {
     expect(saved).toEqual(SAVED);
     // An automatic save, as where the VM left off: it does not push a reset's or a restore's safety point out.
     const saves = control.inputs.filter((input) => input["type"] === "snapshot");
-    expect(saves).toMatchObject([{ label: "Before Userspace" }]);
-    expect(saves[0]).not.toHaveProperty("kind");
+    expect(saves).toMatchObject([{ label: "Before Userspace", kind: "automatic" }]);
     // The page's execution runs the guest through the flush and the save; disposal then stops it.
     expect(control.operations).toEqual(["assistance-dispose", "agent-sync-workspace", "snapshot", "assistance-dispose", "stop-system", "dispose"]);
     expect(ScriptedWorker.named("oxidevm-storage").operations).toContain("dispose");

@@ -1,7 +1,7 @@
 import type { AssistanceOperation } from "../../protocol/assistance.js";
 import type { AssistanceResult } from "../../protocol/assistance-reply.js";
 import type { AsyncContext } from "./async-context.js";
-import { fileAccessConstants, createFileOperations, type FileOperation } from "./node-file-operations.js";
+import { fileAccessConstants, createFileOperations, type FileOpenModes, type FileOperation } from "./node-file-operations.js";
 import { mkdtemp } from "./node-file-mkdtemp.js";
 import { invalidArgType, type Inspect } from "./node-arg-type.js";
 import { unavailableNodeApi } from "./node-capability.js";
@@ -17,10 +17,10 @@ export function createAsyncFiles(
   context: AsyncContext,
   retain: () => () => void,
   dispatch: (callback: () => void) => void = callback => callback(),
-  options: { readonly copyOpenMode?: 10; readonly inspect?: Inspect } = {},
+  options: { readonly openModes?: FileOpenModes; readonly inspect?: Inspect } = {},
 ) {
-  const { copyOpenMode, inspect } = options;
-  const operations = createFileOperations(cwd, true, copyOpenMode);
+  const { openModes, inspect } = options;
+  const operations = createFileOperations(cwd, true, openModes);
   // Node queues file work on its thread pool; a program may start any number at once (@vercel/nft starts 1,024).
   // Here each running operation holds one of the process's activity slots, so the ones beyond the bound wait in
   // order. A finishing operation hands its slot straight to the next waiter, which keeps the process alive.

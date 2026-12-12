@@ -9,7 +9,7 @@ import { literalChunkIndices, rebuildChunk, type ShippedImageRange } from "./sna
 import { orderedDownloads } from "./ordered-downloads.js";
 import { sha256Hex } from "./snapshot-content.js";
 import type { SnapshotImport } from "./snapshot-import.js";
-import { SNAPSHOT_CHUNK_BYTES, USERSPACE_SNAPSHOT_SCHEMA, type ChunkRef, type ObjectRef } from "./snapshot-manifest.js";
+import { SNAPSHOT_CHUNK_BYTES, isUserspaceManifest, type ChunkRef, type ObjectRef } from "./snapshot-manifest.js";
 import type { SnapshotStore } from "./snapshot-store.js";
 import type {ShippedInstallIdentity} from "../protocol/shipped-source.js";
 
@@ -131,7 +131,7 @@ export async function rebuildShippedPayloads(
   downloaded: (bytes: number) => void = downloadMeter(run, listing.bytes),
 ): Promise<void> {
   const transport = shipped.transport;
-  if (transport === undefined || shipped.snapshot.schema !== USERSPACE_SNAPSHOT_SCHEMA) return;
+  if (transport === undefined || !isUserspaceManifest(shipped.snapshot)) return;
   const readImageFile = run.readImageFile;
   if (readImageFile === undefined) throw shippedError("unavailable", "this browser cannot read the image files the shipped start leaves out");
   const rebuilt: ChunkRef[] = [], planned = new Set<string>();

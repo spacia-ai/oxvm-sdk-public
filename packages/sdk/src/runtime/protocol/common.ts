@@ -134,7 +134,13 @@
 /** 186 pairs Userspace API 152 and replay 171 with native utility yields and work counters.
  * It adds native utility image requirements, typed mismatch errors and persistent root migration. */
 /** 187 releases the workspace reserve before final Userspace publication. */
-export const PROTOCOL_VERSION = 187;
+/** 188 selects an explicit Android ARM64 Userspace engine at initialization. */
+/** 189 gives the network worker the Android loopback authority for previews. */
+/** 190 preserves the automatic kind of a labeled snapshot or suspend across the control boundary. */
+/** 191 pairs Userspace API 158 and OXJR 5 with bounded file-operation batching (op 65559) and OXJT 25. */
+/** 192 pairs Userspace API 159 with decoupled module OPFS volumes (SL-007) over the Userspace storage channel. */
+/** 193 adds direct Userspace worker control and the direct-ready cold-start fast path for clean workspaces. */
+export const PROTOCOL_VERSION = 193;
 /** Combined architecture, background compilation and code-profile trace layout. */
 export const SYSTEM_TRACE_SCHEMA_VERSION = 58;
 

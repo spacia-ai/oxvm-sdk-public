@@ -65,6 +65,7 @@ it("presents a probed binary's own build in place of the catalog data (ADR 0026,
   const config = '{"target_defaults":{"cflags":[]},"variables":{"node_module_version":137}}';
   const probed = { runtime: "node", runtimeSHA256: "b".repeat(64), runtimeBuild: { version: "v24.11.0", node: "24.11.0", uv: "1.51.0", napi: "10", bun: "", config } } as const;
   expect(nativeProcessVersions({ ...probed, identity: "node24-bun1-v1" })).toEqual({ node: "24.11.0", uv: "1.51.0", napi: "10" });
+  expect(nativeProcessVersions({ ...probed, identity: "android-node24-v2", runtimeBuild: { ...probed.runtimeBuild, target: "android-arm64" } }).napi).toBe("10");
   const build = nativeProcessBuild(probed).config;
   expect(build.value).toEqual({ target_defaults: { cflags: [] }, variables: { node_module_version: 137 } });
   expect(build.writable).toBe(false);

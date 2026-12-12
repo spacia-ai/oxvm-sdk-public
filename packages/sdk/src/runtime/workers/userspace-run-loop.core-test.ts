@@ -8,7 +8,7 @@ import { engineModulePath } from "./engine-wasm.test-support.js";
 import { callUserspaceU32 as call, callUserspaceU64 } from "./userspace-exports.js";
 import { RUN_ACTIONS_PER_SLICE, runJitTurn, runUserspaceSlice, type UserspaceSlicePorts } from "./userspace-run-loop.js";
 import * as ioFailure from "./userspace-io-failure.js";
-import { RUN_SLICE_MILLISECONDS } from "./userspace-run-slices.js";
+import { INLINE_SERVICE_MILLISECONDS, RUN_SLICE_MILLISECONDS } from "./userspace-run-slices.js";
 import { decodeUserspaceSliceProfile, type UserspaceAttentionChannel } from "../protocol/userspace-slices.js";
 import { instantiateRuntime } from "./userspace-runtime.js";
 import { mountTestRuntime, spawnRing, traceRingElf, type TestRuntime } from "./userspace-tier2.test-support.js";
@@ -87,7 +87,11 @@ function slicePorts(attention: HostAttention<UserspaceAttentionChannel>, onActio
     },
     interactiveUntil: () => 0,
     attention,
-    servicePendingWork: () => { calls.servicePendingWork += 1; },
+    servicePendingWork: active => {
+      expect(active.workerRunTurns).toBe(Object.values(active.slices.ends).reduce((sum, count) => sum + count, 0));
+      expect(active.slices.ends["host-attention"]).toBe(Object.values(active.slices.hostAttention).reduce((sum, count) => sum + count, 0));
+      calls.servicePendingWork += 1;
+    },
     serviceHostRequests: () => { calls.serviceHostRequests.push(clock.action); },
     finishResult: () => { calls.finishResult += 1; },
     scheduleRun: () => { calls.scheduleRun += 1; },
@@ -150,7 +154,7 @@ describe("Userspace run slices with host attention", () => {
     new Uint8Array(memory.buffer, 0, 24).set([
       0x4f, 0x58, 0x4c, 0x52, 3, 0, 0, 0, 12, 0, 0, 0, 4, 0, 1, 0, 1,
     ]);
-    const native = { ...active, memory, instance: { exports: {
+    const native = { ...newRuntimeState(active, "ready", undefined, undefined), memory, instance: { exports: {
       oxidevm_userspace_prepare: () => 6,
       oxidevm_userspace_result_ptr: () => 0,
       oxidevm_userspace_result_len: () => 24,
@@ -198,9 +202,13 @@ describe("Userspace run slices with host attention", () => {
     const attention = new HostAttention<UserspaceAttentionChannel>();
     const { calls, slice } = slicePorts(attention);
     expect(slice(active)).toBe(Math.round(RUN_SLICE_MILLISECONDS / ACTION_MILLISECONDS));
-    // The inline service runs every 0.25 ms of slice time while the runtime reports host work.
-    expect(calls.serviceHostRequests[0]).toBeLessThanOrEqual(3);
-    expect(calls.serviceHostRequests.length).toBeGreaterThan(100);
+    // The inline service runs every `INLINE_SERVICE_MILLISECONDS` of slice time while host work is pending.
+    expect(calls.serviceHostRequests[0]).toBeLessThanOrEqual(
+      Math.ceil(INLINE_SERVICE_MILLISECONDS / ACTION_MILLISECONDS) + 1,
+    );
+    expect(calls.serviceHostRequests.length).toBeGreaterThanOrEqual(
+      Math.floor(RUN_SLICE_MILLISECONDS / INLINE_SERVICE_MILLISECONDS) - 1,
+    );
     expect(active.slices.inlinePendingWorkPolls).toBeGreaterThanOrEqual(calls.serviceHostRequests.length);
     expect(active.slices.ends.deadline).toBe(1);
   });

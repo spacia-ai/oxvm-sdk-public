@@ -478,6 +478,9 @@ export class WorkspaceStore {
       const current = currentBytes === undefined ? undefined : decodeWorkspaceOverlayManifest(parseJson(currentBytes));
       if (current !== undefined && current.workspaceBaseSha256 !== base) throw new VMError("STORAGE_ERROR", "workspace overlay base does not match the managed profile");
       if (current?.formatVersion === 2) await verifyDependencies(current);
+      if ("reuse" in streams.snapshot && current === undefined) {
+        throw new VMError("STORAGE_ERROR", "Workspace snapshot generation is missing", { reason: "workspace-generation-missing" });
+      }
       const staging = new WorkspaceStreamStaging(this.#backend);
       const superseded = new WorkspaceStreamStaging(this.#backend);
       let publishing = false;

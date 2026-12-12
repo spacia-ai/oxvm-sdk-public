@@ -9,9 +9,11 @@ import { decodeNativeCheckpointConfiguration, type NativeCheckpointConfiguration
 import { decodeMessagePort, type RequestBase } from "./request-base.js";
 import { decodeRestoredSnapshot, decodeSnapshotId, decodeSnapshotRef, type RestoredSnapshot, type SnapshotRef } from "./snapshots.js";
 
+export type ColdStartInput = { readonly directReady: true } | { readonly directReady?: undefined; readonly sourceId: string };
+
 export interface NativeCheckpointControlOperations {
   readonly "prepare-image": Operation<{ readonly reason?: ImageAcquisitionReason }, undefined>;
-  readonly "start-userspace-cold": Operation<{readonly sourceId:string}, UserspaceWorkspaceStart>;
+  readonly "start-userspace-cold": Operation<ColdStartInput, UserspaceWorkspaceStart>;
   readonly "attach-userspace": Operation<{ readonly port: MessagePort; readonly snapshotPort?: MessagePort }, undefined>;
   readonly "configure-userspace-checkpoints": Operation<NativeCheckpointConfiguration, undefined>;
   readonly "restore-userspace-checkpoint": Operation<{ readonly snapshot: SnapshotRef; readonly replacedId?: string; readonly startup?: true; readonly initialStart?: ShippedInstallIdentity }, RestoredSnapshot>;
@@ -19,7 +21,7 @@ export interface NativeCheckpointControlOperations {
 }
 export type NativeCheckpointControlRequest = RequestBase & (
   | { readonly type: "prepare-image"; readonly reason?: ImageAcquisitionReason }
-  | {readonly type:"start-userspace-cold";readonly sourceId:string}
+  | ({ readonly type: "start-userspace-cold" } & ColdStartInput)
   | { readonly type: "attach-userspace"; readonly port: MessagePort; readonly snapshotPort?: MessagePort }
   | ({ readonly type: "configure-userspace-checkpoints" } & NativeCheckpointConfiguration)
   | { readonly type: "restore-userspace-checkpoint"; readonly snapshot: SnapshotRef; readonly replacedId?: string; readonly startup?: true; readonly initialStart?: ShippedInstallIdentity }
@@ -35,7 +37,13 @@ export function decodeNativeCheckpointControl(message: Readonly<Record<string, u
       exactKeys(message, ["id", "version", "type"], ["reason"]);
       return { ...base, type, reason: decodeImageAcquisitionReason(message["reason"]) };
     case "start-userspace-cold":
-      exactKeys(message,["id","version","type","sourceId"]);return {...base,type,sourceId:decodeSnapshotId(message["sourceId"])};
+      if ("directReady" in message) {
+        exactKeys(message, ["id", "version", "type", "directReady"]);
+        if (message["directReady"] !== true) throw new VMError("PROTOCOL_ERROR", "direct-ready cold start flag must be true");
+        return { ...base, type, directReady: true };
+      }
+      exactKeys(message, ["id", "version", "type", "sourceId"]);
+      return { ...base, type, sourceId: decodeSnapshotId(message["sourceId"]) };
     case "attach-userspace":
       exactKeys(message, ["id", "version", "type", "port"], ["snapshotPort"]);
       return { ...base, type, port: decodeMessagePort(message["port"], "native process port"),

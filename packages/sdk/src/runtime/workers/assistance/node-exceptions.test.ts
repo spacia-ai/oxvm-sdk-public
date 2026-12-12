@@ -63,3 +63,37 @@ it("reports unhandled errors to the parent worker before exit but keeps handled 
   expect(deliverProcessException(process, error, "uncaughtException", () => {}, notify)).toBe(true);
   expect(order).toEqual(["handled"]);
 });
+
+it("honors --unhandled-rejections modes (strict, warn, warn-with-error-code, none)", () => {
+  const stopped = new Error("stopped"), reason = new Error("boom"), promise = Promise.resolve();
+  // strict: bypasses unhandledRejection listeners and terminates with exit code 1.
+  const strictCodes: number[] = [];
+  const strictProc = new NodeProcess(code => { strictCodes.push(code); throw stopped; }, "24.18.1");
+  strictProc.on("unhandledRejection", () => { throw new Error("strict must not invoke unhandledRejection"); });
+  expect(() => deliverProcessException(strictProc, reason, "unhandledRejection", () => {}, undefined, promise, undefined, "strict")).toThrow(stopped);
+  expect(strictCodes).toEqual([1]);
+
+  // warn: emits warning and does not exit or set exitCode.
+  const warnEvents: unknown[] = [];
+  const warnProc = new NodeProcess(() => { throw new Error("unexpected exit"); }, "24.18.1", () => 0, cb => cb());
+  warnProc.on("warning", w => { warnEvents.push(w); });
+  expect(deliverProcessException(warnProc, reason, "unhandledRejection", () => {}, undefined, promise, undefined, "warn")).toBe(true);
+  expect(warnEvents).toHaveLength(1);
+  expect(warnProc.exitCode).toBeUndefined();
+
+  // warn-with-error-code: emits warning and sets exitCode = 1 when unset.
+  const warnCodeEvents: unknown[] = [];
+  const warnCodeProc = new NodeProcess(() => { throw new Error("unexpected exit"); }, "24.18.1", () => 0, cb => cb());
+  warnCodeProc.on("warning", w => { warnCodeEvents.push(w); });
+  expect(deliverProcessException(warnCodeProc, reason, "unhandledRejection", () => {}, undefined, promise, undefined, "warn-with-error-code")).toBe(true);
+  expect(warnCodeEvents).toHaveLength(1);
+  expect(warnCodeProc.exitCode).toBe(1);
+
+  // none: swallows silently when no listener exists.
+  const noneProc = new NodeProcess(() => { throw new Error("unexpected exit"); }, "24.18.1", () => 0, cb => cb());
+  const noneWarnings: unknown[] = [];
+  noneProc.on("warning", w => { noneWarnings.push(w); });
+  expect(deliverProcessException(noneProc, reason, "unhandledRejection", () => {}, undefined, promise, undefined, "none")).toBe(true);
+  expect(noneWarnings).toHaveLength(0);
+  expect(noneProc.exitCode).toBeUndefined();
+});

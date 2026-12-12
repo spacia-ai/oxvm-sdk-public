@@ -26,7 +26,9 @@ export async function mountRuntimeFrame(origin: string, signal?: AbortSignal): P
   iframe.title = "OxVM runtime";
   iframe.setAttribute("aria-hidden", "true");
   iframe.tabIndex = -1;
-  iframe.style.cssText = "position:fixed;width:0;height:0;border:0;opacity:0;pointer-events:none;";
+  // Keep a minimal viewport-intersecting box (not 0x0 or opacity:0) so mobile Chromium does not
+  // demote the runtime OOPIF and its worker threads into Android cpuset:/background (LITTLE cores).
+  iframe.style.cssText = "position:fixed;left:0;top:0;width:4px;height:4px;border:0;opacity:0.01;pointer-events:none;";
   const remove = () => iframe.remove();
   const connected = Promise.withResolvers<{ readonly port: MessagePort; readonly engineReleaseId: string }>();
   const fail = (error: Error) => connected.reject(error);

@@ -11,6 +11,8 @@ export interface NativeColdRuntime {
  reconcileCold(candidate:Candidate,sourceId:string,signal:AbortSignal):Promise<NativeWorkspaceReconciled>;
  coldPublished():void;
  coldFailed():Promise<void>;
+ completeDirectCold?(signal: AbortSignal): Promise<UserspaceWorkspaceStart>;
+ mountVolumes?(signal: AbortSignal): Promise<void>;
 }
 
 /** A cold candidate has no running processes to roll back. Its sole heap is either

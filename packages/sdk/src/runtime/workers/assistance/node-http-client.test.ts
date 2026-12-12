@@ -116,6 +116,22 @@ it("refuses a set socketPath or localAddress with FEATURE_NOT_AVAILABLE before c
   expect(() => https.request({ ...viteOptions, ciphers: "HIGH" })).toThrow(expect.objectContaining({ detail: { lateFailure: "unavailable-builtin", subject: "node:https.request ciphers" } }));
 });
 
+it("uses socketPath for the connection and keeps the separate HTTP path", async () => {
+  const paths: string[] = [];
+  const f = fixture((request, response) => { paths.push(request.url); request.resume(); response.end("ok"); });
+  const createConnection = vi.fn<(options: unknown) => ReturnType<typeof f.net.createConnection>>(() => f.net.createConnection({ host: "localhost", port: 3000 }));
+  const http = createHttpClients({ createConnection, unixSockets: true }, module, f.context);
+  for (const socketPath of ["/tmp/first.sock", "/tmp/second.sock", "/tmp/first.sock"]) {
+    const request = http.get({ socketPath, path: "/page" });
+    await new Promise(resolve => request.once("close", resolve));
+  }
+  expect(paths).toEqual(["/page", "/page", "/page"]);
+  expect(createConnection).toHaveBeenCalledTimes(2);
+  expect(createConnection.mock.calls[0]?.[0]).toMatchObject({ socketPath: "/tmp/first.sock", path: "/tmp/first.sock" });
+  expect(createConnection.mock.calls[1]?.[0]).toMatchObject({ socketPath: "/tmp/second.sock", path: "/tmp/second.sock" });
+  http.globalAgent.destroy();
+});
+
 it("uses the default port for 0, empty string and null, as Node does", () => {
   const f = fixture(() => {});
   const { https, createConnection } = secure(f);

@@ -99,8 +99,8 @@ function drainTraceRecords(
 ): void {
   const firstSource = count === 0
     ? undefined
-    : loaded.jitBlocksBySlot.get(view.getUint16(contextPointer + JIT_TRACE_RECORDS_OFFSET, true));
-  if (firstSource?.profileModuleId === null && view.getBigUint64(contextPointer + JIT_TRACE_RECORDS_OFFSET + 32, true) === 0n) {
+    : loaded.jitBlocksBySlot.get(view.getUint32(contextPointer + JIT_TRACE_RECORDS_OFFSET, true));
+  if (firstSource?.profileModuleId === null && view.getBigUint64(contextPointer + JIT_TRACE_RECORDS_OFFSET + 40, true) === 0n) {
     loaded.droppedProfileJitEdgeSamples += count;
     return;
   }
@@ -109,17 +109,17 @@ function drainTraceRecords(
       + index * JIT_TRACE_RECORD_ENTRY_LENGTH;
     drainRecordedJitEdge(
       loaded,
-      view.getUint16(offset, true),
-      view.getUint16(offset + 2, true),
-      view.getUint16(offset + 4, true),
-      view.getUint16(offset + 6, true),
-      view.getUint8(offset + 8),
-      view.getUint32(offset + 12, true),
-      view.getBigUint64(offset + 16, true),
-      view.getUint32(offset + 24, true),
-      view.getUint32(offset + 28, true),
-      view.getBigUint64(offset + 32, true),
+      view.getUint32(offset, true),
+      view.getUint32(offset + 4, true),
+      view.getUint16(offset + 8, true),
+      view.getUint16(offset + 10, true),
+      view.getUint8(offset + 12),
+      view.getUint32(offset + 16, true),
+      view.getBigUint64(offset + 24, true),
+      view.getUint32(offset + 32, true),
+      view.getUint32(offset + 36, true),
       view.getBigUint64(offset + 40, true),
+      view.getBigUint64(offset + 48, true),
     );
   }
 }

@@ -3,7 +3,7 @@ import {open} from "node:fs/promises";
 import {VMError} from "../runtime/errors.js";
 import {abortIfRequested} from "./tools.js";
 import {readBackup} from "../runtime/workers/snapshot-archive/reader.js";
-import {USERSPACE_SNAPSHOT_SCHEMA,type SnapshotManifest} from "../runtime/workers/snapshot-manifest.js";
+import {isUserspaceManifest,type SnapshotManifest} from "../runtime/workers/snapshot-manifest.js";
 import type {SnapshotCapturedSummary} from "./snapshot-contracts.js";
 export async function backupFileStream(path:string,signal?:AbortSignal):Promise<{stream:ReadableStream<Uint8Array>;bytes:number}> {
   abortIfRequested(signal);
@@ -27,9 +27,9 @@ export async function backupFileStream(path:string,signal?:AbortSignal):Promise<
   return {stream,bytes:before.size};
 }
 export function capturedSummary(manifest:SnapshotManifest):SnapshotCapturedSummary {
-  return {id:manifest.id,mode:manifest.schema===USERSPACE_SNAPSHOT_SCHEMA?"userspace":"system",kind:manifest.kind,capturedAtUnixMs:manifest.capturedAtUnixMs,
-    memoryMiB:(manifest.schema===USERSPACE_SNAPSHOT_SCHEMA?manifest.compatibility.memoryBytes:manifest.machine.memoryBytes)/1024**2,vcpus:manifest.schema===USERSPACE_SNAPSHOT_SCHEMA?1:manifest.machine.vcpus,
-    stateFormatVersion:manifest.schema===USERSPACE_SNAPSHOT_SCHEMA?manifest.compatibility.version:2};
+  return {id:manifest.id,mode:isUserspaceManifest(manifest)?"userspace":"system",kind:manifest.kind,capturedAtUnixMs:manifest.capturedAtUnixMs,
+    memoryMiB:(isUserspaceManifest(manifest)?manifest.compatibility.memoryBytes:manifest.machine.memoryBytes)/1024**2,vcpus:isUserspaceManifest(manifest)?1:manifest.machine.vcpus,
+    stateFormatVersion:isUserspaceManifest(manifest)?manifest.compatibility.version:2};
 }
 export async function inspectBackupFile(path:string,signal?:AbortSignal):Promise<{manifest:SnapshotManifest;bytes:number}> {
   const file=await backupFileStream(path,signal);let manifest:SnapshotManifest|undefined;

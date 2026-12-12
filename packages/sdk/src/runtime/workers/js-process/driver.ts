@@ -4,7 +4,8 @@ import { exactKeys, integer, record } from "../../decode.js";
 import { decodeSerializedError, deserializeError, VMError } from "../../errors.js";
 import { decodeCommandNotice, encodeCommandExit, encodeCommandIo, encodeCommandNoticeRequest, encodeCommandSignalExit, type ModuleCommandProgram, type UserspaceCommandHostRequest } from "../../userspace-command-abi.js";
 import { decodeJSCompletion, encodeJSRequest, type JSCompletion } from "../../js-process/native-abi.js";
-import { JS_CHILD_SERVICES_VERSION, JS_FILE_SERVICES_VERSION, JS_LEGACY_MAX_OPERATION, JS_MAILBOX_BYTES, JS_MAX_OPERATION, JS_PROCESS_PROTOCOL_VERSION, jsMailboxAttention, postOwnedPayload, protocol, Writer } from "../../js-process/codec.js";
+import { JS_CHILD_SERVICES_VERSION, JS_DETACHED_SPAWN, JS_DETACHED_SPAWN_VERSION, JS_FILE_BATCH, JS_FILE_MAX_OPERATION, JS_FILE_SERVICES_VERSION, JS_LEGACY_MAX_OPERATION, JS_MAILBOX_BYTES, JS_MAX_OPERATION, JS_PROCESS_PROTOCOL_VERSION, JS_SLEEP_UNTIL, jsMailboxAttention, postOwnedPayload, protocol, Writer } from "../../js-process/codec.js";
+import { JS_TIMER_SERVICES_VERSION } from "../../js-process/timer-clock.js";
 import { createAttentionCounter, type AttentionCounter, type AttentionWatch } from "../../host-attention.js";
 import { AttentionNotices, browserAttentionNoticesWorker, type AttentionNoticesWorker } from "../attention-notices.js";
 import { callUserspaceU32 as call } from "../userspace-exports.js";
@@ -42,7 +43,7 @@ interface Ports {
   /** ADR 0027: the VM's registration owner, which resolves a module command to the copies its registration verified. */
   readonly commands?: { launch(program: ModuleCommandProgram): RunnerCommandLaunch | undefined };
   /** The workspace's lowered ES modules of fast-path programs (transform-store.ts); without it every start lowers them. */
-  readonly transforms?: Pick<TransformStore, "load" | "keep">;
+  readonly transforms?: Pick<TransformStore, "load" | "keep"> & Partial<Pick<TransformStore, "peek">>;
   active(): boolean; wake(outputPid?: number): void;
 }
 /** How the execution worker learns that one process posted Linux requests it has not received yet. */
@@ -54,6 +55,8 @@ interface Running {
   readonly request: UserspaceCommandHostRequest; readonly worker: WorkerProcess; readonly port: MessagePort; readonly isolation: Isolation;
   readonly header: Int32Array; readonly body: Uint8Array;
   readonly maxOperation: number;
+  readonly detachedSpawnVersion: typeof JS_DETACHED_SPAWN_VERSION | undefined;
+  readonly timerServicesVersion: typeof JS_TIMER_SERVICES_VERSION | undefined;
   /** JS process protocol 5: the signal buffer of a local process (engine ADR 0027); a broker owns an isolated one's. */
   readonly signals: TaskSignals | undefined;
   readonly pending: Map<number, boolean>;
@@ -161,9 +164,12 @@ export class JsProcessWorkers {
       const task = this.#running.get(notice.id);
       if (task === undefined || task.request.generation !== notice.generation || task.closing) continue;
       if (task.request.pid !== notice.pid) protocol("Signal notice process mismatch");
-      // A module process's broker owns its signal buffer: the notice travels on the service port, ahead of any completion.
+      // A module process or proxy-backed native Node process owns its signal buffer in its broker:
+      // the notice travels on the service port, ahead of any completion.
       const details = { code: notice.code, sender: notice.sender, uid: notice.uid, value: notice.value };
-      if (task.isolation === "module") { task.port.postMessage({ version: JS_PROCESS_PROTOCOL_VERSION, type: "signal-notice", signal: notice.signal, interrupt: notice.interrupt, ...details }); continue; }
+      const brokerSignals = task.isolation === "module"
+        || (task.request.program.kind === "native-node" && task.request.program.hostMode.kind === "proxy");
+      if (brokerSignals) { task.port.postMessage({ version: JS_PROCESS_PROTOCOL_VERSION, type: "signal-notice", signal: notice.signal, interrupt: notice.interrupt, ...details }); continue; }
       if (task.signals === undefined) protocol("A native JS process has no host signal dispositions");
       task.signals.deliver({ signal: notice.signal, interrupt: notice.interrupt, details });
       (nudged ??= new Set()).add(task);
@@ -176,7 +182,8 @@ export class JsProcessWorkers {
   #signaled(task: Running, value: Readonly<Record<string, unknown>>): void {
     exactKeys(value, ["version", "type", "signal"]);
     const signal = value["signal"];
-    if (value["version"] !== JS_PROCESS_PROTOCOL_VERSION || !isTrappableSignal(signal) || task.isolation === "native") protocol("Malformed JS process signal exit");
+    const bridgeNative = task.request.program.kind === "native-node" && task.request.program.hostMode.kind === "bridge";
+    if (value["version"] !== JS_PROCESS_PROTOCOL_VERSION || !isTrappableSignal(signal) || bridgeNative) protocol("Malformed JS process signal exit");
     task.closing = true;
     if (this.#native("oxidevm_userspace_command", encodeCommandSignalExit(task.request, signal)).byteLength !== 0) protocol("Invalid JS process signal exit result");
     this.reconcile(); this.ports.wake();
@@ -254,7 +261,11 @@ export class JsProcessWorkers {
     exactKeys(value, ["version", "type", "sequence", "sync", "operation", "payload"]);
     if (value["version"] !== JS_PROCESS_PROTOCOL_VERSION || value["type"] !== "request" || typeof value["sync"] !== "boolean" || !(value["payload"] instanceof Uint8Array) || value["payload"].byteLength > 16 * 1024 ** 2 + 128) protocol("Malformed JS Linux request");
     if (task.isolation !== "local" && value["sync"]) protocol(task.isolation === "native" ? "Native shared memory must remain on its execution origin" : "Module shared memory must remain in the module frame");
-    const sequence = integer(value["sequence"], "JS request sequence", 1, 0x7fff_ffff), operation = integer(value["operation"], "JS operation", 0, task.maxOperation);
+    const sequence = integer(value["sequence"], "JS request sequence", 1, 0x7fff_ffff);
+    const operation = integer(value["operation"], "JS operation", 0, JS_MAX_OPERATION);
+    if (operation > task.maxOperation && operation !== JS_FILE_BATCH
+      && !(operation === JS_DETACHED_SPAWN && task.detachedSpawnVersion !== undefined)
+      && !(operation === JS_SLEEP_UNTIL && task.timerServicesVersion !== undefined)) protocol("Unadvertised JS operation");
     if (sequence !== task.sequence + 1 || task.closing || task.pending.size >= 38 + threadAllowance(task.threadWaits + (operation === THREAD_WAIT_OPERATION ? 1 : 0))) protocol("Invalid JS operation sequence or lifecycle");
     task.sequence = sequence; task.pending.set(sequence, value["sync"]);
     if (operation === THREAD_WAIT_OPERATION) task.threadWaits++;
@@ -282,6 +293,8 @@ export class JsProcessWorkers {
     // An exclusive service's workspace lease (ADR 0028) ends with its process, however it ends.
     const lease = registered?.lease;
     let worker: WorkerProcess, mailbox: SharedArrayBuffer, attention: TaskAttention = NO_ATTENTION, launch: RunnerLaunch | undefined, signals: TaskSignals | undefined, isolation: Isolation;
+    let detachedSpawnVersion: typeof JS_DETACHED_SPAWN_VERSION | undefined;
+    let timerServicesVersion: typeof JS_TIMER_SERVICES_VERSION | undefined;
     let fileServicesVersion: typeof JS_FILE_SERVICES_VERSION | undefined;
     let childServicesVersion: typeof JS_CHILD_SERVICES_VERSION | undefined;
     try {
@@ -292,6 +305,15 @@ export class JsProcessWorkers {
       signals = isolation === "local" ? new TaskSignals() : undefined;
       if (isolation === "native") {
         if (this.ports.nativeExecution === undefined) throw new VMError("FEATURE_NOT_AVAILABLE", "Native execution origin is unavailable");
+        const { instance } = this.ports.runtime;
+        const getter = "oxidevm_userspace_js_detached_spawn_version";
+        if (typeof instance.exports[getter] === "function" && call(instance, getter) === JS_DETACHED_SPAWN_VERSION) {
+          detachedSpawnVersion = JS_DETACHED_SPAWN_VERSION;
+        }
+        const timerGetter = "oxidevm_userspace_js_timer_services_version";
+        if (typeof instance.exports[timerGetter] === "function" && call(instance, timerGetter) === JS_TIMER_SERVICES_VERSION) {
+          timerServicesVersion = JS_TIMER_SERVICES_VERSION;
+        }
         attention = this.#attention(isolation, mailbox);
         worker = isolatedWorkerProcess(this.ports.nativeExecution, request.pid, attention.noticePort);
       } else if (isolation === "module") {
@@ -332,7 +354,7 @@ export class JsProcessWorkers {
         try { this.#exit(request, 125); this.reconcile(); } catch (failure) { fatal(failure); }
       };
       const task: Running = { request, worker, port: channel.port1, isolation, header: new Int32Array(mailbox, 0, 4), body: new Uint8Array(mailbox, 16),
-        maxOperation: fileServicesVersion === undefined ? JS_LEGACY_MAX_OPERATION : JS_MAX_OPERATION,
+        maxOperation: fileServicesVersion === undefined ? JS_LEGACY_MAX_OPERATION : JS_FILE_MAX_OPERATION, detachedSpawnVersion, timerServicesVersion,
         signals, pending: new Map(), threadWaits: 0, sequence: 0, closing: false, stop, fail: error => { fail(error); } };
       channel.port1.onmessage = event => {
         attention.delivered();
@@ -376,14 +398,24 @@ export class JsProcessWorkers {
               worker.send({ version: JS_PROCESS_PROTOCOL_VERSION, type: "start", port: channel.port2,
                 ...(signals === undefined ? {} : { mailbox, signals: signals.buffer }),
                 ...(request.program.kind === "native-node" ? { program: request.program, generation: request.generation, id: request.id } : {}),
+                ...(detachedSpawnVersion === undefined ? {} : { detachedSpawnVersion }),
+                ...(timerServicesVersion === undefined ? {} : { timerServicesVersion }),
                 ...(transforms === undefined ? {} : { transforms }) }, [channel.port2]);
             } catch (error) { fail(error); }
           };
           // A trial load runs no application code, so it neither needs nor feeds the transform cache (ADR 0026).
           const store = this.ports.transforms;
           // An empty list still asks the process to report what it lowers: the first run is the one that fills the cache.
-          if (request.program.kind === "native-node" && store !== undefined && !probe(request)) void store.load(request.program).then(entries => { start(entries ?? []); }, () => { start([]); });
-          else start();
+          if (request.program.kind === "native-node" && store !== undefined && !probe(request)) {
+            const skipEvalCache = request.program.source.kind === "eval"
+              && !request.args.some(arg => arg === "--input-type=module" || arg === "--input-type");
+            if (skipEvalCache) start([]);
+            else {
+              const cached = store.peek?.(request.program);
+              if (cached !== undefined) start(cached);
+              else void store.load(request.program).then(entries => { start(entries ?? []); }, () => { start([]); });
+            }
+          } else start();
         }
       }
       catch (error) { fail(error); }

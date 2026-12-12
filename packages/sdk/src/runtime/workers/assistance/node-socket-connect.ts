@@ -1,16 +1,15 @@
 import { Buffer } from "buffer";
 import { integer, record } from "../../decode.js";
-import { copyOptions, refuseSetOptions, UNSUPPORTED_CONNECT_OPTIONS, type SetTests } from "./node-connect-options.js";
+import { copyOptions, refuseSetOptions, truthy, unsupportedOption, UNSUPPORTED_CONNECT_OPTIONS, type SetTests } from "./node-connect-options.js";
 import { VMError } from "../../errors.js";
 import { decodeAssistanceSocketAddress } from "../../protocol/assistance.js";
-import type { AssistanceResult } from "../../protocol/assistance-reply.js";
 import type { ProcessIO } from "./process-io.js";
+import { isPipeName, type NodeSocketIO, type SocketInfo, type TcpSocketInfo } from "./node-unix-sockets.js";
 import type { createSocketDefaults, SocketRuntime } from "./node-socket-defaults.js";
 import { nodeResult } from "./node-file-operations.js";
-import { streamError } from "./node-streams.js";
+import { isEventListener, streamError } from "./node-streams.js";
 
 export type Address = { address: string; family: 4 | 6 };
-type SocketInfo = Extract<AssistanceResult, { kind: "socket" }>;
 type Defaults = ReturnType<typeof createSocketDefaults>;
 export type SocketLookup = (host: unknown, options: unknown, callback: unknown) => unknown;
 export interface SocketNetworking { readonly defaults?: SocketRuntime; readonly lookup?: SocketLookup }
@@ -26,15 +25,17 @@ interface Control {
 const schedule = globalThis.setTimeout.bind(globalThis), cancel = globalThis.clearTimeout.bind(globalThis);
 const connectError = (code: string, message: string) => Object.assign(new Error(message), { code });
 /** Keys net.connect and net.Socket's connect read, when Node's own test says they are set, that a Linux-backed socket
- * here does not take: a local address or port to bind, a pipe path, an abort signal, an onread buffer, and an fd or
+ * here does not take: a local address or port to bind, an abort signal, an onread buffer, and an fd or
  * handle to adopt. (The net module's own Socket takes blockList; the socket options are applied by createConnection.) */
 const UNSUPPORTED_NET_CONNECT_OPTIONS: SetTests = {
-  localAddress: Boolean, localPort: Boolean, path: Boolean, signal: Boolean, onread: UNSUPPORTED_CONNECT_OPTIONS["onread"] ?? Boolean,
+  localAddress: Boolean, localPort: Boolean, signal: Boolean, onread: UNSUPPORTED_CONNECT_OPTIONS["onread"] ?? Boolean,
   fd: value => value !== undefined && value !== null, handle: Boolean,
 };
 
-export function socketConnectArguments(args: unknown[], defaults: Defaults, lookup?: SocketLookup) {
-  const last = args.at(-1), callback = typeof last === "function" ? last : undefined;
+export function socketConnectArguments(args: unknown[], defaults: Defaults, lookup?: SocketLookup, unix = false): {
+  readonly options: Options | { readonly path: string }; readonly callback: ((...args: unknown[]) => unknown) | undefined;
+} {
+  const last = args.at(-1), callback = isEventListener(last) ? last : undefined;
   if (callback !== undefined) args.pop();
   let options: Record<string, unknown>;
   if (typeof args[0] === "object" && args[0] !== null) {
@@ -43,9 +44,18 @@ export function socketConnectArguments(args: unknown[], defaults: Defaults, look
     // Node reads only the keys it knows and ignores the rest, as an agent's whole option bag reaches net.connect
     // (agent-base, @npmcli/agent). A key it reads that this socket cannot honor is refused by name.
     refuseSetOptions(copyOptions(options), UNSUPPORTED_NET_CONNECT_OPTIONS, "net.connect", "net.connect");
+  } else if (isPipeName(args[0])) {
+    // Node uses the first argument as the pipe name. Wrappers can pass an explicit undefined host.
+    options = { path: args[0] };
   } else {
     if (args.length < 1 || args.length > 2) throw new TypeError("Unsupported net.Socket.connect arguments");
     options = { port: args[0], host: args[1] };
+  }
+  const path = options["path"];
+  if (truthy(path)) {
+    if (!unix) throw unsupportedOption("path", "net.connect", "net.connect");
+    if (typeof path !== "string") throw new TypeError("Invalid net.Socket path");
+    if (isPipeName(path)) return { options: { path }, callback };
   }
   const rawPort = options["port"], port = integer(typeof rawPort === "string" && /^[0-9]+$/u.test(rawPort) ? Number(rawPort) : rawPort, "socket port", 1, 65535);
   const host = options["host"] ?? "localhost";
@@ -65,7 +75,11 @@ export function socketConnectArguments(args: unknown[], defaults: Defaults, look
 }
 
 /** Each attempt uses the existing Rust connect/cancel/close authority. */
-export function connectSocket(io: Pick<ProcessIO, "call">, options: Options, control: Control): Promise<SocketInfo> {
+export function connectSocket(io: Pick<NodeSocketIO, "call" | "unixSockets">, options: Options | { readonly path: string }, control: Control): Promise<SocketInfo> {
+  if ("path" in options) {
+    if (io.unixSockets === undefined) throw unsupportedOption("path", "net.connect", "net.connect");
+    return io.unixSockets.connect(options.path, control.signal);
+  }
   const ip = ipFamily(options.host);
   if (ip !== 0) return attempts(io, options, [{ address: options.host, family: ip }], false, control);
   if (options.lookup === undefined) {
@@ -116,7 +130,7 @@ export function connectHints(value: unknown): number {
   return hints;
 }
 
-async function attempts(io: Pick<ProcessIO, "call">, options: Options, addresses: Address[], multiple: boolean, control: Control): Promise<SocketInfo> {
+async function attempts(io: Pick<ProcessIO, "call">, options: Options, addresses: Address[], multiple: boolean, control: Control): Promise<TcpSocketInfo> {
   const errors: Error[] = [], attempted: string[] = [];
   if (multiple && addresses.length > 1) control.attempted(attempted);
   for (const [index, address] of addresses.entries()) {

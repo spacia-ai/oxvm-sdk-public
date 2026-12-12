@@ -116,9 +116,12 @@ copies guard against a server or cache that changes files later; a new VM checks
 again, and so does a new release.
 
 The pins protect the files, not the code's behavior. `mounts` and `state.durable`
-are information for the consent card; nothing enforces them, and an adapter can
-touch any file its host operations allow. Once a command is on, every program in
-the VM can run it, with every host operation the module declares.
+are shown on the consent card; nothing confines an adapter to those paths, and an
+adapter can touch any file its host operations allow. Paths listed in `state.durable`
+under `/workspace/...` are also bound to decoupled per-module OPFS volumes owned by
+the storage worker (mounted lazily on reload and flushed incrementally on `fsync`/
+`fdatasync`, excluded from the whole-workspace snapshot). Once a command is on,
+every program in the VM can run it, with every host operation the module declares.
 
 **An interpreter command lets programs in the VM use its capabilities.** A
 module that runs code it is given, such as a Python interpreter, lets every
@@ -549,6 +552,17 @@ The Rust crate lives in `crates/oxvm-bridge` here, so the interface and both
 of its sides change in one pull request: run `pnpm test:bridge` (rustfmt, tests,
 clippy on `wasm32-wasip1`, rustdoc) after changing either side.
 
+### Buffered POSIX filesystems (`kit.posix`)
+
+Stateful modules (such as databases or storage engines) that issue many small
+`pread`/`pwrite` and metadata calls over `files.sync` can wrap `host.files` with
+`host.kit.posix.bufferedFs(host.files, { root, mode })` (read-ahead cache,
+write-back coalescing, stat cache, and single-batch `OXJR 5` flush on
+`flushSync`) and expose an Emscripten `BaseFilesystem`-compatible surface via
+`host.kit.posix.emscriptenFs(cache, { errno: host.kit.errno })`. Choose
+`mode: "exclusive"` when the module holds an exclusive workspace lease over
+`root`, or `mode: "shared"` when external processes may write concurrently.
+
 ### Commands and signals
 
 A command module that declares `commands` runs for programs in a VM once an
@@ -823,7 +837,7 @@ WebKit and Safari refuse modules.
 | `network` | only with `net.internet`: `{ hosts?, purpose? }`, up to 32 DNS names it contacts by default (a leading `*.` allowed, stored sorted) and one sentence of up to 200 characters; shown at install, never enforced |
 | `requires.browser` | `cross-origin-isolated`, `indexeddb`, `jspi`, `web-locks`; checked before the adapter runs. The module frame has no IndexedDB and no Web Locks, so a manifest that names `indexeddb` or `web-locks` cannot start (`wasm-module-prerequisite`) |
 | `requires.guest.executables` | absolute paths of Linux programs that must exist in the image |
-| `mounts`, `state.durable` | guest paths the module reads and writes: shown on the consent card, not enforced |
+| `mounts`, `state.durable` | guest paths the module reads and writes: shown on the consent card, not confined; `/workspace/...` paths in `state.durable` are mounted as decoupled per-module OPFS volumes |
 | `guestFiles` | artifacts written into the guest before the adapter starts, `{ artifact, to, mode? }`; each is replaced atomically (mode `0644` unless given) and a start that cannot write one exits `120` |
 | `limits` | `clients` (connections a service serves at once, default 4; a client that connects and stays silent keeps its slot until it closes, because the runner sets no idle timeout, so an adapter that needs one closes idle connections itself) and `startupMs` |
 | `options` | typed options for the consumer: `boolean`, `integer`, `string`, `enum`, `enum-set`, each with an optional default |

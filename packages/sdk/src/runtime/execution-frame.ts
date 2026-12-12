@@ -19,7 +19,14 @@ export async function openExecutionFrame<Result>(url: URL, bootstrap: (port: Mes
   let sent = false, disposed = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const dispose = () => { if (disposed) return; disposed = true; channel.port1.close(); channel.port2.close(); frame.remove(); };
-  frame.hidden = true; frame.allow = "cross-origin-isolated";
+  // Keep a minimal viewport-intersecting box (never hidden / display:none) so mobile Chromium keeps
+  // native-process and opaque module-frame renderers in cpuset:/foreground with full V8 optimization.
+  // Inside an already near-transparent host frame, keep opacity:1 so combined alpha stays >= 1/255.
+  const nested = typeof window !== "undefined" && window.self !== window.top;
+  frame.setAttribute("aria-hidden", "true");
+  frame.tabIndex = -1;
+  frame.style.cssText = `position:fixed;left:0;top:0;width:2px;height:2px;border:0;opacity:${nested ? "1" : "0.01"};pointer-events:none;`;
+  frame.allow = "cross-origin-isolated";
   if (isolation === "opaque") frame.sandbox.add("allow-scripts"); else frame.sandbox.add("allow-scripts", "allow-same-origin");
   frame.src = url.href;
   frame.onload = () => {

@@ -36,6 +36,15 @@ is not that rootfs, an OCI base image, or a runnable bundle. Copying only the
 Dockerfile cannot reproduce the image. If those inputs are unavailable, create
 an author-owned image with the workflow below instead of inventing their paths.
 
+## Prepare an Android ARM64 test image
+
+Use an SDK and engine build that support the Android ARM64 target. Set
+`mode: "userspace"` and `cpuProfile: "android-arm64"` in the image recipe.
+Use a directory or archive as the source. Supply Android API 37 files for a
+4 KiB guest, including its dynamic linker, Bionic and the native tools your
+application runs. Sign the image and test it with the matching local engine.
+[Run an Android ARM64 program](usage.md#run-an-android-arm64-program).
+
 ## Build an author-owned image
 
 Run these commands in your application's directory. Use its installed CLI so

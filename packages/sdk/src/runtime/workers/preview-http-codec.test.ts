@@ -93,6 +93,18 @@ describe("preview session forwarding", () => {
     } finally { channel.port1.close(); channel.port2.close(); }
   });
 
+  it("maps the Android guest's loopback authority and preserves a foreign Origin", () => {
+    const channel = new MessageChannel();
+    try {
+      const request = { kind: "request", port: channel.port1, method: "POST", path: "/.site-maker/session", hasBody: true };
+      const forward = (origin: string) => new TextDecoder().decode(encodeHead(
+        decodeRequest({ ...request, headers: [["origin", origin]] }), 4321, { origin: SESSION, guestHostname: "127.0.0.1" }));
+      expect(forward(SESSION.origin)).toContain("host: 127.0.0.1:4321\r\n");
+      expect(forward(SESSION.origin)).toContain("origin: http://127.0.0.1:4321\r\n");
+      expect(forward("https://other.example")).toContain("origin: https://other.example\r\n");
+    } finally { channel.port1.close(); channel.port2.close(); }
+  });
+
   it("opens a WebSocket upgrade the way a browser on localhost does", () => {
     const channel = new MessageChannel();
     try {

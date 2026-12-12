@@ -77,9 +77,13 @@ scope.addEventListener("message", (event) => {
     const page = event.source;
     if (!(page instanceof Client) || typeof path !== "string" || !Array.isArray(protocols)) { port.close(); return; }
     event.waitUntil(registry.route(page.id).then(async (route) => {
-      const target = route.kind === "session" ? await route.transport.acquire() : null;
-      if (target === null) port.close();
-      else target.postMessage({ kind: "websocket", port, path, protocols }, [port]);
+      if (route.kind !== "session") { port.close(); return; }
+      const target = await route.transport.acquire();
+      if (target === null) { port.close(); return; }
+      const client = page instanceof WindowClient && route.transport.acceptsWebSocketClientContext(target)
+        ? requestClient({ navigate: false, destination: "", referrer: "", client: windowFacts(page) },
+          scope.location.origin, await registry.parent()) : undefined;
+      target.postMessage({ kind: "websocket", port, path, protocols, ...(client === undefined ? {} : { client }) }, [port]);
     }));
   }
 });
@@ -232,9 +236,13 @@ const STRIPPED_RESPONSE_HEADERS = new Set(["set-cookie", "set-cookie2", "clear-s
 async function requestContext(event: FetchEvent): Promise<RequestClient> {
   const request = event.request, navigate = request.mode === "navigate";
   const client = navigate || event.clientId === "" ? undefined : await scope.clients.get(event.clientId);
-  const ancestorOrigins: unknown = client === undefined ? undefined : Reflect.get(client, "ancestorOrigins");
-  const facts = { navigate, destination: request.destination, referrer: request.referrer, client: client === undefined ? undefined : { frameType: client.frameType, ancestorOrigins } };
+  const facts = { navigate, destination: request.destination, referrer: request.referrer, client: client === undefined ? undefined : windowFacts(client) };
   return requestClient(facts, scope.location.origin, await registry.parent());
+}
+
+function windowFacts(client: Client): { readonly frameType: string; readonly ancestorOrigins: unknown } {
+  const ancestorOrigins: unknown = Reflect.get(client, "ancestorOrigins");
+  return { frameType: client.frameType, ancestorOrigins };
 }
 
 /** Non-HttpOnly cookies live only in the browser's store: the network jar

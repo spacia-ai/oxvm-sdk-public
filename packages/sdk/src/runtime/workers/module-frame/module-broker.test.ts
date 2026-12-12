@@ -231,4 +231,57 @@ describe("the module frame's broker (ADR 0028)", () => {
     process.service.postMessage(reply(2));
     await vi.waitFor(() => { expect(Atomics.load(process.header, 2)).toBe(3); });
   });
+
+  it("peeks only 8 magic bytes for non-Wasm blobs and compiles multiple Wasm artifacts concurrently", async () => {
+    let inFlight = 0, peak = 0;
+    const compile = vi.fn(async (bytes: ArrayBuffer) => {
+      inFlight += 1;
+      peak = Math.max(peak, inFlight);
+      await new Promise(resolve => { setTimeout(resolve, 15); });
+      inFlight -= 1;
+      return WebAssembly.compile(bytes);
+    });
+    const { port, runners } = brokerWith(compile);
+    const dataBlob = new Blob([new Uint8Array(64 * 1024).fill(0x50)]);
+    const fullReadSpy = vi.spyOn(dataBlob, "arrayBuffer");
+    const channel = new MessageChannel(), service = new MessageChannel(), notices = new MessageChannel();
+    port.postMessage({ version: MODULE_BROKER_VERSION, type: "spawn", pid: 11, port: channel.port2 }, [channel.port2]);
+    channel.port1.postMessage({
+      version: MODULE_BROKER_VERSION,
+      type: "start",
+      value: {
+        version: JS_PROCESS_PROTOCOL_VERSION,
+        type: "start",
+        launch: {
+          ...launch(),
+          artifacts: {
+            "a.wasm": { blob: new Blob([WASM]), module: null },
+            "b.wasm": { blob: new Blob([WASM]), module: null },
+            "pglite.data": { blob: dataBlob, module: null },
+          },
+        },
+        keys: {
+          "a.wasm": `${"1".repeat(64)}:8`,
+          "b.wasm": `${"2".repeat(64)}:8`,
+          "pglite.data": `${"3".repeat(64)}:65536`,
+        },
+        tls: null,
+        reach: 0,
+      },
+      port: service.port2,
+      attention: notices.port2,
+    }, [service.port2, notices.port2]);
+    await vi.waitFor(() => { expect(runners).toHaveLength(1); }, { interval: 2 });
+    const runner = runners[0];
+    if (runner === undefined) throw new Error("Missing runner");
+    const start = await runner.started.promise;
+    const artifacts: unknown = Reflect.get(Object(start["launch"]), "artifacts");
+    const artifact = (name: string): unknown => Reflect.get(Object(Reflect.get(Object(artifacts), name)), "module");
+    expect(artifact("a.wasm")).toBeInstanceOf(WebAssembly.Module);
+    expect(artifact("b.wasm")).toBeInstanceOf(WebAssembly.Module);
+    expect(artifact("pglite.data")).toBeNull();
+    expect(fullReadSpy).not.toHaveBeenCalled();
+    expect(peak).toBe(2);
+    channel.port1.close(); service.port1.close(); notices.port1.close();
+  });
 });

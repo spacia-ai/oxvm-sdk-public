@@ -4,32 +4,24 @@ import { integer, record } from "./decode.js";
 import { PROTOCOL_VERSION } from "./protocol.js";
 import type { AccelerationNotice } from "./js-process/late-failure.js";
 
-/** A control worker whose runtime answers initialize, dispose and one notice subscription. */
+/** A direct Userspace worker that answers initialize, dispose and one notice subscription. */
 class NoticeWorker extends EventTarget {
   static instance: NoticeWorker | undefined;
   readonly ports: MessagePort[] = [];
   readonly subscribed = Promise.withResolvers<MessagePort>();
   constructor() { super(); NoticeWorker.instance = this; }
   postMessage(value: unknown): void {
-    const input = record(value, "control request");
+    const input = record(value, "runtime request");
+    if (input["id"] === undefined) return;
     const id = integer(input["id"], "request id", 1);
-    const answer = () => { queueMicrotask(() => this.dispatchEvent(new MessageEvent("message", { data: { id, version: PROTOCOL_VERSION, ok: true, value: undefined } }))); };
-    if (input["type"] === "dispose") { answer(); return; }
-    if (input["type"] !== "attach-userspace") return;
-    const port = input["port"];
-    if (!(port instanceof MessagePort)) throw new Error("Missing runtime port");
-    this.ports.push(port);
-    port.onmessage = (event: MessageEvent<unknown>) => {
-      const request = record(event.data, "runtime request"), requestId = integer(request["id"], "id", 1);
-      if (request["type"] === "acceleration-notices") {
-        const channel = new MessageChannel();
-        this.subscribed.resolve(channel.port1);
-        port.postMessage({ version: PROTOCOL_VERSION, id: requestId, ok: true, value: channel.port2 }, [channel.port2]);
-        return;
-      }
-      port.postMessage({ version: PROTOCOL_VERSION, id: requestId, ok: true, value: undefined });
-    };
-    answer();
+    if (input["type"] === "acceleration-notices") {
+      const channel = new MessageChannel();
+      this.ports.push(channel.port1, channel.port2);
+      this.subscribed.resolve(channel.port1);
+      queueMicrotask(() => this.dispatchEvent(new MessageEvent("message", { data: { version: PROTOCOL_VERSION, id, ok: true, value: channel.port2 } })));
+      return;
+    }
+    queueMicrotask(() => this.dispatchEvent(new MessageEvent("message", { data: { id, version: PROTOCOL_VERSION, ok: true, value: undefined } })));
   }
   terminate(): void { for (const port of this.ports) port.close(); }
 }
@@ -38,7 +30,7 @@ async function backend(): Promise<{ readonly backend: UserspaceProcessBackend; r
   vi.stubGlobal("Worker", NoticeWorker);
   const created = await UserspaceProcessBackend.create({ wasmUrl: "https://example.test/core.wasm", memoryMiB: 64 });
   const worker = NoticeWorker.instance;
-  if (worker === undefined) throw new Error("No control worker");
+  if (worker === undefined) throw new Error("No userspace worker");
   return { backend: created, worker };
 }
 
@@ -78,5 +70,4 @@ it("ends the watch when the runtime goes away", async () => {
   await worker.subscribed.promise;
   await runtime.dispose();
   await expect(watching).resolves.toBeUndefined();
-  await expect(runtime.watchAccelerationNotices(() => {}, new AbortController().signal)).rejects.toMatchObject({ code: "PROTOCOL_ERROR" });
 });

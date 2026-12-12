@@ -3,12 +3,12 @@ import { USERSPACE_API_VERSION } from "../userspace-abi.js";
 import { VMError } from "../errors.js";
 import { decodeSnapshotRef, validateAppData } from "../protocol/snapshots.js";
 import { decodeLabel } from "./snapshot-manifest-fields.js";
-import { decodeSnapshotManifest, MAX_AGENT_STATE_BYTES, SNAPSHOT_CHUNK_BYTES, USERSPACE_SNAPSHOT_SCHEMA,
+import { decodeSnapshotManifest, MAX_AGENT_STATE_BYTES, SNAPSHOT_CHUNK_BYTES, USERSPACE_SNAPSHOT_SCHEMA, X86_USERSPACE_SNAPSHOT_SCHEMA, isUserspaceManifest,
   type ChunkRef, type UserspaceSnapshotManifest, type ObjectRef, type SnapshotStream } from "./snapshot-manifest.js";
 import type { SnapshotObjects } from "./snapshot-objects.js";
 
 import type {NativeSnapshotArea,OpenNativeCapture,SealNativeCapture} from "../protocol/native-capture.js";
-import { decodeNativeGraphVersion } from "../protocol/native-capture.js";
+import { decodeNativeGraphHeader, NATIVE_TARGET_CHECKPOINT_VERSION, type NativeGraphHeader } from "../protocol/native-capture.js";
 interface Cut {
   readonly time: number;
   readonly graph: number;
@@ -26,7 +26,7 @@ export class NativeSnapshotCapture {
   readonly #rootfs: UserspaceSnapshotManifest["rootfs"];
   readonly #chunks = { graph: new Map<number, ObjectRef>(), payloads: new Map<number, ObjectRef>() };
   #cut: Cut | undefined;
-  #version: number | undefined;
+  #header: NativeGraphHeader | undefined;
   #durable: UserspaceSnapshotManifest["durable"];
 
   constructor(objects: SnapshotObjects, request: OpenNativeCapture, rootfs: UserspaceSnapshotManifest["rootfs"]) {
@@ -48,10 +48,10 @@ export class NativeSnapshotCapture {
     if (data.byteLength === 0 || data.byteLength > SNAPSHOT_CHUNK_BYTES || expected !== undefined && data.byteLength !== expected) {
       invalid("Native snapshot chunk length or index is invalid");
     }
-    const version = area === "graph" && index === 0 ? decodeNativeGraphVersion(data) : undefined;
+    const header = area === "graph" && index === 0 ? decodeNativeGraphHeader(data) : undefined;
     const ref = await this.#objects.put(data);
     this.#chunks[area].set(index, ref);
-    if (version !== undefined) this.#version = version;
+    if (header !== undefined) this.#header = header;
   }
 
   /** Only the validated payload consolidator can carry a pinned immutable chunk forward. */
@@ -99,20 +99,22 @@ export class NativeSnapshotCapture {
 
   manifest(): UserspaceSnapshotManifest {
     const cut = this.#cut;
-    if (cut === undefined || this.#version === undefined) invalid("Native snapshot capture is incomplete");
+    if (cut === undefined || this.#header === undefined) invalid("Native snapshot capture is incomplete");
     const request = this.#request;
     const host = { ...(cut.attachment === undefined ? {} : { attachment: cut.attachment }),
       ...(cut.appData === undefined ? {} : { appData: cut.appData }) };
+    const { version, target } = this.#header;
+    const tagged = version >= NATIVE_TARGET_CHECKPOINT_VERSION;
     const manifest = decodeSnapshotManifest({
-      schema: USERSPACE_SNAPSHOT_SCHEMA, mode: "userspace", ...request.snapshot, kind: request.kind,
+      schema: tagged ? USERSPACE_SNAPSHOT_SCHEMA : X86_USERSPACE_SNAPSHOT_SCHEMA, mode: "userspace", ...request.snapshot, kind: request.kind,
       ...(request.label === undefined ? {} : { label: request.label }),
       capturedAtUnixMs: cut.time, parent: request.parentId ?? null,
-      compatibility: { format: "OXUC", version: this.#version, abiVersion: USERSPACE_API_VERSION, memoryBytes: request.memoryBytes },
+      compatibility: { format: "OXUC", version, abiVersion: USERSPACE_API_VERSION, memoryBytes: request.memoryBytes, ...(tagged ? { target } : {}) },
       graph: this.#stream("graph", cut.graph), payloads: this.#stream("payloads", cut.payloads), rootfs: this.#rootfs,
       ...(Object.keys(host).length === 0 ? {} : { host }),
       ...(this.#durable === undefined ? {} : { durable: this.#durable }),
     });
-    if (manifest.schema !== USERSPACE_SNAPSHOT_SCHEMA) invalid("Native snapshot format changed during capture");
+    if (!isUserspaceManifest(manifest)) invalid("Native snapshot format changed during capture");
     return manifest;
   }
 

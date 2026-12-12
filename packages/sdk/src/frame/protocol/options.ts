@@ -43,6 +43,7 @@ export function encodeFrameOptions(options: ValidatedVMOptions, page: string): R
   };
   if (options.mode === "system") return { ...common, vcpus: options.vcpus };
   return { ...common, commandInterceptors: builtInCommandInterceptors(options), ...(options.processLimitExplicit ? { limits: { maxProcesses: options.limits.maxProcesses } } : {}),
+    ...(options.target === undefined ? {} : { target: options.target }), ...(options.jitTier === undefined ? {} : { jitTier: options.jitTier }),
     ...(options.initialUser === undefined ? {} : { initialUser: options.initialUser }), ...(options.rootPersistence === undefined ? {} : { rootPersistence: options.rootPersistence }) };
 }
 
@@ -54,7 +55,7 @@ export function decodeFrameOptions(value: unknown, baseUrl: string): ValidatedVM
   const options = record(value, "frame VM options");
   const mode = options["mode"];
   if (mode !== "system" && mode !== "userspace") throw new VMError("PROTOCOL_ERROR", "frame VM mode is invalid");
-  exactKeys(options, ["mode", "network"], [...COMMON_KEYS, ...(mode === "system" ? ["vcpus", "restorePoint"] : ["limits", "initialUser", "rootPersistence", "restorePoint", "commandInterceptors"])]);
+  exactKeys(options, ["mode", "network"], [...COMMON_KEYS, ...(mode === "system" ? ["vcpus", "restorePoint"] : ["limits", "initialUser", "rootPersistence", "restorePoint", "commandInterceptors", "target", "jitTier"])]);
   const commands = options["commandInterceptors"];
   if (commands !== undefined && commands !== "auto" && commands !== "off") throw new VMError("PROTOCOL_ERROR", "The runtime frame accepts only built-in interceptor workers");
   const image = options["image"] === undefined ? undefined : decodeImage(options["image"], mode);

@@ -4,7 +4,7 @@ import type { UserspaceVM, RelayConnectionOptions, VMNetwork } from "./index.js"
 import type * as EngineAssets from "./engine-assets.js";
 import type { LoadedEngineAssets } from "./engine-assets.js";
 import { relayError } from "./runtime/relay-errors.js";
-import type { RuntimeVM } from "./runtime/vm-types.js";
+import type { ManagedImageBootOptions, RuntimeVM } from "./runtime/vm-types.js";
 import type { Workspace } from "./runtime/workspace.js";
 import type * as NativeExecution from "./native-execution.js";
 import type * as Licensing from "./license-admission.js";
@@ -47,7 +47,17 @@ vi.mock("./verified-image.js", async () => {
 vi.mock("./engine-assets.js", async importOriginal => ({
   ...await importOriginal<typeof EngineAssets>(),
   loadEngineAssets: (): Promise<LoadedEngineAssets> => Promise.resolve({
-    urls: new Map(["oxidevm_core.wasm", "oxidevm_core_shared.wasm", "oxidevm_netstack.wasm", "oxidevm_userspace.wasm", "oxidevm_userspace_shared.wasm"].map(name => [name, `blob:${name}`])),
+    urls: new Map([
+      "oxidevm_core.wasm",
+      "oxidevm_core_shared.wasm",
+      "oxidevm_netstack.wasm",
+      "oxidevm_userspace.wasm",
+      "oxidevm_userspace_shared.wasm",
+      "oxidevm_userspace_x86_64.wasm",
+      "oxidevm_userspace_x86_64_shared.wasm",
+      "oxidevm_userspace_arm64.wasm",
+      "oxidevm_userspace_arm64_shared.wasm",
+    ].map(name => [name, `blob:${name}`])),
     compile: () => Promise.resolve(new WebAssembly.Module(Uint8Array.of(0,97,115,109,1,0,0,0))),
     lazy: () => Promise.reject(new Error("unused")),
     dispose: () => { fake.assetsDisposed += 1; },
@@ -56,7 +66,25 @@ vi.mock("./engine-assets.js", async importOriginal => ({
 // Admission runs the engine module, which these fakes do not have; its rules have their own tests.
 vi.mock("./license-admission.js", () => ({ admitLicense: licensing.admit }));
 vi.mock("./retained-start.js", () => ({ inspectRetainedStart: () => Promise.resolve(null) }));
-vi.mock("./runtime/userspace-vm.js", () => ({ createUserspaceRuntimeVM: (options: unknown) => fake.create(options) }));
+vi.mock("./runtime/userspace-vm.js", () => ({
+  createUserspaceRuntimeVM: (options: unknown) => fake.create(options),
+  bootUserspaceRuntimeVM: async (
+    options: { readonly userspaceWasmModule?: WebAssembly.Module; readonly userspaceWasmUrl?: string },
+    boot: { readonly manifestUrl: string | URL; readonly options: ManagedImageBootOptions },
+    _profile?: unknown,
+    _jitInstall?: unknown,
+    _jitTier?: unknown,
+    _storage?: unknown,
+    licenseAdmission?: Licensing.AdmissionInput,
+  ) => {
+    const license = licenseAdmission === undefined
+      ? { tier: "development" as const }
+      : await licensing.admit(options.userspaceWasmModule ?? options.userspaceWasmUrl ?? "", licenseAdmission);
+    const vm = await fake.create(options);
+    const image = await vm.bootManagedImage(boot.manifestUrl, boot.options);
+    return { vm, image, license };
+  },
+}));
 vi.mock("./runtime/system-vm.js", () => ({ createSystemRuntimeVM: (options: unknown) => fake.create(options) }));
 
 it("is safe to import on the server and validates before creating browser workers", async () => {
@@ -137,7 +165,7 @@ describe("creation-time relay networking", () => {
       await vm.dispose();
     }
     expect(native.open).toHaveBeenCalledTimes(2);
-    expect(native.open).toHaveBeenCalledWith("/oxvm/runtime/", undefined);
+    expect(native.open).toHaveBeenCalledWith("/oxvm/runtime/", undefined, undefined);
   });
 
   it("reports unavailable automatic acceleration before creating the VM", async () => {

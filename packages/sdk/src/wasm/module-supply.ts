@@ -23,16 +23,64 @@ function files(descriptor: LaunchDescriptor): readonly { readonly file: string; 
   return [{ file: ADAPTER_FILE, pin: descriptor.adapter }, ...Object.entries(descriptor.artifacts).map(([file, pin]) => ({ file, pin }))];
 }
 
-/** Reads the files whose keys are `missing`, each once and in turn, so at most one is in flight. */
+/** Bounded number of pinned module artifacts fetched concurrently from the page origin. */
+const MAX_CONCURRENT_FETCHES = 4;
+
+/** Reads the files whose keys are `missing` with bounded concurrency, preserving deterministic error priority. */
 export async function readMissingFiles(descriptor: LaunchDescriptor, missing: readonly CopyKey[], signal: AbortSignal | undefined, fetcher: Fetcher = pageFetch): Promise<Readonly<Record<CopyKey, Blob>>> {
-  const wanted = new Set<string>(missing), supplied: Record<CopyKey, Blob> = {}, live = signal ?? new AbortController().signal;
+  const wanted = new Set<string>(missing);
+  const queued: { readonly key: CopyKey; readonly file: string; readonly pin: PinnedFile }[] = [];
+  const seen = new Set<CopyKey>();
   for (const { file, pin } of files(descriptor)) {
     const key = copyKey(pin);
-    if (!wanted.has(key) || Object.hasOwn(supplied, key)) continue;
-    const label = file === ADAPTER_FILE ? "The adapter bundle" : `Artifact ${file}`;
-    supplied[key] = new Blob([await readPinned(pin, label, file, fetcher, live)]);
+    if (!wanted.has(key) || seen.has(key)) continue;
+    seen.add(key);
+    queued.push({ key, file, pin });
   }
-  if (Object.keys(supplied).length !== wanted.size) throw new VMError("PROTOCOL_ERROR", "The VM asked for a file this module does not pin");
+  if (queued.length !== wanted.size) throw new VMError("PROTOCOL_ERROR", "The VM asked for a file this module does not pin");
+  if (queued.length === 0) return {};
+  if (queued.length === 1) {
+    const only = queued[0];
+    if (only === undefined) return {};
+    const label = only.file === ADAPTER_FILE ? "The adapter bundle" : `Artifact ${only.file}`;
+    const bytes = await readPinned(only.pin, label, only.file, fetcher, signal ?? new AbortController().signal);
+    return { [only.key]: new Blob([bytes]) };
+  }
+
+  const stop = new AbortController();
+  const live = signal === undefined ? stop.signal : AbortSignal.any([signal, stop.signal]);
+  const results = new Array<Blob | undefined>(queued.length);
+  const errors = new Array<{ readonly error: unknown } | undefined>(queued.length);
+  let cursor = 0;
+  const worker = async (): Promise<void> => {
+    for (;;) {
+      const index = cursor++;
+      const item = queued[index];
+      if (item === undefined || live.aborted) return;
+      const label = item.file === ADAPTER_FILE ? "The adapter bundle" : `Artifact ${item.file}`;
+      try {
+        results[index] = new Blob([await readPinned(item.pin, label, item.file, fetcher, live)]);
+      } catch (error: unknown) {
+        // Ignore synthetic abort rejections triggered by an earlier sibling's failure.
+        if (!stop.signal.aborted) {
+          errors[index] = { error };
+          stop.abort();
+        }
+        return;
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(MAX_CONCURRENT_FETCHES, queued.length) }, () => worker()));
+  const firstError = errors.find((entry): entry is { readonly error: unknown } => entry !== undefined);
+  if (firstError !== undefined) throw firstError.error;
+  if (signal?.aborted === true) throw new VMError("ABORTED", "Module file read cancelled");
+
+  const supplied: Record<CopyKey, Blob> = {};
+  for (let index = 0; index < queued.length; index += 1) {
+    const item = queued[index], blob = results[index];
+    if (item === undefined || blob === undefined) throw new VMError("PROTOCOL_ERROR", "Missing fetched module artifact");
+    supplied[item.key] = blob;
+  }
   return supplied;
 }
 

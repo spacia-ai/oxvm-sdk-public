@@ -59,7 +59,7 @@ export class ExecutableSources {
     let alias: string | undefined;
     for (const match of content.matchAll(/\/[/*]#\s+sourceURL=(\S+)/gu)) alias = match[1];
     if (generated && alias === undefined) return;
-    const key = this.#urls.pathToFileURL(path).href;
+    const key = path.startsWith("data:") ? path : this.#urls.pathToFileURL(path).href;
     const map = loadApplicationSourceMap(generated && alias !== undefined ? this.#key(alias) : path, content, this.#read);
     const identities = alias === undefined ? [key] : [key, this.#key(alias)];
     // Whatever these identities held is replaced: a reloaded file's earlier map is not counted beside its new one.

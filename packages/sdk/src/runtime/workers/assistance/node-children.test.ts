@@ -278,7 +278,7 @@ it("does not emit a child error when a concurrent group signal has already retir
   expect(errors).toEqual([]);
 });
 
-it("admits detached and ignored-stdio native children by acknowledging their output for them", async () => {
+it("rejects detached spawn on a transport without sessions and acknowledges ignored output", async () => {
   let receive: ((event: AssistanceEvent) => void) | undefined;
   const operations: AssistanceOperation[] = [];
   const runtime = createNativeChildren({
@@ -286,7 +286,9 @@ it("admits detached and ignored-stdio native children by acknowledging their out
     callSync(operation): AssistanceResult { operations.push(operation); return { kind: "spawned", child: 1, pid: 42 }; },
     call(operation): Promise<AssistanceResult> { operations.push(operation); return Promise.resolve({ kind: "unit" }); },
   }, createAsyncContext(), { PATH: "/bin" });
-  const child = runtime.spawn("/usr/bin/node", ["-e", "setInterval(() => {}, 1000)"], { detached: true, stdio: "ignore" });
+  expect(() => runtime.spawn("/bin/true", [], { detached: true })).toThrow(expect.objectContaining({ code: "FEATURE_NOT_AVAILABLE" }));
+  expect(operations).toEqual([]);
+  const child = runtime.spawn("/usr/bin/node", ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
   expect(child.stdin).toBeNull(); expect(child.stdout).toBeNull(); expect(child.stderr).toBeNull();
   expect(child.stdio).toEqual([null, null, null]);
   const identity = { session: "11111111-2222-4333-8444-555555555555", generation: 1, process: 1 };

@@ -1,11 +1,11 @@
 {
   "schemaVersion": 1,
-  "engineSource": "b4ef210c846573232af14c33ec0e0dfff34f4c93",
+  "engineSource": "bff8f2c02c525734d9637449a3361a834b9b9f1c",
   "files": [
     {
       "path": "spec/acceleration/node-options.vectors.tsv",
       "copy": "packages/sdk/src/runtime/protocol/node-options.vectors.tsv",
-      "sha256": "144770b81abd974dad968752273edd9e098f4b0d0377dc1d7cdb5d779ba12079"
+      "sha256": "1852f96b9e9ddbfb937d51a497926a86c26b5363fc0ac3854457dd0047e5a395"
     }
   ]
 }

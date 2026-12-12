@@ -67,7 +67,12 @@ function invalid(argument: string): TypeError {
 
 /** The default listener is removable through ordinary process EventEmitter APIs.
  * Suppressing console output never suppresses delivery to application listeners. */
-export function createWarningPrinter(process: NodeProcess, write: (text: string) => void, pid: () => number) {
+export function createWarningPrinter(
+  process: NodeProcess,
+  write: (text: string) => void,
+  pid: () => number,
+  disabledWarnings: ReadonlySet<string> = new Set(),
+) {
   let helperShown = false;
   return function onWarning(warning: unknown): void {
     if (!(warning instanceof Error)) return;
@@ -75,6 +80,7 @@ export function createWarningPrinter(process: NodeProcess, write: (text: string)
     if (deprecation && (process.noDeprecation ?? false)) return;
     const trace = process.traceProcessWarnings || (deprecation && process.traceDeprecation);
     const code: unknown = Reflect.get(warning, "code");
+    if (disabledWarnings.has(warning.name) || (typeof code === "string" && disabledWarnings.has(code))) return;
     const detail: unknown = Reflect.get(warning, "detail");
     const coded = Boolean(code);
     if (typeof code === "symbol") throw new TypeError("Cannot convert a Symbol value to a string");

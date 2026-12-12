@@ -1,12 +1,12 @@
 // Generated from immutable, independently authenticated release inputs.
 export const starterRelease: unknown = {
   "schemaVersion": 2,
-  "sdkVersion": "0.0.45",
-  "engineRelease": "21fee3d0a9ecce50044eb9d6e6dffb6aee6c6f89ce1d6df6c30c0cb648cb9516",
+  "sdkVersion": "0.0.46",
+  "engineRelease": "fdfb92103d1f1a44f9be47235b2f95472be9b21b383bbec2170fc84d8a226ead",
   "engineCompliance": {
-    "url": "https://cdn.oxvm.dev/engine/21fee3d0a9ecce50044eb9d6e6dffb6aee6c6f89ce1d6df6c30c0cb648cb9516/compliance/3287f31e74f1154fb06bd12c6e62ae8926c24e79778ab8779ce19ddad7e3ab5f/compliance.json",
+    "url": "https://cdn.oxvm.dev/engine/fdfb92103d1f1a44f9be47235b2f95472be9b21b383bbec2170fc84d8a226ead/compliance/6372364c13b44444daf3c3e65eb59605f945c03f9ab158f03cf3feb1f200b6e6/compliance.json",
     "bytes": 746,
-    "sha256": "3287f31e74f1154fb06bd12c6e62ae8926c24e79778ab8779ce19ddad7e3ab5f"
+    "sha256": "6372364c13b44444daf3c3e65eb59605f945c03f9ab158f03cf3feb1f200b6e6"
   },
   "image": {
     "mode": "userspace",

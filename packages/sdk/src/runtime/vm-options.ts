@@ -195,13 +195,21 @@ function decodeRuntimeVMOptions(value: unknown): RuntimeVMOptions {
   exactKeys(
     options,
     ["mode", "workspaceId", "memoryMiB", "network"],
-    ["relayUrl", "relayPolicy", "previewOrigin", "previewIsolation", "userspaceWasmUrl", "userspaceSharedWasmUrl", "limits", "ephemeral", "workspaceInUse", "initialUser", "rootPersistence", "interceptors", "nativeExecutionPort", "nativeOperationSet"],
+    ["relayUrl", "relayPolicy", "previewOrigin", "previewIsolation", "userspaceWasmUrl", "userspaceSharedWasmUrl", "userspaceWasmModule", "limits", "ephemeral", "workspaceInUse", "initialUser", "rootPersistence", "interceptors", "nativeExecutionPort", "nativeOperationSet", "target", "cpus"],
   );
+  const target = options["target"];
+  if (target !== undefined && target !== "android-arm64") throw new VMError("INVALID_ARGUMENT", "Unsupported Userspace target");
+  const cpus = options["cpus"] === undefined ? undefined : integer(options["cpus"], "cpus", 1, 8);
   const userspaceWasmUrl = optionalString(options["userspaceWasmUrl"], "userspaceWasmUrl");
   const userspaceSharedWasmUrl = optionalString(
     options["userspaceSharedWasmUrl"],
     "userspaceSharedWasmUrl",
   );
+  const rawModule = options["userspaceWasmModule"];
+  if (rawModule !== undefined && !(rawModule instanceof WebAssembly.Module)) {
+    throw new VMError("INVALID_ARGUMENT", "userspaceWasmModule must be a WebAssembly.Module");
+  }
+  const userspaceWasmModule = rawModule;
   const limits = decodeUserspaceLimits(options["limits"]);
   const nativeExecutionPort = options["nativeExecutionPort"];
   if (nativeExecutionPort !== undefined && !(nativeExecutionPort instanceof MessagePort)) throw new VMError("INVALID_ARGUMENT", "Native execution port must be a MessagePort");
@@ -218,11 +226,17 @@ function decodeRuntimeVMOptions(value: unknown): RuntimeVMOptions {
   if (rootPersistence === "persistent" && options["ephemeral"] === true) {
     throw new VMError("INVALID_ARGUMENT", "Persistent root storage requires a durable workspace");
   }
+  if (target === "android-arm64" && (initialUser === "root" || options["interceptors"] !== undefined)) {
+    throw new VMError("INVALID_ARGUMENT", "Android ARM64 requires ordinary guest credentials and supports only the native execution port");
+  }
   return {
     ...common,
     mode,
+    ...(target === undefined ? {} : { target }),
+    ...(cpus === undefined ? {} : { cpus }),
     ...(userspaceWasmUrl === undefined ? {} : { userspaceWasmUrl }),
     ...(userspaceSharedWasmUrl === undefined ? {} : { userspaceSharedWasmUrl }),
+    ...(userspaceWasmModule === undefined ? {} : { userspaceWasmModule }),
     ...(limits === undefined ? {} : { limits }),
     ...(nativeExecutionPort === undefined ? {} : { nativeExecutionPort }),
     ...(nativeOperationSet === undefined ? {} : { nativeOperationSet }),

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { decodeSnapshotManifest, type SnapshotManifest } from "../snapshot-manifest.js";
+import { decodeSnapshotManifest, USERSPACE_SNAPSHOT_SCHEMA, type SnapshotManifest } from "../snapshot-manifest.js";
 import { backupFixture, hash, NOW, testSigner } from "./backup.test-support.js";
 import { encodeShippedManifest, shippedSigningBytes, verifyShippedManifest } from "./shipped.js";
 import { chunkStream, findImageRanges, withoutRanges, type ShippedTransport } from "./shipped-transport.js";
@@ -68,7 +68,7 @@ describe("shipped restore point manifests", () => {
       ["a newer format", edited('"formatVersion":1', '"formatVersion":3'), "shipped-newer"],
       ["version 2 without its transport", edited('"formatVersion":1', '"formatVersion":2'), "shipped-damaged"],
       ["an older format", edited('"formatVersion":1', '"formatVersion":0'), "shipped-older"],
-      ["a newer restore point schema", edited('"schema":2', '"schema":5'), "shipped-newer"],
+      ["a newer restore point schema", edited('"schema":2', `"schema":${String(USERSPACE_SNAPSHOT_SCHEMA + 1)}`), "shipped-newer"],
       ["another format", edited('"oxidevm-shipped-snapshot"', '"oxidevm-backup"'), "shipped-damaged"],
       ["not JSON", new TextEncoder().encode("{"), "shipped-damaged"],
       ["another image version", await published(key, shippedSnapshot({ disk: { ...diskOf(), image: { id: "alpine", version: "2026.11.01" } } })), "shipped-incompatible"],

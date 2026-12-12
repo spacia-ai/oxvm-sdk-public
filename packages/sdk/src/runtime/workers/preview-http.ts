@@ -1,4 +1,4 @@
-import { decodeRequest, decodeWebSocketRequest, encodeHead, encodeUpgradeHead, parseHead, rewriteResponseHeaders, HOP_HEADERS, MAX_HEADER_BYTES, RESPONSE_STRIP_HEADERS, type PreviewRequest, type PreviewWebSocketRequest } from "./preview-http-codec.js";
+import { decodeRequest, decodeWebSocketRequest, encodeHead, encodeUpgradeHead, parseHead, rewriteResponseHeaders, HOP_HEADERS, MAX_HEADER_BYTES, RESPONSE_STRIP_HEADERS, type ForwardingOptions, type PreviewRequest, type PreviewWebSocketRequest } from "./preview-http-codec.js";
 import { exactKeys, integer, record, string } from "../decode.js";
 import { VMError } from "../errors.js";
 import type {
@@ -17,11 +17,8 @@ export interface PreviewRuntimePort {
   request(operation: PreviewRuntimeOperation, signal?: AbortSignal): Promise<PreviewRuntimeCompletion>;
 }
 
-/** A session's forwarding identity and cookie custody. The guest always sees a
- * localhost client (preview-http-codec); without an origin no URL is mapped and
- * cookies pass through untouched. */
-export interface PreviewSessionOptions {
-  readonly origin?: URL;
+/** A session's origin mapping and cookie custody. */
+export interface PreviewSessionOptions extends Pick<ForwardingOptions, "origin" | "guestHostname"> {
   readonly jar?: PreviewCookieJar;
 }
 import type { PreviewCookieJar } from "./preview-cookies.js";
@@ -38,11 +35,13 @@ export function servePreviewSession(session: MessagePort, guestPort: number, run
     const controller = new AbortController();
     controllers.add(controller);
     const operation = "protocols" in request
-      ? proxyWebSocket(request, guestPort, runtime, controller.signal)
+      ? proxyWebSocket(request, guestPort, runtime, controller.signal, options)
       : proxy(request, guestPort, runtime, controller.signal, options);
     void operation.finally(() => controllers.delete(controller));
   };
   session.start();
+  // A separately deployed preview host adds WebSocket client context only after this message.
+  session.postMessage({ kind: "websocket-client-context", version: 1 });
   return () => {
     for (const controller of controllers) controller.abort();
     controllers.clear();
@@ -64,7 +63,7 @@ async function proxy(request: PreviewRequest, guestPort: number, runtime: Previe
     const browserCookie = request.headers.find(([name]) => name === "cookie")?.[1];
     const cookie = options.jar === undefined ? browserCookie : options.jar.cookieHeader(request.path, request.client, browserCookie);
     await writeAll(runtime, target, encodeHead(request, guestPort, {
-      ...(options.origin === undefined ? {} : { origin: options.origin }), ...(cookie === undefined ? {} : { cookie }),
+      ...options, ...(cookie === undefined ? {} : { cookie }),
     }), signal);
     let requestBytes = 0;
     let sequence = 1;
@@ -104,7 +103,7 @@ async function proxy(request: PreviewRequest, guestPort: number, runtime: Previe
   }
 }
 
-async function proxyWebSocket(request: PreviewWebSocketRequest, guestPort: number, runtime: PreviewRuntimePort, signal: AbortSignal): Promise<void> {
+async function proxyWebSocket(request: PreviewWebSocketRequest, guestPort: number, runtime: PreviewRuntimePort, signal: AbortSignal, options: PreviewSessionOptions): Promise<void> {
   const done = new AbortController();
   const operationSignal = AbortSignal.any([signal, done.signal]);
   const inbox = new WebSocketInbox(request.port, operationSignal);
@@ -114,7 +113,11 @@ async function proxyWebSocket(request: PreviewWebSocketRequest, guestPort: numbe
     target = await open(runtime, guestPort, operationSignal);
     const keyBytes = crypto.getRandomValues(new Uint8Array(16));
     const key = btoa(String.fromCharCode(...keyBytes));
-    await writeAll(runtime, target, encodeUpgradeHead(request, guestPort, key), operationSignal);
+    const cookie = request.client === undefined || request.client.frame === "none"
+      ? undefined : options.jar?.cookieHeader(request.path, request.client, undefined);
+    await writeAll(runtime, target, encodeUpgradeHead(request, guestPort, key, {
+      ...options, ...(cookie === undefined ? {} : { cookie }),
+    }), operationSignal);
     const guest = new GuestBytes(runtime, target, operationSignal);
     const response = parseHead(await guest.until(new Uint8Array([13, 10, 13, 10]), MAX_HEADER_BYTES));
     const selected = response.headers.find(([name]) => name === "sec-websocket-protocol")?.[1] ?? "";

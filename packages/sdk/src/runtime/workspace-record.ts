@@ -5,16 +5,33 @@ import { VMError } from "./errors.js";
 export interface FileOwnership { readonly uid: number; readonly gid: number }
 export interface FileTimes { readonly accessNs: string; readonly modificationNs: string }
 
+const TIMES_KEYS = ["accessNs", "modificationNs"] as const;
+
 function timestamp(value: unknown): string {
   const input = string(value, "workspace timestamp");
-  if (!/^(?:0|-?[1-9][0-9]{0,18})$/u.test(input)) throw protocolError("Invalid workspace timestamp");
-  const number = BigInt(input);
-  if (number < -(1n << 63n) || number >= 1n << 63n) throw protocolError("Workspace timestamp is outside i64");
+  const len = input.length;
+  if (len === 0) throw protocolError("Invalid workspace timestamp");
+  if (len === 1 && input.charCodeAt(0) === 48) return input;
+  const neg = input.charCodeAt(0) === 45;
+  const start = neg ? 1 : 0;
+  const digits = len - start;
+  if (digits < 1 || digits > 19) throw protocolError("Invalid workspace timestamp");
+  const first = input.charCodeAt(start);
+  if (first < 49 || first > 57) throw protocolError("Invalid workspace timestamp");
+  for (let i = start + 1; i < len; i += 1) {
+    const code = input.charCodeAt(i);
+    if (code < 48 || code > 57) throw protocolError("Invalid workspace timestamp");
+  }
+  // Any 1..18-digit decimal integer fits strictly inside signed i64 without BigInt allocation.
+  if (digits === 19) {
+    const number = BigInt(input);
+    if (number < -(1n << 63n) || number >= 1n << 63n) throw protocolError("Workspace timestamp is outside i64");
+  }
   return input;
 }
 
 export function decodeFileTimes(value: unknown): FileTimes {
-  const times = record(value, "workspace timestamps"); exactKeys(times, ["accessNs", "modificationNs"]);
+  const times = record(value, "workspace timestamps"); exactKeys(times, TIMES_KEYS);
   return { accessNs: timestamp(times["accessNs"]), modificationNs: timestamp(times["modificationNs"]) };
 }
 

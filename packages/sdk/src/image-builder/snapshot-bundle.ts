@@ -8,7 +8,7 @@ import {gunzipExact} from "../runtime/workers/snapshot-archive/gzip.js";
 import {MAX_STORED_OVERHEAD_BYTES} from "../runtime/workers/snapshot-archive/manifest.js";
 import {MAX_BACKUP_MANIFEST_BYTES} from "../runtime/workers/snapshot-archive/manifest.js";
 import {rebuildChunk,type ShippedImageRange} from "../runtime/workers/snapshot-archive/shipped-transport.js";
-import {SNAPSHOT_CHUNK_BYTES,USERSPACE_SNAPSHOT_SCHEMA} from "../runtime/workers/snapshot-manifest.js";
+import {SNAPSHOT_CHUNK_BYTES,isUserspaceManifest} from "../runtime/workers/snapshot-manifest.js";
 import {inspectImageFiles,type InspectedImageFiles} from "./bundle.js";
 import {readBundleFile,localBundlePath} from "./bundle-files.js";
 import {hash,hashFile} from "./files.js";
@@ -69,9 +69,9 @@ export async function readSnapshotState(directory:string,index:SnapshotBundleInd
   const shipped=await verifyShippedManifest(manifest,{name:index.name,trusted:{keyId:index.trust.keyId,publicKey:imagePublicKeyBytes(index.trust)},image:snapshotImageExpectation(image),nowUnixMs:Date.now()});
   if(shipped.snapshot.id!==index.source.id||shipped.snapshot.createdAt!==index.source.createdAt)throw new VMError("PROTOCOL_ERROR","Captured source identity differs");
   const summary=capturedSummary(shipped.snapshot);
-  if(shipped.snapshot.schema===USERSPACE_SNAPSHOT_SCHEMA&&shipped.snapshot.rootfs.manifest.sha256!==index.image.manifestSHA256)throw new VMError("PROTOCOL_ERROR","Native state does not retain the original image manifest");
+  if(isUserspaceManifest(shipped.snapshot)&&shipped.snapshot.rootfs.manifest.sha256!==index.image.manifestSHA256)throw new VMError("PROTOCOL_ERROR","Native state does not retain the original image manifest");
   if(index.compatibility.stateSchema!==shipped.snapshot.schema||index.compatibility.stateFormatVersion!==summary.stateFormatVersion
-    ||shipped.snapshot.schema===USERSPACE_SNAPSHOT_SCHEMA&&index.compatibility.wasmAPI!==shipped.snapshot.compatibility.abiVersion)throw new VMError("PROTOCOL_ERROR","State compatibility differs from the captured archive");
+    ||isUserspaceManifest(shipped.snapshot)&&index.compatibility.wasmAPI!==shipped.snapshot.compatibility.abiVersion)throw new VMError("PROTOCOL_ERROR","State compatibility differs from the captured archive");
   if(index.vm.memoryMiB!==summary.memoryMiB||("vcpus" in index.vm?index.vm.vcpus??1:1)!==summary.vcpus)throw new VMError("PROTOCOL_ERROR","Captured geometry differs from its admission");
   const chunks=index.artifacts.filter(artifact=>artifact.url.startsWith("snapshot/chunks/"));
   if(chunks.length!==shipped.objects.length)throw new VMError("PROTOCOL_ERROR","Snapshot object inventory differs");
@@ -93,7 +93,7 @@ export async function readSnapshotState(directory:string,index:SnapshotBundleInd
 /** Rebuilds every payload chunk of a start that leaves image files out, as an installer will. */
 async function verifyTransportedPayloads(directory:string,shipped:ShippedManifest,image:InspectedImageFiles,signal?:AbortSignal):Promise<void> {
   const transport=shipped.transport;
-  if(transport===undefined||shipped.snapshot.schema!==USERSPACE_SNAPSHOT_SCHEMA)return;
+  if(transport===undefined||!isUserspaceManifest(shipped.snapshot))return;
   const literal=new Map<number,Uint8Array>();
   const literalChunk=async(index:number):Promise<Uint8Array>=>{
     const cached=literal.get(index);if(cached!==undefined)return cached;

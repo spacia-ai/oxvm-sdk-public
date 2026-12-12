@@ -93,6 +93,16 @@ async function dispatchCommon(request: CommonRequest, context: DispatchContext):
       if (preview === undefined) throw new VMError("INVALID_ARGUMENT", "no open preview has that id");
       return preview.setSiteAccess(request.access, { signal });
     }
+    case "preview.fetch": {
+      const preview = context.previews.get(request.preview);
+      if (preview === undefined) throw new VMError("INVALID_ARGUMENT", "no open preview has that id");
+      return preview.fetch(request.path, {
+        ...(request.method === undefined ? {} : { method: request.method }),
+        ...(request.headers === undefined ? {} : { headers: request.headers }),
+        ...(request.body === undefined ? {} : { body: request.body }),
+        signal,
+      });
+    }
     case "preview.close": {
       const preview = context.previews.get(request.preview);
       context.previews.delete(request.preview);

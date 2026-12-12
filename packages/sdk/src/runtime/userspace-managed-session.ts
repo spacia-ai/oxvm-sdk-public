@@ -16,10 +16,12 @@ interface NativeManagedHost {
   readonly control: WorkerClient<ControlOperations>;
   readonly storage: WorkerClient<StorageOperations>;
   readonly rootPersistence: "ephemeral" | "persistent";
+  readonly target?: "android-arm64";
   observe(listener: (event: SnapshotEvent) => void, signal: AbortSignal): Promise<void>;
   attachProcess(key: number, terminal: boolean, tail: Uint8Array, signal?: AbortSignal): Promise<ProcessHandle>;
   /** Retires browser preview/watch bindings after native publication. */
   restored(): Promise<void>;
+  onConfigured?(rootTreeSha256: string): void;
 }
 
 export type UserspaceManagedImageInfo = ManagedImageInfo & { readonly start: ManagedStart };
@@ -64,9 +66,13 @@ export class UserspaceManagedSession {
       ...(options.imagePreparation === undefined ? {} : { imagePreparation: options.imagePreparation }),
       boot: resume === "pre-resume" || resume === "fresh-image" || resume === "update-image" ? resume : "live",
     }, { signal });
+    if ((prepared.cpuProfile === "android-arm64") !== (this.#host.target === "android-arm64")) {
+      throw new VMError("INVALID_ARGUMENT", "The image CPU profile does not match the Userspace target");
+    }
     assertImageNativeUtilities(prepared.nativeUtilities);
     const configure = async (cancellation = signal) => {
       if (this.#configured) return;
+      if (engineReady !== undefined) await engineReady;
       const rootfs = prepared.metadata.slice();
       await this.#host.control.request("configure-userspace-checkpoints", {
         mount: { rootTreeSha256: prepared.rootTreeSha256, workspaceBaseSha256: prepared.workspaceBaseSha256 ?? prepared.rootTreeSha256,
@@ -74,6 +80,7 @@ export class UserspaceManagedSession {
         destination: { manifestUrl: href, trusted },
       }, { signal: cancellation, transfer: [rootfs.buffer], cancellation: "settled" });
       this.#configured = true;
+      this.#host.onConfigured?.(prepared.rootTreeSha256);
     };
     if (options.imagePreparation === "before-ready") {
       if (engineReady === undefined) {
@@ -96,6 +103,11 @@ export class UserspaceManagedSession {
       },
       coldBoot: async boot => {
         const selected = await this.#host.storage.request("select-userspace-files", { boot, rootTreeSha256: prepared.rootTreeSha256, rootPersistence: this.#host.rootPersistence }, { signal, cancellation:"settled" });
+        if (selected.directReady === true) {
+          report?.({ step: "boot" }); await configure();
+          coldDetails = await this.#host.control.request("start-userspace-cold", { directReady: true }, { signal, cancellation: "settled" });
+          return;
+        }
         try {
           report?.({ step: "boot" }); await configure();
           coldDetails = await this.#host.control.request("start-userspace-cold", {sourceId:selected.sourceId}, {signal, cancellation:"settled"});

@@ -26,7 +26,8 @@ function code(run: () => unknown): string {
 }
 
 it("rejects the previous frame protocol before it can drop trace requests", () => {
-  expect(FRAME_PROTOCOL_VERSION).toBe(19);
+  expect(FRAME_PROTOCOL_VERSION).toBe(21);
+  expect(code(() => negotiateFrameProtocol({ kind: "oxidevm-runtime-ready", protocol: { min: 19, max: 19 } }))).toBe("FEATURE_NOT_AVAILABLE");
   // Protocol 19 carries preview site access (ADR 0030); a protocol 18 frame would refuse exposePort's siteAccess and preview.sites.
   expect(code(() => negotiateFrameProtocol({ kind: "oxidevm-runtime-ready", protocol: { min: 18, max: 18 } }))).toBe("FEATURE_NOT_AVAILABLE");
   expect(code(() => decodeFrameConnectReply({ v: 18, type: "accepted", engineReleaseId: "b".repeat(64) }))).toBe("FEATURE_NOT_AVAILABLE");
@@ -67,7 +68,7 @@ describe("frame handshake", () => {
     // A frame of the previous release, which speaks only protocol 1, is refused before connecting.
     expect(code(() => negotiateFrameProtocol({ ...ready, protocol: { min: 1, max: 1 } }))).toBe("FEATURE_NOT_AVAILABLE");
     // Protocol 6 preserves byte progress and distinguishes checkpoint downloads.
-    expect(FRAME_PROTOCOL_VERSION).toBe(19);
+    expect(FRAME_PROTOCOL_VERSION).toBe(21);
     expect(code(() => negotiateFrameProtocol({ ...ready, protocol: { min: 9, max: 9 } }))).toBe("FEATURE_NOT_AVAILABLE");
     expect(code(() => negotiateFrameProtocol({ ...ready, protocol: { min: 8, max: 8 } }))).toBe("FEATURE_NOT_AVAILABLE");
     expect(code(() => negotiateFrameProtocol({ ...ready, protocol: { min: 7, max: 7 } }))).toBe("FEATURE_NOT_AVAILABLE");
@@ -208,7 +209,7 @@ describe("frame values", () => {
     expect(decoded.type === "save-failed" && decoded.error).toBeInstanceOf(VMError);
   });
   it("frame protocol 19 carries busy automatic save pauses with their cause, and quota pauses as before", () => {
-    expect(FRAME_PROTOCOL_VERSION).toBe(19);
+    expect(FRAME_PROTOCOL_VERSION).toBe(21);
     const busy = { type: "auto-save-paused", reason: "busy", cause: "not-quiesced", retryInMilliseconds: 60_000 } as const;
     const quota = { type: "auto-save-paused", reason: "quota", retryInMilliseconds: 60_000 } as const;
     expect(decodeSnapshotEvent(encodeSnapshotEvent(busy))).toEqual(busy);
@@ -247,7 +248,7 @@ it("frame protocol 15 carries common starts and Userspace cold-workspace details
 describe("preview site access (frame protocol 19, ADR 0030)", () => {
   const v = FRAME_PROTOCOL_VERSION;
   it("decodes preview.sites and exposePort with siteAccess", () => {
-    expect(FRAME_PROTOCOL_VERSION).toBe(19);
+    expect(FRAME_PROTOCOL_VERSION).toBe(21);
     expect(decodeFrameMessage(frameRequest(1, { type: "exposePort", port: 3000 }))).toEqual({ type: "exposePort", id: 1, port: 3000 });
     // The frame decodes the page's access at its own boundary, into the canonical form.
     expect(decodeFrameMessage({ v, id: 2, type: "exposePort", port: 3000, siteAccess: { kind: "sites", sites: ["B.example.com", "a.example.com"] } }))
@@ -267,7 +268,7 @@ describe("preview site access (frame protocol 19, ADR 0030)", () => {
     expect(code(() => decodeFrameMessage({ v: 18, id: 8, type: "preview.sites", preview: 1, access: { kind: "any" } }))).toBe("PROTOCOL_ERROR");
   });
   it("refuses preview.sites with an extra key", () => {
-    expect(FRAME_PROTOCOL_VERSION).toBe(19);
+    expect(FRAME_PROTOCOL_VERSION).toBe(21);
     const request = frameRequest(1, { type: "preview.sites", preview: 1, access: { kind: "any" } });
     expect(code(() => decodeFrameMessage({ ...request, extra: true }))).toBe("PROTOCOL_ERROR");
     expect(code(() => decodeFrameMessage({ ...request, siteAccess: { kind: "any" } }))).toBe("PROTOCOL_ERROR");

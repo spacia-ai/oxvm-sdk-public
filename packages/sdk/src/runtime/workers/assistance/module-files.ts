@@ -1,3 +1,7 @@
+import type { NativeAddonLoader } from "./node-addon-initializer.js";
+import { nodeDataModuleSource } from "../../protocol/node-data-url.js";
+import { lateFailureError } from "../../js-process/late-failure.js";
+
 /** Canonical Linux resolution and authoritative bytes, supplied by the task's
  * file owner. Runtime module instances never own filesystem state. */
 export type ModuleFormat = "commonjs" | "module" | "json";
@@ -19,9 +23,23 @@ export function moduleLocation(identity: string): { readonly path: string; reado
   return at === -1 ? { path: identity, suffix: "" } : { path: identity.slice(0, at), suffix: identity.slice(at + 1) };
 }
 
+/** An opaque module URL carries its own identity. Only guest files use a POSIX path and a separate suffix. */
+export function moduleURL(identity: string, fileURL: (path: string) => string): string {
+  if (identity.startsWith("node:") || identity.startsWith("data:")) return identity;
+  const { path, suffix } = moduleLocation(identity);
+  return fileURL(path) + suffix;
+}
+
+/** Only ESM can load these bytes. A CommonJS request still goes through Node's file resolver. */
+export function readDataModule(url: string): ModuleSource {
+  const source = nodeDataModuleSource(url);
+  if (source === undefined) throw lateFailureError("unadmitted-module", "Unsupported JavaScript data URL", "ESM data URL");
+  return { format: "module", source };
+}
+
 export interface LocalModuleFiles {
   readonly dependencies?: ModuleDependencyIdentity;
-  readonly loadNative?: (path: string) => unknown;
+  readonly loadNative?: NativeAddonLoader;
   /** A path or a built-in's `node:` name; for kind "import" a `moduleIdentity`, whose file `read` takes. */
   resolve(specifier: string, parent: string, kind: "require" | "import"): string;
   /** `kind` is how the module is loaded when the caller knows it; Node admits fewer extensions to `import`. */

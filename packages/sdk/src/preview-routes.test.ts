@@ -13,9 +13,10 @@ function fixture() {
   // The session a route opens keeps the access of its last change, as the session's Service Worker does.
   const session: { access: PreviewSiteAccess } = { access: { kind: "none" } };
   const setSiteAccess = vi.fn<RuntimePreviewHandle["setSiteAccess"]>(access => { session.access = access; return Promise.resolve(); });
+  const fetch = vi.fn<RuntimePreviewHandle["fetch"]>(() => Promise.resolve({ status: 200, statusText: "OK", headers: [], body: new Uint8Array() }));
   // A public handle watches the page that frames its preview itself, as a hosted frame's handle must, so it never asks the runtime's.
   const watchBlockedSites = () => Promise.reject(new VMError("PROTOCOL_ERROR", "a public handle watches its page itself"));
-  const opened = vi.fn<RuntimeVM["exposePort"]>(port => Promise.resolve({ url: new URL(`https://session.preview.test/${port}`), setSiteAccess, watchBlockedSites, close }));
+  const opened = vi.fn<RuntimeVM["exposePort"]>(port => Promise.resolve({ url: new URL(`https://session.preview.test/${port}`), fetch, setSiteAccess, watchBlockedSites, close }));
   const readers = new Set<(value: typeof ports) => void>();
   const runtime: Pick<RuntimeVM, "listeningPorts" | "watchListeningPorts" | "exposePort"> = {
     listeningPorts: () => Promise.resolve(ports), exposePort: opened,

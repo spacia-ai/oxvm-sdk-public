@@ -210,8 +210,8 @@ export function createMemoryFiles(tree: Readonly<Record<string, Seed>> = {}, cwd
   const queue: (() => void)[] = [];
   const dispatch = (callback: () => void): void => { queue.push(callback); queueMicrotask(() => { queue.shift()?.(); }); };
   const context = createAsyncContext();
-  const files = createSyncFiles(operation => linux.call(operation), () => cwd, 10, inspectValue);
-  const asynchronous = createAsyncFiles(operation => Promise.resolve().then(() => linux.call(operation)), () => cwd, context, retain, dispatch, { copyOpenMode: 10, inspect: inspectValue });
+  const files = createSyncFiles(operation => linux.call(operation), () => cwd, { copy: 10 }, inspectValue);
+  const asynchronous = createAsyncFiles(operation => Promise.resolve().then(() => linux.call(operation)), () => cwd, context, retain, dispatch, { openModes: { copy: 10 }, inspect: inspectValue });
   return { linux, files, asynchronous, retain, dispatch, held, context };
 }
 

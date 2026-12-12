@@ -1,3 +1,5 @@
+import { bufferedFs } from "./buffered-fs.js";
+import { emscriptenFs, toEmscriptenStats } from "./emscripten-fs.js";
 import { emscriptenErrno, linuxErrno } from "./errno.js";
 import { createDirectoryAtomically, syncPath } from "./directory.js";
 import { readExactly, readFrame, writeFrame } from "./framing.js";
@@ -9,6 +11,9 @@ import { handshakeSync, tlsSession } from "./tls.js";
 import { admit, admitShape, AdmissionError, compile, LIMITS, readProgram, ROOT_PREOPEN, run } from "./wasi/index.js";
 
 export type { AtomicDirectory } from "./directory.js";
+export type { BufferedFsDiagnostics, BufferedFsHost, BufferedFsMode, BufferedFsOptions, BufferedPosixFs } from "./buffered-fs.js";
+export type { EmscriptenFsErrnoAdapter, EmscriptenFsOptions, EmscriptenFsStats, EmscriptenPosixAdapter } from "./emscripten-fs.js";
+export type { DirtyExtent, PageCacheOptions, PageCacheStats } from "./page-cache.js";
 export type { Gate } from "./gate.js";
 export type { NativeRunHost, NativeRunRequest, NativeRunResult } from "./native-run.js";
 export type { BlockingIo } from "./tls.js";
@@ -81,6 +86,12 @@ export interface Kit {
     /** The Linux errno a network failure carries, or the closest one. */
     readonly errno: typeof linuxErrnoOf;
   };
+  /** Buffered POSIX filesystem adapters over `host.fs` (`pread`/`pwrite`/`batch` + bounded LRU page cache). */
+  readonly posix: {
+    readonly bufferedFs: typeof bufferedFs;
+    readonly emscriptenFs: typeof emscriptenFs;
+    readonly toEmscriptenStats: typeof toEmscriptenStats;
+  };
 }
 
 /** The kit implementation; the runner injects it and adapter unit tests can pass it in a fake host. */
@@ -94,4 +105,5 @@ export const kit: Kit = Object.freeze({
   tls: Object.freeze({ session: tlsSession, handshakeSync }),
   wasi: Object.freeze({ run, compile, readProgram, admitShape, admit, AdmissionError, limits: LIMITS, rootPreopen: ROOT_PREOPEN }),
   net: Object.freeze({ describe: describeNetError, errno: linuxErrnoOf }),
+  posix: Object.freeze({ bufferedFs, emscriptenFs, toEmscriptenStats }),
 });

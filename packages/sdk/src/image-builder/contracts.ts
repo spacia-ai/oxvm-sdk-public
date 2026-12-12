@@ -1,5 +1,5 @@
 import type { ImageLocation, ImageRef } from "../image.js";
-import type { RuntimeMode, SHA256 } from "../values.js";
+import type { CPUProfile, RuntimeMode, SHA256, UserspaceCpuProfile } from "../values.js";
 import type { NativeUtilityRequirement } from "../runtime/native-utilities.js";
 
 
@@ -52,7 +52,6 @@ export interface EvidenceInputs {
 export interface CommonImageRecipe {
   readonly id: string;
   readonly version: string;
-  readonly cpuProfile?: "x86-64-v2" | "x86-64-v3";
   readonly sourceDateEpoch?: number;
   readonly smokeTest: ImageSmokeTest;
   readonly evidence?: EvidenceInputs;
@@ -60,6 +59,7 @@ export interface CommonImageRecipe {
 
 export interface UserspaceImageRecipe extends CommonImageRecipe {
   readonly mode: "userspace";
+  readonly cpuProfile?: UserspaceCpuProfile;
   readonly nativeUtilities?: NativeUtilityRequirement;
   readonly source: RootfsSource;
   readonly resources?: { readonly memoryMiB?: number; readonly maxProcesses?: number };
@@ -77,6 +77,7 @@ export interface UserspaceImageRecipe extends CommonImageRecipe {
 
 export type SystemImageRecipe = CommonImageRecipe & {
   readonly mode: "system";
+  readonly cpuProfile?: CPUProfile;
   readonly nativeUtilities?: never;
   readonly resources?: { readonly memoryMiB?: number; readonly vcpus?: 1 | 2 | 3 | 4 };
   /** A System disk keeps the owners its source recorded. */

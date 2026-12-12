@@ -232,9 +232,10 @@ it("sends every host.at call synchronously on the process's own channel", () => 
 
 describe("the relay's operation ceiling", () => {
   it("keeps the optional file operations inside the relay limit", async () => {
-    const { JS_MAX_OPERATION } = await import("./codec.js");
+    const { JS_FILE_MAX_OPERATION, JS_MAX_OPERATION } = await import("./codec.js");
     const numbers = [at.utimensAt(fd, "", "now", "omit").number, at.poll([{ fd, events: 1 }], 0).number];
     expect(numbers).toEqual([65551, 65552]);
-    expect(JS_MAX_OPERATION).toBe(65556);
+    expect(JS_FILE_MAX_OPERATION).toBe(65556);
+    expect(JS_MAX_OPERATION).toBe(65559);
   });
 });

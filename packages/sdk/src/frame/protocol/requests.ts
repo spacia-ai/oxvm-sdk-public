@@ -7,6 +7,7 @@ import { decodeSnapshotRef, validateAppData, validateAutoSaveEnabled, validateAu
 import type { AutoSaveHint } from "../../runtime/protocol/snapshots.js";
 import type { PreviewSiteAccess, SnapshotRef } from "../../contracts.js";
 import { decodePreviewSiteAccess } from "../../preview-site-access.js";
+import { decodePreviewFetchRequest } from "../../runtime/preview-fetch.js";
 import { FRAME_PROTOCOL_VERSION } from "./handshake.js";
 import { decodeKeeperReport } from "./keepers.js";
 import { decodeWorkspaceRequest, isWorkspaceFrameType } from "./workspace.js";
@@ -62,6 +63,8 @@ export type FrameOperation =
   | { readonly type: "exposePort"; readonly port: number; readonly siteAccess?: PreviewSiteAccess }
   /** Protocol 19: a site access change for a preview this frame exposed, named by the id it answered with. */
   | { readonly type: "preview.sites"; readonly preview: number; readonly access: PreviewSiteAccess }
+  /** Protocol 21: one loopback HTTP/1.1 request to an exposed preview port, without spawning a guest process. */
+  | { readonly type: "preview.fetch"; readonly preview: number; readonly path: string; readonly method?: string; readonly headers?: Readonly<Record<string, string>>; readonly body?: Uint8Array }
   | { readonly type: "preview.close"; readonly preview: number }
   | { readonly type: "listeningPorts" | "watchListeningPorts" }
   | { readonly type: "network.connect"; readonly options: RelayOptions }
@@ -165,6 +168,20 @@ export function decodeFrameMessage(value: unknown): FrameMessage {
     case "preview.sites":
       fields(["preview", "access"]);
       return { type, id, preview: integer(message["preview"], "preview id", 1, MAX_REQUEST_ID), access: decodePreviewSiteAccess(message["access"], "PROTOCOL_ERROR") };
+    case "preview.fetch": {
+      fields(["preview", "path"], ["method", "headers", "body"]);
+      const preview = integer(message["preview"], "preview id", 1, MAX_REQUEST_ID);
+      const rawOptions: Record<string, unknown> = {};
+      if (message["method"] !== undefined) rawOptions["method"] = message["method"];
+      if (message["headers"] !== undefined) rawOptions["headers"] = message["headers"];
+      if (message["body"] !== undefined) rawOptions["body"] = message["body"];
+      const decoded = decodePreviewFetchRequest(message["path"], Object.keys(rawOptions).length === 0 ? undefined : rawOptions, "PROTOCOL_ERROR");
+      return {
+        type, id, preview, path: decoded.path, method: decoded.method,
+        ...(decoded.headers.length === 0 ? {} : { headers: Object.fromEntries(decoded.headers) }),
+        ...(decoded.body === undefined ? {} : { body: decoded.body }),
+      };
+    }
     case "preview.close":
       fields(["preview"]);
       return { type, id, preview: integer(message["preview"], "preview id", 1, MAX_REQUEST_ID) };

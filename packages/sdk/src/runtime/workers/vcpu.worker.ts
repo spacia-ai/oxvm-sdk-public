@@ -11,8 +11,11 @@ import {
 import { JIT_API_VERSION } from "../core-abi/jit.js";
 import { record } from "../decode.js";
 import {
+  growJitDispatchTables,
   JIT_CACHE_BYTES,
   JIT_DISPATCH_TABLE_ENTRIES,
+  JIT_DISPATCH_TABLE_INITIAL_ENTRIES,
+  jitDispatchTableCapacity,
 } from "../jit-cache.js";
 
 const JIT_EXIT_GUARD = 1;
@@ -123,12 +126,12 @@ function instantiate(request: {
   control = new Int32Array(request.control);
   dispatchTable = new WebAssembly.Table({
     element: "anyfunc",
-    initial: JIT_DISPATCH_TABLE_ENTRIES,
+    initial: JIT_DISPATCH_TABLE_INITIAL_ENTRIES,
     maximum: JIT_DISPATCH_TABLE_ENTRIES,
   });
   recordingDispatchTable = new WebAssembly.Table({
     element: "anyfunc",
-    initial: JIT_DISPATCH_TABLE_ENTRIES,
+    initial: JIT_DISPATCH_TABLE_INITIAL_ENTRIES,
     maximum: JIT_DISPATCH_TABLE_ENTRIES,
   });
   instance = new WebAssembly.Instance(request.module, {
@@ -396,8 +399,18 @@ function installBlock(
     if (oldest === undefined) break;
     evictBlock(oldest);
   }
-  const slot = nextSlot;
-  nextSlot = (nextSlot + 1) % JIT_DISPATCH_TABLE_ENTRIES;
+  const table = requireDispatchTable();
+  const recordingTable = requireRecordingDispatchTable();
+  let capacity = jitDispatchTableCapacity(table, recordingTable);
+  if (blocksBySlot.size >= capacity && capacity < JIT_DISPATCH_TABLE_ENTRIES) {
+    const grown = growJitDispatchTables(table, recordingTable);
+    if (grown > capacity) {
+      nextSlot = capacity;
+      capacity = grown;
+    }
+  }
+  const slot = nextSlot % capacity;
+  nextSlot = (slot + 1) % capacity;
   const occupied = blocksBySlot.get(slot);
   if (occupied !== undefined) evictBlock(occupied);
   const trace = compiled.exports["trace"];
@@ -406,8 +419,8 @@ function installBlock(
     throw new Error("compiled vCPU JIT block has incomplete trace exports");
   }
   const block = { key, cacheKey, slot, bytes, instance: compiled };
-  requireDispatchTable().set(slot, trace);
-  requireRecordingDispatchTable().set(slot, recordTrace);
+  table.set(slot, trace);
+  recordingTable.set(slot, recordTrace);
   blocks.set(key, block);
   blocksBySlot.set(slot, block);
   cacheBytes += bytes;

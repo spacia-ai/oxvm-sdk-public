@@ -71,7 +71,7 @@ describe("Userspace Wasm records", () => {
     }
   });
   it("uses the admitted registration API", () => {
-    expect(USERSPACE_API_VERSION).toBe(155);
+    expect(USERSPACE_API_VERSION).toBe(161);
   });
 
   it("distinguishes completed exits from fatal signals without inferring from shell codes", () => {
@@ -87,7 +87,7 @@ describe("Userspace Wasm records", () => {
   });
 
   it("uses the bounded workspace snapshot API", () => {
-    expect(USERSPACE_API_VERSION).toBe(155);
+    expect(USERSPACE_API_VERSION).toBe(161);
   });
 
   it("decodes the closed pending-work bitmask and rejects reserved bits", () => {
@@ -267,6 +267,29 @@ describe("Userspace Wasm records", () => {
     expect(() => encodeUserspaceDurabilityHostCompletion(0n, 7n, { kind: "ok" })).toThrow("malformed");
   });
 
+  it("decodes OXDR v2 module volume durability requirements and rejects malformed volume lists", () => {
+    const request = new Uint8Array(64);
+    request.set(new TextEncoder().encode("OXDR"));
+    const view = new DataView(request.buffer);
+    view.setUint16(4, 2, true);
+    view.setUint16(6, 4, true); // volumes only
+    view.setUint32(8, 52, true);
+    view.setBigUint64(12, 3n, true);
+    view.setBigUint64(20, 8n, true);
+    view.setUint32(48, 1, true);
+    view.setUint32(52, 1, true);
+    view.setBigUint64(56, 25n, true);
+    expect(decodeUserspaceHostRequest(request)).toEqual({
+      kind: "durability",
+      generation: 3n,
+      id: 8n,
+      volumes: [{ volumeId: 1, revision: 25n }],
+    });
+    const badId = request.slice();
+    new DataView(badId.buffer).setUint32(52, 0, true);
+    expect(() => decodeUserspaceHostRequest(badId)).toThrow("malformed");
+  });
+
   it("preserves durability wait identity in v5 and rejects its tag in older traces", () => {
     const trace = futexTraceV4(128, null, 0), view = new DataView(trace.buffer);
     trace.fill(0, 24 + 192); view.setUint16(4, 5, true);
@@ -283,6 +306,20 @@ describe("Userspace Wasm records", () => {
     view.setUint8(24 + 122, 19); view.setBigUint64(24 + 128, 1n, true); view.setBigUint64(24 + 136, 3n, true);
     expect(decodeUserspaceSyscallTrace(trace)).toMatchObject({ version: 53, events: [{ wait: { kind: "trial", generation: 1n, id: 3n } }] });
     view.setUint16(4, 52, true);
+    expect(() => decodeUserspaceSyscallTrace(trace)).toThrow("malformed");
+  });
+
+  it("distinguishes a sealed runtime probe from an add-on trial and rejects older or incomplete records", () => {
+    const trace = new Uint8Array(24 + 992), view = new DataView(trace.buffer);
+    trace.set(futexTraceV4(128, null, 0)); trace.fill(0, 24 + 192, 24 + 272);
+    view.setUint16(4, 54, true); view.setUint32(8, 992, true);
+    view.setUint8(24 + 122, 20); view.setBigUint64(24 + 128, 1n, true); view.setBigUint64(24 + 136, 3n, true);
+    expect(decodeUserspaceSyscallTrace(trace)).toMatchObject({ version: 54, events: [{ wait: { kind: "runtime-probe", generation: 1n, id: 3n } }] });
+    view.setUint8(24 + 122, 19);
+    expect(decodeUserspaceSyscallTrace(trace).events[0]?.wait?.kind).toBe("trial");
+    view.setUint8(24 + 122, 20); view.setUint16(4, 53, true);
+    expect(() => decodeUserspaceSyscallTrace(trace)).toThrow("malformed");
+    view.setUint16(4, 54, true); view.setBigUint64(24 + 136, 0n, true);
     expect(() => decodeUserspaceSyscallTrace(trace)).toThrow("malformed");
   });
 
@@ -535,7 +572,8 @@ it("decodes versioned JS launches and refuses stale or malformed identity", () =
     expect(decodeUserspaceHostRequest(bytes)).toEqual({ kind: "command", generation: 2n, id: 5n, pid: 7, tty: true, cwd: "/workspace", program: { kind: "typescript", entry, executable: "/usr/local/bin/bun" }, args: ["--noEmit"], environment: ["TERM=dumb"] });
     const view = new DataView(bytes.buffer); view.setBigUint64(16, 0n, true); expect(() => decodeUserspaceHostRequest(bytes)).toThrow();
     view.setBigUint64(16, 5n, true); view.setUint32(4, 1, true); expect(() => decodeUserspaceHostRequest(bytes)).toThrow();
-    view.setUint32(4, 17, true); expect(() => decodeUserspaceHostRequest(bytes)).toThrow("version mismatch");
+    view.setUint32(4, 20, true); expect(() => decodeUserspaceHostRequest(bytes)).toThrow("version mismatch");
+    view.setUint32(4, 26, true); expect(() => decodeUserspaceHostRequest(bytes)).toThrow("version mismatch");
   }
 });
 

@@ -30,12 +30,24 @@ const setBigUint64 = viewMethods.setBigUint64.value ?? protocol("Binary u64 writ
 export const JS_PROCESS_PROTOCOL_VERSION = 5;
 /** The native execution broker's per-process channel: `spawn`, `start` and `stop` in, `error` and
  * `message` out. Version 2 adds `start.attention`, the port that receives one notice per Linux
- * request the broker forwards to the execution worker (`workers/attention-notices.ts`). */
-export const NATIVE_BROKER_PROCESS_VERSION = 2;
+ * request the broker forwards to the execution worker (`workers/attention-notices.ts`).
+ * Version 3 carries the optional detached spawn version in the native start message. Version 4 also carries the
+ * optional timer service version. */
+export const NATIVE_BROKER_PROCESS_VERSION = 4;
 export const JS_MAILBOX_BYTES = 16 * 1024 ** 2 + 4096;
 export const JS_MAX_IO_BYTES = 16 * 1024 ** 2;
 export const JS_LEGACY_MAX_OPERATION = 65552;
-export const JS_MAX_OPERATION = 65556;
+export const JS_FILE_MAX_OPERATION = 65556;
+export const JS_DETACHED_SPAWN = 65557;
+export const JS_SLEEP_UNTIL = 65558;
+export const JS_FILE_BATCH = 65559;
+export const JS_MAX_OPERATION = JS_FILE_BATCH;
+/** Optional native spawn that starts a fresh Linux session before exec. */
+export const JS_DETACHED_SPAWN_VERSION = 1;
+export function decodeDetachedSpawnVersion(value: unknown): typeof JS_DETACHED_SPAWN_VERSION | undefined {
+  if (value !== undefined && value !== JS_DETACHED_SPAWN_VERSION) protocol("Invalid detached spawn version");
+  return value;
+}
 /** Additive OXJR file operations advertised by an optional engine export. */
 export const JS_FILE_SERVICES_VERSION = 1;
 /** Optional owned-child pipe flags and absolute poll deadlines. */

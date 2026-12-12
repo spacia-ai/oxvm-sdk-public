@@ -75,3 +75,59 @@ it("keeps eval bindings for continuations and routes imports through the guest l
     expect(test.reads.length).toBeGreaterThan(0);
   } finally { test.dispose(); }
 });
+
+it("supports CLI [eval] filename and inline ES module evaluation (--input-type=module)", async () => {
+  const require = createRequire(import.meta.url), root = dirname(require.resolve("@swc/wasm-web"));
+  const compiler = initializeCompiler(compilerNamespace, await WebAssembly.compile(await readFile(join(root, "wasm_bg.wasm"))));
+  const system = await readFile(require.resolve("systemjs/dist/s.js"), "utf8");
+  const loader = createLocalModuleLoader(compiler, system, {
+    resolve: (request, parent) => posix.resolve(posix.dirname(parent), request),
+    read: path => {
+      if (path !== "/workspace/helper.cjs") throw new Error(`Unexpected file read: ${path}`);
+      return { source: "module.exports = {value: 99};", format: "commonjs" };
+    },
+  }, { path: posix }, "/workspace");
+  const restore: (() => void)[] = [];
+  const install = (name: string, value: unknown) => {
+    const previous = Object.getOwnPropertyDescriptor(globalThis, name);
+    Object.defineProperty(globalThis, name, { configurable: true, writable: true, value });
+    restore.push(() => {
+      if (previous === undefined) Reflect.deleteProperty(globalThis, name);
+      else Object.defineProperty(globalThis, name, previous);
+    });
+  };
+  try {
+    expect(loader.evaluateScript("({fn:__filename,dn:__dirname,v:require('./helper.cjs').value})", install, "[eval]"))
+      .toEqual({ fn: "[eval]", dn: ".", v: 99 });
+    let captured = "";
+    install("__test_esm_out", (v: string) => { captured = v; });
+    await loader.evaluateModule("import helper from './helper.cjs'; import p from 'node:path'; globalThis.__test_esm_out(p.join('ok', String(helper.value)));");
+    expect(captured).toBe("ok/99");
+  } finally {
+    for (const reset of restore.reverse()) reset();
+  }
+});
+
+it("defers SystemJS bootstrap on pure CommonJS eval until ESM is used", async () => {
+  const require = createRequire(import.meta.url), root = dirname(require.resolve("@swc/wasm-web"));
+  const compiler = initializeCompiler(compilerNamespace, await WebAssembly.compile(await readFile(join(root, "wasm_bg.wasm"))));
+  // Pass invalid SystemJS source to prove pure CJS eval never executes it.
+  const loader = createLocalModuleLoader(compiler, "throw new Error('SystemJS should stay lazy');", {
+    resolve: (request, parent) => posix.resolve(posix.dirname(parent), request),
+    read: () => { throw new Error("unexpected read"); },
+  }, {}, "/workspace");
+  const restore: (() => void)[] = [];
+  const install = (name: string, value: unknown) => {
+    const previous = Object.getOwnPropertyDescriptor(globalThis, name);
+    Object.defineProperty(globalThis, name, { configurable: true, writable: true, value });
+    restore.push(() => {
+      if (previous === undefined) Reflect.deleteProperty(globalThis, name);
+      else Object.defineProperty(globalThis, name, previous);
+    });
+  };
+  try {
+    expect(loader.evaluateScript("let x=1; for(let i=0;i<10;i++) x+=i; x", install, "[eval]")).toBe(46);
+  } finally {
+    for (const reset of restore.reverse()) reset();
+  }
+});

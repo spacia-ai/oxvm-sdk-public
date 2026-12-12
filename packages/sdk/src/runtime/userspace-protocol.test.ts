@@ -11,6 +11,7 @@ it("decodes generation-qualified named signals, resize and interrupt without all
 });
 
 import {
+  MAX_ARM64_DISPATCHES_PER_ACTION,
   decodeAccelerationNoticeMessage,
   decodeUserspaceRequest,
   decodeUserspaceExecutionProfile,
@@ -26,6 +27,22 @@ import { emptyInterpretedActionReasonProfiles } from "./protocol/system-trace-in
 import { emptyJitCodeProfile } from "./protocol/system-trace-jit-code.js";
 
 describe("Userspace worker protocol", () => {
+  it("admits Android ARM64 without an x86 command capability", () => {
+    const request = { id: 1, version: PROTOCOL_VERSION, type: "initialize", wasmUrl: "/userspace.wasm", memoryMiB: 256, target: "android-arm64" };
+    expect(decodeUserspaceRequest(request)).toEqual(request);
+    const channel = new MessageChannel();
+    try {
+      expect(decodeUserspaceRequest({ ...request, nativeExecutionPort: channel.port1, nativeOperationSet: 2 })).toMatchObject({ target: "android-arm64", nativeOperationSet: 2 });
+      expect(() => decodeUserspaceRequest({ ...request, interceptors: [{ command: "tsc", worker: "/worker.js" }] })).toThrow();
+    } finally { channel.port1.close(); channel.port2.close(); }
+    for (const jitTier of ["tier1", "tier2"]) {
+      expect(decodeUserspaceRequest({ ...request, jitTier })).toMatchObject({ target: "android-arm64", jitTier });
+    }
+    for (const fields of [{ version: 187 }, { target: "aarch64" }, { initialUser: "root" }]) {
+      expect(() => decodeUserspaceRequest({ ...request, ...fields })).toThrow();
+    }
+    expect(() => decodeUserspaceRequest({ ...request, jitTier: 2 })).toThrow(expect.objectContaining({ code: "PROTOCOL_ERROR" }));
+  });
   it("accepts an isolated execution capability and rejects older worker versions", () => {
     const channel = new MessageChannel();
     try {
@@ -414,6 +431,57 @@ describe("Userspace worker protocol", () => {
     expect(() => userspaceResponseDecoders["read-execution-profile"]({ ...profile, jit: { ...jit, version: 2 } })).toThrow();
     expect(() => userspaceResponseDecoders["read-execution-profile"]({ ...profile, jitTier: "tier1" }))
       .toThrow("Userspace");
+    const androidArm64 = { interpreter: 10n, tier1: 12n, tier2: 8n, linkedBatches: 1, linkedMembers: 3 };
+    const x86Retirement = { retiredInstructions: 0n, jitInstructions: 0n, interpretedInstructions: 0n,
+      jitTier1Retired: 0n, jitTier2Retired: 0n, jitTier1Ring3Retired: 0n, jitTier2Ring3Retired: 0n };
+    const androidProfile = { ...profile, ...x86Retirement, androidArm64 };
+    expect(decodeUserspaceExecutionProfile(androidProfile).androidArm64).toEqual(androidArm64);
+    const residentDispatch = { workerCalls: 2, memberDispatches: 35 };
+    const residentProfile = (dispatch: unknown) => ({ ...androidProfile, androidArm64: { ...androidArm64, residentDispatch: dispatch } });
+    expect(decodeUserspaceExecutionProfile(residentProfile(residentDispatch)).androidArm64?.residentDispatch).toEqual(residentDispatch);
+    const fullDispatch = { workerCalls: 2, memberDispatches: 2 * MAX_ARM64_DISPATCHES_PER_ACTION };
+    expect(decodeUserspaceExecutionProfile(residentProfile(fullDispatch)).androidArm64?.residentDispatch).toEqual(fullDispatch);
+    for (const invalid of [{ workerCalls: 0, memberDispatches: 2 }, { workerCalls: 2, memberDispatches: 1 },
+      { workerCalls: -1, memberDispatches: 0 }, { ...fullDispatch, memberDispatches: fullDispatch.memberDispatches + 1 }]) {
+      expect(() => decodeUserspaceExecutionProfile(residentProfile(invalid))).toThrow();
+    }
+    const compilation = {
+      version: 1, prepared: 13, installed: 7, replacements: 1, evictions: 2,
+      evictionProbes: 3, abandonedPending: 4, peakPending: 6, pending: 1, resident: 4,
+      retainedWasmBytes: 120, peakRetainedWasmBytes: 256,
+    };
+    const compilationProfile = (activity: unknown) => ({ ...androidProfile, androidArm64: { ...androidArm64, compilation: activity } });
+    expect(decodeUserspaceExecutionProfile(compilationProfile(compilation)).androidArm64?.compilation).toEqual(compilation);
+    const sourceActivity = { distinctRoots: 5, repeatPreparations: 7, unclassifiedPreparations: 1 };
+    const compilerTiming = { submittedUnits: 5, settledUnits: 4, compiledUnits: 3,
+      workerMilliseconds: 240, submitToSettlementMilliseconds: 300, instantiationMilliseconds: 30 };
+    const protectedRetention = { bindings: 1, wasmBytes: 40, admissions: 3 };
+    const diagnostic = { ...compilation, sourceActivity, compilerTiming, protectedRetention };
+    expect(decodeUserspaceExecutionProfile(compilationProfile(diagnostic)).androidArm64?.compilation).toEqual(diagnostic);
+    const selectionMisses = { unavailablePage: 2, belowThreshold: 64, pendingLimit: 23, noCandidate: 7, prepared: 4 };
+    const diagnosticV2 = { ...diagnostic, version: 2, selectionMisses };
+    expect(decodeUserspaceExecutionProfile(compilationProfile(diagnosticV2)).androidArm64?.compilation).toEqual(diagnosticV2);
+    expect(() => decodeUserspaceExecutionProfile(compilationProfile({ ...diagnostic, selectionMisses }))).toThrow();
+    expect(() => decodeUserspaceExecutionProfile(compilationProfile({
+      ...compilation, sourceActivity: { ...sourceActivity, repeatPreparations: 8 },
+    }))).toThrow("ARM64 source preparation counts do not reconcile");
+    for (const invalid of [{ compiledUnits: 5 }, { settledUnits: 6 }, { workerMilliseconds: Number.NaN },
+      { submitToSettlementMilliseconds: -1 }]) {
+      expect(() => decodeUserspaceExecutionProfile(compilationProfile({
+        ...diagnostic, compilerTiming: { ...compilerTiming, ...invalid },
+      }))).toThrow();
+    }
+    for (const invalid of [{ bindings: 5 }, { wasmBytes: 121 }, { admissions: 0 }, { bindings: 0 }]) {
+      expect(() => decodeUserspaceExecutionProfile(compilationProfile({
+        ...diagnostic, protectedRetention: { ...protectedRetention, ...invalid },
+      }))).toThrow();
+    }
+    for (const invalid of [{ version: 2 }, { prepared: 11 }, { evictionProbes: 1 }, { resident: 5 },
+      { peakPending: 0 }, { peakRetainedWasmBytes: 119 }, { pending: -1 }]) {
+      expect(() => decodeUserspaceExecutionProfile(compilationProfile({ ...compilation, ...invalid }))).toThrow();
+    }
+    expect(() => decodeUserspaceExecutionProfile({ ...androidProfile, jitTier: "tier1" })).toThrow("retirement");
+    expect(() => decodeUserspaceExecutionProfile({ ...profile, androidArm64 })).toThrow("retirement");
     // Captures from before protocol 49 carry no background compile profile, captures from
     // before protocol 57 no JIT health, and captures from before protocol 58 no JIT code profile.
     // Captures from before protocol 166 carry no slice profile.

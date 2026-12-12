@@ -385,6 +385,47 @@ it.each(["runtime", "binding"] as const)("preserves the owner rejection when a f
   expect(state.core.profileJitModules.get("0000000000000007")).toBeUndefined();
 });
 
+it("hydrates executableBytes when selectJitBlockBinding adopts a full module onto an eager-installed block", () => {
+  const state = certifiedFixture();
+  // Simulate an eager-installed JitBlock (from JitTranslatedInstall) that lacks executableBytes.
+  const { executableBytes: _exec, executablePrefixReusable: _reusable, ...rest } = state.block;
+  void _exec;
+  void _reusable;
+  const eagerBlock: JitBlock = {
+    ...rest,
+    bindings: new Map(state.block.bindings),
+    instructions: [],
+    eagerWithoutExecutableBytes: true,
+  };
+  eagerBlock.bindings.clear();
+  state.core.jitBlocks.set(eagerBlock.key, eagerBlock);
+  state.core.jitBlockBytes = eagerBlock.byteLength;
+
+  const fullModule = new Uint8Array(state.executable.byteLength + state.suffix.byteLength);
+  fullModule.set(state.executable);
+  fullModule.set(state.suffix, state.executable.byteLength);
+  state.stageModule(fullModule);
+
+  const initialBytes = eagerBlock.byteLength;
+  const bindingKey = `b:${String(fullModule.byteLength)}`;
+  expect(
+    selectJitBlockBinding(state.core, eagerBlock, aliasAction(state.executable, state.suffix, 11n), bindingKey, fullModule.byteLength),
+  ).toBe(true);
+  expect(eagerBlock.executableBytes).toEqual(state.executable);
+  expect(eagerBlock.eagerWithoutExecutableBytes).toBeUndefined();
+  expect(eagerBlock.instructions.length).toBeGreaterThan(0);
+  expect(eagerBlock.byteLength).toBeGreaterThan(initialBytes + state.executable.byteLength);
+  expect(state.core.jitBlockBytes).toBe(eagerBlock.byteLength);
+
+  // Subsequent OXJB alias event for a second binding now succeeds cleanly instead of throwing VM_FAULT.
+  const secondSuffix = state.suffix.slice();
+  new DataView(secondSuffix.buffer).setBigUint64(secondSuffix.byteLength - 16, 9n, true);
+  state.publish(secondSuffix, 13n, 1n);
+  drainJitAliasBindings(state.core);
+  expect(state.acknowledgments).toEqual([1n]);
+  expect(eagerBlock.bindings.size).toBe(2);
+});
+
 function observeFullDecode() {
   const proposed: unknown = Reflect.get(jitProtocol, "decodeSystemJitModuleForInstall");
   return typeof proposed === "function"

@@ -9,7 +9,7 @@ import {FRAME_PROTOCOL_VERSION} from "../frame/protocol/version.js";
 import {SNAPSHOT_CHANNEL_VERSION} from "../runtime/protocol/snapshot-channel-version.js";
 import {publishShippedTo} from "../runtime/workers/snapshot-archive/shipped-publish.js";
 import {verifyShippedManifest} from "../runtime/workers/snapshot-archive/shipped.js";
-import {USERSPACE_SNAPSHOT_SCHEMA,type SnapshotManifest} from "../runtime/workers/snapshot-manifest.js";
+import {isUserspaceManifest,type SnapshotManifest} from "../runtime/workers/snapshot-manifest.js";
 import {VMError} from "../runtime/errors.js";
 import {readAuthoringReceipt} from "../snapshot-authoring-receipt.js";
 import {inspectBackupFile,backupFileStream,capturedSummary} from "./snapshot-backup.js";
@@ -79,7 +79,7 @@ export async function writeSnapshotState(input:SnapshotPackageInput):Promise<Sta
   const unsignedIndex=decodeSnapshotIndex({format:"oxidevm-snapshot-bundle",schemaVersion:2,name:recipe.name,mode:recipe.mode,publicBaseUrl:recipe.publicBaseUrl,
     source:{id:manifest.id,createdAt:manifest.createdAt},snapshot:{url:"snapshot/manifest.json",bytes:publication.manifest.length,sha256:hash(publication.manifest),downloadBytes:publication.manifest.length+publication.chunkBytes},
     image:{mode:original.mode,manifestUrl:original.manifestUrl,manifestSHA256:original.manifestSHA256,trust:original.trust},vm,
-    compatibility:{stateSchema:manifest.schema,stateFormatVersion:summary.stateFormatVersion,wasmAPI:manifest.schema===USERSPACE_SNAPSHOT_SCHEMA?manifest.compatibility.abiVersion:release.engine.identities.coreApi,workerProtocol:PROTOCOL_VERSION,frameProtocol:FRAME_PROTOCOL_VERSION,storageChannel:SNAPSHOT_CHANNEL_VERSION},
+    compatibility:{stateSchema:manifest.schema,stateFormatVersion:summary.stateFormatVersion,wasmAPI:isUserspaceManifest(manifest)?manifest.compatibility.abiVersion:release.engine.identities.coreApi,workerProtocol:PROTOCOL_VERSION,frameProtocol:FRAME_PROTOCOL_VERSION,storageChannel:SNAPSHOT_CHANNEL_VERSION},
     sdkVersion:release.sdkVersion,engineReleaseId:release.engineRelease.replace(/^sha256:/u,""),verifier:artifact("verification/verify.mjs",input.verifier.bytes,input.verifier.sha256),receiptSHA256,
     artifacts,reports:{build:{...placeholder,url:"reports/build.json"},test:placeholder},distribution:{status:"development-only"},trust:input.signer.trust,signing:{keyId:input.signer.trust.keyId,signature:""}});
   return {input,manifest:signed.snapshot,unsignedIndex,backupSHA256:await hashFile(input.backupPath,input.signal)};

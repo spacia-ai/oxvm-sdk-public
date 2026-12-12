@@ -14,6 +14,14 @@ const sources: Readonly<Record<string, { readonly hash: string; readonly edits: 
   "dist/server/dev/next-dev-server.js": { hash: "8f4beed75278045195a033208192bffeff677ea7061fc27cf0bec114977fa8c5", edits: 4 },
 };
 
+/** Fast filename precheck matching the exact four Next.js files eligible for the memory exception. */
+export function mayApplyNextMemoryException(filename: string): boolean {
+  const marker = "/node_modules/next/";
+  const index = filename.lastIndexOf(marker);
+  if (index === -1) return false;
+  return Object.hasOwn(sources, filename.slice(index + marker.length));
+}
+
 /** Mutate the already-parsed tree so the existing generator retains original
  * source locations/content. Never rewrite installed bytes or application APIs. */
 export function applyNextMemoryException(tree: File, source: string, filename: string, files?: LocalModuleFiles): boolean {

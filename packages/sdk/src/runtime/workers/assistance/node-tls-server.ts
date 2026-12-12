@@ -4,6 +4,8 @@ import type { AsyncContext } from "./async-context.js";
 import { admitHttpSocket } from "./node-http-server.ts";
 import type { NodeServer } from "./node-net.js";
 import { isEventListener } from "./node-streams.js";
+import { requireTlsVerifier, type TlsCertificatePorts } from "./node-tls-certificates.ts";
+import { unavailableTlsContext } from "./node-tls-context.ts";
 import { tlsServerSockets, type TlsServerLink, type TlsServerSide, type TlsSocket } from "./node-tls.ts";
 import { TLS_SERVER_FRAME, TlsServerBridge, type TlsServerChildren } from "./node-tls-server-bridge.ts";
 import { TLS_SERVER_MAX_CONNECTIONS } from "./node-tls-server-guest.ts";
@@ -24,6 +26,7 @@ export type TlsServers = {
   readonly createServer: (options?: unknown, listener?: unknown) => TlsServer;
 };
 export type TlsServerPorts = {
+  readonly certificateSource?: TlsCertificatePorts["kind"];
   readonly children: TlsServerChildren; readonly context: AsyncContext; readonly retain: () => () => void; readonly scheduler?: ProcessScheduler;
   /** The process's `tls` module: accepted connections are instances of its TLSSocket. */
   readonly tls: { readonly TLSSocket: object };
@@ -84,6 +87,7 @@ export function createTlsServers(ports: TlsServerPorts): TlsServers {
       const callback = typeof options === "function" ? options : listener, given = typeof options === "function" ? undefined : options;
       if (given !== undefined && given !== null && typeof given !== "object") throw invalidType("options", "object", given);
       this.#options = tlsServerOptions(given, "tls.createServer", "tls");
+      if (ports.certificateSource === "runtime" && Object.keys(this.#options.context).length > 0) unavailableTlsContext("tls.createServer");
       this.allowHalfOpen = this.#options.allowHalfOpen; this.requestCert = this.#options.requestCert; this.rejectUnauthorized = this.#options.rejectUnauthorized;
       if (callback !== undefined && callback !== null && callback !== false) {
         if (!isEventListener(callback)) throw invalidType("listener", "function", callback);
@@ -102,6 +106,7 @@ export function createTlsServers(ports: TlsServerPorts): TlsServers {
     override listen(...args: unknown[]): this {
       if (this.#state !== "idle") throw coded(new Error("Listen method has been called more than once without closing."), "ERR_SERVER_ALREADY_LISTEN");
       const { listen, callback } = tlsListenArguments(args, "tls.Server.listen", "tls");
+      requireTlsVerifier(ports.certificateSource, "tls.Server.listen");
       if (callback !== undefined) this.once("listening", callback);
       if (this.#referenced) this.#release = ports.retain();
       try {
@@ -135,6 +140,7 @@ export function createTlsServers(ports: TlsServerPorts): TlsServers {
 
     setSecureContext(options: unknown): void {
       const context = tlsReplacementContext(options, "tls.Server.setSecureContext", "tls");
+      if (ports.certificateSource === "runtime") unavailableTlsContext("tls.Server.setSecureContext");
       this.#options = { ...this.#options, context };
       if (this.#bridge === undefined) return;
       this.#bridge.options(this.#context()); this.#bridge.send({ kind: "secure-context", request: ++this.#requests });
@@ -144,6 +150,7 @@ export function createTlsServers(ports: TlsServerPorts): TlsServers {
       if (hostname === undefined || hostname === null || hostname === "" || hostname === false || hostname === 0) throw coded(new Error("\"servername\" is required parameter for Server.addContext"), "ERR_TLS_REQUIRED_SERVER_NAME");
       validateString(hostname, "hostname");
       const options = tlsContextOptions(context, "tls.Server.addContext", "tls");
+      if (ports.certificateSource === "runtime") unavailableTlsContext("tls.Server.addContext");
       this.#contexts.push({ hostname, options });
       if (this.#bridge === undefined) return;
       this.#bridge.options(options); this.#bridge.send({ kind: "add-context", request: ++this.#requests, hostname });

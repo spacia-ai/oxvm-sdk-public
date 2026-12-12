@@ -20,22 +20,30 @@ const flags = ["r", "r+", "w", "w+", "wx", "wx+", "a", "a+", "ax", "ax+"];
 const flagBits = [O.O_RDONLY, O.O_RDWR, O.O_WRONLY | O.O_CREAT | O.O_TRUNC, O.O_RDWR | O.O_CREAT | O.O_TRUNC,
   O.O_WRONLY | O.O_CREAT | O.O_TRUNC | O.O_EXCL, O.O_RDWR | O.O_CREAT | O.O_TRUNC | O.O_EXCL, O.O_WRONLY | O.O_CREAT | O.O_APPEND, O.O_RDWR | O.O_CREAT | O.O_APPEND,
   O.O_WRONLY | O.O_CREAT | O.O_APPEND | O.O_EXCL, O.O_RDWR | O.O_CREAT | O.O_APPEND | O.O_EXCL];
+/** Modes 0..9 are shared with the system broker. Only the in-worker Linux adapter
+ * accepts the non-truncating copy destination (10) and atomic O_NOFOLLOW variants. */
+export interface FileOpenModes { readonly copy: 10; readonly noFollow?: true }
+export const nativeOpenFlags: readonly number[] = Object.freeze([
+  ...flagBits, O.O_WRONLY | O.O_CREAT, ...flagBits.map(bits => bits | O.O_NOFOLLOW),
+]);
 /** Bits that change nothing here: no descriptor is inherited across exec, none becomes a controlling terminal, and offsets are 64-bit. */
 const IGNORED_OPEN_BITS = 0o2000000 /* O_CLOEXEC */ | O.O_NOCTTY | 0o100000 /* O_LARGEFILE */;
 const S_IFMT = 0o170000, S_IFDIR = 0o040000;
 
 /** Numeric `open` flags as one of the ten operations, with whether the caller also required a directory. A combination no
  * flag string names is a limitation of the file service, so the program is remembered and next runs in Linux. */
-function numericFlags(value: number): { readonly index: number; readonly directory: boolean } {
+function numericFlags(value: number, modes?: FileOpenModes): { readonly index: number; readonly directory: boolean } {
   if (!Number.isInteger(value) || value < 0 || value > 0xffff_ffff) throw Object.assign(new RangeError(`The value of "flags" is out of range. It must be an integer >= 0 && <= 4294967295. Received ${String(value)}`), { code: "ERR_OUT_OF_RANGE" });
   const meaningful = value & ~IGNORED_OPEN_BITS, directory = (meaningful & O.O_DIRECTORY) !== 0;
   // Opening a directory never blocks, so O_NONBLOCK asks nothing more once the target is known to be one.
-  const index = flagBits.indexOf(meaningful & ~(directory ? O.O_DIRECTORY | O.O_NONBLOCK : 0));
+  // Never replace O_NOFOLLOW with a separate path check. A stat would follow the last link.
+  const table = modes?.noFollow === true && !directory && (meaningful & O.O_NOFOLLOW) !== 0 ? nativeOpenFlags : flagBits;
+  const index = table.indexOf(meaningful & ~(directory ? O.O_DIRECTORY | O.O_NONBLOCK : 0));
   if (index === -1 || (directory && index !== 0)) throw lateFailureError("unavailable-builtin", `fs.open flags 0o${value.toString(8)} are not supported`, "node:fs open flags");
   return { index, directory };
 }
 
-export function createFileOperations(cwd: () => string, asynchronous = false, copyOpenMode?: 10) {
+export function createFileOperations(cwd: () => string, asynchronous = false, openModes?: FileOpenModes) {
   function* perform(operation: AssistanceOperation): FileOperation<AssistanceResult> {
     if (("path" in operation && operation.path === "") || ("destination" in operation && operation.destination === "")) {
       const syscall = (operation.kind === "readdir" || operation.kind === "readdir-entries") ? "scandir" : operation.kind === "truncate" ? "open" : operation.kind;
@@ -57,7 +65,7 @@ export function createFileOperations(cwd: () => string, asynchronous = false, co
     return decoded;
   }
   function* open(value: unknown, flag: unknown = "r", mode: unknown = 0o666): FileOperation<number> {
-    const selected = typeof flag === "number" ? numericFlags(flag) : { index: typeof flag === "string" ? flags.indexOf(flag) : -1, directory: false };
+    const selected = typeof flag === "number" ? numericFlags(flag, openModes) : { index: typeof flag === "string" ? flags.indexOf(flag) : -1, directory: false };
     if (selected.index === -1) throw new TypeError("Unsupported open flags");
     const target = path(value);
     if (selected.directory) {
@@ -178,14 +186,14 @@ export function createFileOperations(cwd: () => string, asynchronous = false, co
   }
   function* copyFile(source: unknown, destination: unknown, flags: unknown = 0): FileOperation<void> {
     // shortcut: system assistance needs a negotiated nontruncating write-create mode before enabling copyFile.
-    if (copyOpenMode === undefined) throw new VMError("FEATURE_NOT_AVAILABLE", "copyFile is not qualified by this file service");
+    if (openModes === undefined) throw new VMError("FEATURE_NOT_AVAILABLE", "copyFile is not qualified by this file service");
     const from = path(source), to = path(destination), selected = number(flags, 7);
     if ((selected & 4) !== 0) throw new VMError("FEATURE_NOT_AVAILABLE", "Forced copyFile reflinks are not qualified");
     try { yield* withFile(from, "r", function* (input): FileOperation<void> {
       const source = yield* perform({ kind: "fstat", fd: input });
       if (source.kind !== "stat") throw mismatch();
       if ((source.stat.mode & 0o170000) === 0o040000) throw Object.assign(new Error("EISDIR: copyfile"), { code: "EISDIR", errno: -21, syscall: "copyfile", path: from, dest: to });
-      const opened = yield* perform({ kind: "open", path: to, flags: (selected & 1) !== 0 ? 4 : copyOpenMode, mode: source.stat.mode & 0o777 });
+      const opened = yield* perform({ kind: "open", path: to, flags: (selected & 1) !== 0 ? 4 : openModes.copy, mode: source.stat.mode & 0o777 });
       if (opened.kind !== "opened") throw mismatch();
       const destination = { mutated: false };
       try {

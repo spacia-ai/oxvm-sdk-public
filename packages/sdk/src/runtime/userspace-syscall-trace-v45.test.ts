@@ -18,7 +18,7 @@ describe("trace45 final registered-region disposal", () => {
   });
 
   it.each(REGION_PHASES)("rejects downgraded, early-completed and unclaimed phase %s user=%s", (phase, user) => {
-    for (const version of [41, 42, 43, 44, USERSPACE_SYSCALL_TRACE_VERSION + 1]) {
+    for (const version of [41, 42, 43, 44, USERSPACE_SYSCALL_TRACE_VERSION + 2]) {
       const bytes = regionTrace(phase, user); new DataView(bytes.buffer).setUint16(4, version, true);
       expect(() => decodeUserspaceSyscallTrace(bytes)).toThrow();
     }

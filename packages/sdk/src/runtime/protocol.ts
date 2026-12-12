@@ -103,7 +103,7 @@ import {
   decodeSnapshotRef,
   decodeSnapshotUsage,
   isSnapshotControlType,
-  type NamedSnapshotKind,
+  type SnapshotCaptureKind,
   type RestoredSnapshot,
   type SnapshotControlRequest,
   type SnapshotInfo,
@@ -221,7 +221,7 @@ export interface ControlOperations extends NativeCheckpointControlOperations, As
   >;
   readonly "read-system-trace": Operation<undefined, SystemTraceSnapshot>;
   readonly "read-system-aot-training": Operation<undefined, Uint8Array>;
-  readonly snapshot: Operation<{ readonly label?: string; readonly kind?: NamedSnapshotKind }, SnapshotRef>;
+  readonly snapshot: Operation<{ readonly label?: string; readonly kind?: SnapshotCaptureKind }, SnapshotRef>;
   readonly restore: Operation<{ readonly snapshot: SnapshotRef;readonly initialStart?:ShippedInstallIdentity }, RestoredSnapshot>;
   /** Sets the page data (at most 1 MiB) later restore points carry; null for none. */
   readonly "snapshot-app-data": Operation<{ readonly data: Uint8Array | null }, undefined>;
@@ -593,7 +593,7 @@ export type ControlRequest =
   | (RequestBase & {
       readonly type: "snapshot";
       readonly label?: string;
-      readonly kind?: NamedSnapshotKind;
+      readonly kind?: SnapshotCaptureKind;
     })
   | (RequestBase & { readonly type: "snapshot-app-data"; readonly data: Uint8Array | null })
   | (RequestBase & SnapshotControlRequest)

@@ -1,7 +1,7 @@
 import {exactKeys, record, string} from "./runtime/decode.js";
 import { VMError } from "./runtime/errors.js";
-import { decodeSHA256 } from "./values.js";
-import type { CPUProfile, RuntimeMode, SHA256 } from "./values.js";
+import { decodeSHA256, isUserspaceCpuProfile } from "./values.js";
+import type { RuntimeMode, SHA256, UserspaceCpuProfile } from "./values.js";
 
 const imageRefBrand = Symbol("oxidevm.image-ref");
 const imageRefs = new WeakSet<object>();
@@ -33,7 +33,7 @@ export interface ImageInfo {
   readonly version: string;
   readonly mode: RuntimeMode;
   readonly manifestSHA256: SHA256;
-  readonly cpuProfile: CPUProfile;
+  readonly cpuProfile: UserspaceCpuProfile;
   readonly signatureVerified: true;
   readonly keyId: string;
 }
@@ -125,7 +125,8 @@ export function decodeImageInfo(value: unknown): ImageInfo {
   exactKeys(info, ["id", "version", "mode", "manifestSHA256", "cpuProfile", "signatureVerified", "keyId"]);
   const mode = info["mode"];
   const cpuProfile = info["cpuProfile"];
-  if ((mode !== "system" && mode !== "userspace") || (cpuProfile !== "x86-64-v2" && cpuProfile !== "x86-64-v3") || info["signatureVerified"] !== true) {
+  if ((mode !== "system" && mode !== "userspace") || !isUserspaceCpuProfile(cpuProfile)
+      || (mode === "system" && cpuProfile === "android-arm64") || info["signatureVerified"] !== true) {
     throw new VMError("PROTOCOL_ERROR", "image info is invalid");
   }
   return {

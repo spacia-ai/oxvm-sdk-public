@@ -1,5 +1,5 @@
 import type { LocalModuleFiles, ModuleFormat, ModuleSource } from "./module-files.ts";
-import { moduleLocation } from "./module-files.ts";
+import { moduleLocation, readDataModule } from "./module-files.ts";
 import { unavailableNodeApi } from "./node-capability.ts";
 import type { createModuleHooks, HookBridge } from "./node-module-hooks.ts";
 import type { RegisteredHooks } from "./node-module-register.ts";
@@ -104,6 +104,11 @@ export function createRegisteredLoading(ports: RegisteredLoadingPorts) {
    * the file itself, and no bytes at all for a built-in. A format the hook states is taken without looking. */
   function defaultLoad(target: string, context: Record<string, unknown>, check: ((format: ModuleFormat) => void) | undefined): unknown {
     if (target.startsWith("node:")) return { format: "builtin", responseURL: target, source: null };
+    if (target.startsWith("data:")) {
+      const input = readDataModule(target);
+      check?.(input.format);
+      return { format: context["format"] ?? input.format, responseURL: target, source: ports.buffer(input.source) };
+    }
     const parsed = new URL(target);
     if (parsed.protocol !== "file:") {
       throw Object.assign(new Error(`Only URLs with a scheme in: file and data are supported by the default ESM loader. Received protocol '${parsed.protocol}'`), { code: "ERR_UNSUPPORTED_ESM_URL_SCHEME" });

@@ -6,6 +6,8 @@ import { backupObjectsOf, decodeBackupManifest, encodeBackupManifest } from "./s
 import { compatibility, describeSnapshots } from "./snapshot-listing.js";
 import { decodeSnapshotInfo } from "../protocol/snapshots.js";
 import { SnapshotCatalog } from "./snapshot-catalog.js";
+import { SnapshotImport } from "./snapshot-import.js";
+import { nativeGraphFixture } from "./userspace-checkpoint.test-support.js";
 import { SnapshotObjects, writeOpfsFile } from "./snapshot-objects.js";
 import { sha256Hex } from "./snapshot-content.js";
 import { MemoryDirectory } from "./opfs-double.test-support.js";
@@ -14,6 +16,26 @@ import { NATIVE_LOGICAL_CHECKPOINT_VERSION } from "../protocol/native-capture.js
 const HASH = "a".repeat(64);
 const OTHER = "b".repeat(64);
 const MIB = 1024 * 1024;
+it("refuses a mislabeled ARM64 graph on upload and deduplicated import", async () => {
+  const root = new MemoryDirectory("snapshots-v2");
+  const objects = await SnapshotObjects.open(root);
+  const catalog = new SnapshotCatalog(root, objects);
+  const bytes = nativeGraphFixture(1858, 0, "android-arm64");
+  const graph = await objects.put(bytes);
+  const saved = decodeSnapshotManifest(manifest({
+    schema: 5, compatibility: { format: "OXUC", version: 1858, abiVersion: 36, memoryBytes: 256 * MIB, target: "x86-64" },
+    graph: { bytes: graph.bytes, chunks: [{ index: 0, ...graph }] },
+  }));
+  const job = await SnapshotImport.begin(catalog, objects, saved, saved.createdAt, () => undefined);
+  try {
+    const damaged = { detail: { reason: "backup-damaged" } };
+    await expect(job.put(graph, bytes)).rejects.toMatchObject(damaged);
+    await expect(job.adopt(graph)).rejects.toMatchObject(damaged);
+    const context = { machine: { mode: "userspace", memoryMiB: 256, vcpus: 1 } as const, image: { id: "alpine-rootfs", cpuProfile: "android-arm64" }, cachedImages: new Set([HASH]) };
+    expect(compatibility(saved, context)).toBe("machine-mismatch");
+    expect(compatibility(saved, { ...context, image: { id: "alpine-rootfs", cpuProfile: "x86-64-v2" } })).toBe(true);
+  } finally { await job.abort(); }
+});
 function manifest(overrides: Readonly<Record<string, unknown>> = {}): Readonly<Record<string, unknown>> {
   return {
     schema: 4, mode: "userspace", id: "123e4567-e89b-42d3-a456-426614174000",
@@ -176,4 +198,20 @@ it.each([[0, "older"], [NATIVE_LOGICAL_CHECKPOINT_VERSION + 1, "newer"]] as cons
   const context = { machine: { mode: "userspace", memoryMiB: 256, vcpus: 1 } as const, image: { id: "alpine-rootfs" }, cachedImages: new Set([HASH]) };
   expect(describeSnapshots(entries, context)[0]).toMatchObject({ mode: "userspace", resumable: `${reason}-format` });
   await expect(SnapshotCatalog.inspect(root, current.id)).rejects.toMatchObject({ code: "SNAPSHOT_VERSION", detail: { reason: `snapshot-${reason}-format` } });
+});
+
+it("round-trips both target-tagged schemas and preserves the historical x86 backup bytes", () => {
+  const prior = decodeSnapshotManifest(manifest());
+  const oldBytes = encodeSnapshotManifest(prior);
+  expect(decodeSnapshotManifest(JSON.parse(new TextDecoder().decode(oldBytes)))).toEqual(prior);
+  for (const target of ["android-arm64", "x86-64"]) {
+    const compatibility = { format: "OXUC", version: 1858, abiVersion: 36, memoryBytes: 256 * MIB, target };
+    const source = manifest({ schema: 5, compatibility });
+    const parsed = decodeSnapshotManifest(source);
+    expect(parsed).toMatchObject({ schema: 5, compatibility });
+    expect(decodeSnapshotManifest(JSON.parse(new TextDecoder().decode(encodeSnapshotManifest(parsed))))).toEqual(parsed);
+    expect(() => decodeSnapshotManifest(manifest({ schema: 4, compatibility }))).toThrow();
+    expect(() => decodeSnapshotManifest(manifest({ schema: 5, compatibility: { ...compatibility, version: 1857 } }))).toThrow();
+    expect(() => decodeSnapshotManifest(manifest({ schema: 5, compatibility: { ...compatibility, target: "other" } }))).toThrow();
+  }
 });

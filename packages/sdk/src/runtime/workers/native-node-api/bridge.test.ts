@@ -1,11 +1,12 @@
 import { expect, it } from "vitest";
 import { NativeBridge } from "./bridge.js";
 import { decodeNativeFrame, encodeNativeFrame, type NativeFrame } from "./codec.js";
+import type { NativeBridgeVersion } from "../../native-bridge-version.js";
 
 const readMin = Math.min;
 
 function fixture(frames: readonly NativeFrame[], poll = false, uncaught?: (error: unknown) => void, deferException = false,
-  options: { readonly readSize?: number; readonly merged?: boolean; readonly waitForAbort?: boolean; readonly runtime?: "node" | "bun"; readonly bridgeVersion?: 15 | 16 | 17 } = {}) {
+  options: { readonly readSize?: number; readonly merged?: boolean; readonly waitForAbort?: boolean; readonly runtime?: "node" | "bun"; readonly bridgeVersion?: NativeBridgeVersion } = {}) {
   const encoded = frames.map(frame => encodeNativeFrame(frame, options.bridgeVersion)), merged = new Uint8Array(encoded.reduce((size, bytes) => size + bytes.length, 0));
   let start = 0; for (const bytes of encoded) { merged.set(bytes, start); start += bytes.length; }
   const input = options.merged === true ? [merged] : encoded; let offset = 0, writes = 0, reads = 0;
@@ -41,6 +42,13 @@ function fixture(frames: readonly NativeFrame[], poll = false, uncaught?: (error
   return { bridge, failures, exceptions, signals, trace, transport, written, reads: () => reads, writes: () => writes, deliverException: () => { if (deliverException === undefined) throw new Error("No queued exception"); deliverException(); } };
 }
 const completion: NativeFrame = { kind: 2, sequence: 1, scope: 1n, environment: 0n, operation: "load", status: 0, args: [0n], bytes: new Uint8Array() };
+
+it("passes the caller's exports object through the guest add-on initializer", () => {
+  const initial = { marker: {} };
+  const test = fixture([{ ...completion, args: [1n] }]);
+  expect(test.bridge.load("/addon.node", initial)).toBe(initial);
+  expect(test.trace.find(frame => frame.kind === 1 && frame.operation === "load")?.args).toEqual([1n]);
+});
 
 for (const key of ["Number", "BigInt", "DataView", "Uint8Array", "set", "subarray", "slice"] as const) for (const throwing of [false, true]) it("native transport ignores " + key + " allocation getters throwing=" + String(throwing), () => {
   const prototype = Reflect.getPrototypeOf(Uint8Array.prototype);
@@ -374,16 +382,60 @@ const versionOf = (bytes: Uint8Array | undefined): number => bytes === undefined
 const signalFrame = (signal: bigint, sequence = 1): NativeFrame => ({ kind: 8, sequence, scope: 0x1_0000_0000n + BigInt(sequence), environment: 0n, operation: "signal", status: 0, args: [signal], bytes: new Uint8Array() });
 const watched = (operation: "watch-signal" | "unwatch-signal", status = 0, sequence = 1): NativeFrame => ({ kind: 2, sequence, scope: BigInt(sequence), environment: 0n, operation, status, args: [0n], bytes: new Uint8Array() });
 
-it("writes and reads frames at the host helper's bridge version from the acceleration profile (15 or 16)", () => {
-  for (const bridgeVersion of [15, 16] as const) {
+it("writes and reads legacy loads at every supported helper version", () => {
+  for (const bridgeVersion of [15, 16, 17, 18, 19] as const) {
     const test = fixture([completion], false, undefined, false, { bridgeVersion });
     test.bridge.load("/fixture.node");
     expect(versionOf(test.written[0])).toBe(bridgeVersion);
+    expect(test.trace[0]).toMatchObject({ args: [1n], bytes: new TextEncoder().encode("/fixture.node") });
     expect(test.failures).toEqual([]);
   }
   // A frame at another version than the profile names is a protocol failure, never reinterpreted.
   const other = new NativeBridge({ call: () => Promise.reject(new Error("unused")) }, { read: () => encodeNativeFrame(completion, 15), writeAll: () => undefined }, 3, 4, { changed: () => undefined, failed: () => undefined, uncaught: () => undefined, bridgeVersion: 16 });
   expect(() => other.load("/fixture.node")).toThrow(/version mismatch/u);
+});
+
+it("binds a load to its library and passes the caller's exports handle with the optional filename", () => {
+  const path = "/π.node", bytes = new TextEncoder().encode(path), initialExports = { marker: true };
+  const registration = { ...completion, kind: 3, environment: 1n, operation: "register-environment", args: [10n], bytes };
+  for (const moduleFilename of [undefined, "/alias #.node", path]) {
+    const test = fixture([registration, { ...completion, args: [1n] }]);
+    expect(test.bridge.loadModule(path, initialExports, moduleFilename)).toBe(initialExports);
+    expect(test.trace[0]).toMatchObject({ operation: "load", args: [1n, 8n], bytes: new TextEncoder().encode(path + (moduleFilename ?? "")) });
+    expect(test.failures).toEqual([]);
+  }
+  const substituted = fixture([{ ...registration, bytes: new TextEncoder().encode("/alias.node") }]);
+  expect(() => substituted.bridge.loadModule(path, initialExports, "/alias.node")).toThrow(/registration/u);
+  expect(substituted.writes()).toBe(1);
+});
+
+it("refuses an unrepresentable process.dlopen before writing to an older helper", () => {
+  const path = "/fixture.node", initialExports = { marker: true };
+  for (const bridgeVersion of [15, 16, 17, 18] as const) {
+    const test = fixture([{ ...completion, args: [1n] }], false, undefined, false, { bridgeVersion });
+    for (const filename of [undefined, "/alias.node"]) {
+      expect(thrown(() => test.bridge.loadModule(path, initialExports, filename))).toMatchObject({
+        code: "FEATURE_NOT_AVAILABLE", detail: { lateFailure: "unavailable-builtin", subject: "process.dlopen" },
+      });
+    }
+    expect(test.writes()).toBe(0);
+    expect(test.bridge.loadModule(path, initialExports, path)).toBe(initialExports);
+    expect(test.trace[0]).toMatchObject({ args: [1n], bytes: new TextEncoder().encode(path) });
+    expect(test.failures).toEqual([]);
+  }
+});
+
+it("bounds both UTF-8 paths before sending a load", () => {
+  const path = "/fixture.node", limit = "/" + "λ".repeat(2047), test = fixture([completion]);
+  for (const invalid of ["", "relative", "/a\0b", limit + "a"]) {
+    expect(() => test.bridge.loadModule(invalid, {}, undefined)).toThrow();
+    expect(() => test.bridge.loadModule(path, {}, invalid)).toThrow();
+  }
+  expect(() => test.bridge.loadModule("/bad\ud800", {}, undefined)).toThrow();
+  expect(test.writes()).toBe(0);
+  test.bridge.loadModule(limit, {}, limit.slice(0, -1) + "é");
+  expect(test.trace[0]?.args).toEqual([1n, 4095n]);
+  expect(test.trace[0]?.bytes.length).toBe(8190);
 });
 
 it("bridge 16: watch-signal and unwatch-signal install a listenable signal's handler, refusals arrive as the result's EINVAL status, and every listenable signal is delivered", () => {

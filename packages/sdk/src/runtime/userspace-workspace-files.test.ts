@@ -77,3 +77,12 @@ it("maps the native journal back to every watched directory alias", async () => 
   expect(changes).toHaveBeenCalledWith(expect.arrayContaining([{kind:"changed",directory:"/real",name:"child"},{kind:"changed",directory:"/alias",name:"child"}]));
   lifetime.abort(); await expect(watch.done).rejects.toMatchObject({code:"ABORTED"});
 });
+
+it("skips redundant stat / mount transfer when markMounted recorded the configured root tree", async () => {
+  const native = backend();
+  const files = new UserspaceWorkspaceFiles(native, () => rootfs, new AbortController().signal);
+  files.markMounted(rootfs.rootTreeSha256);
+  await files.stat("/");
+  expect(native.files).toHaveBeenCalledTimes(1);
+  expect(native.files.mock.calls[0]?.[1]).toBeUndefined();
+});

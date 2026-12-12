@@ -12,18 +12,50 @@ import { decodeEd25519Signature, verifyEd25519 } from "./ed25519.js";
 import { VMError } from "./errors.js";
 import { decodeNativeUtilitySuite, type NativeUtilitySuite } from "./native-utilities.js";
 import { decodeManagedImageSnapshots,type ManagedImageSnapshot,managedImageUrl } from "./managed-image.js";
-import { canonicalImageBytes, rememberArtifactURL } from "./image-provenance.js";
+import { formatCanonicalArtifactURL, rememberArtifactURL, writeCanonicalImageValue } from "./image-provenance.js";
 import { decodeUserspaceRootfsPacks, type UserspaceRootfsPacks } from "./userspace-rootfs-packs.js";
+import { isUserspaceCpuProfile, type UserspaceCpuProfile } from "../values.js";
 export const USERSPACE_ROOTFS_SCHEMA = 9;
+export const ANDROID_ARM64_ROOTFS_SCHEMA = 10;
 export { ROOTFS_PACK_BYTES, decodeRootfsPackIndex } from "./userspace-rootfs-packs.js";
 export type { RootfsPackIndex, RootfsPackArtifact, UserspaceRootfsPacks } from "./userspace-rootfs-packs.js";
 
-const SHA256 = /^[0-9a-f]{64}$/u;
 export const MAX_ROOTFS_METADATA_BYTES = 128 * 1024 * 1024;
 const ID = /^[a-z0-9][a-z0-9._-]{0,63}$/u;
 const MAX_FILES = 262_144;
 const MAX_BYTES = 8 * 1024 * 1024 * 1024;
 const MAX_DEPTH = 64;
+const BLOB_KEYS = ["sha256", "bytes", "url"] as const;
+const EMPTY_PAYLOAD = new Uint8Array(0);
+const UTF8_ENCODER = new TextEncoder();
+const UTF8_DECODER = new TextDecoder("utf-8", { fatal: true });
+const HEX_BYTES = Array.from({ length: 256 }, (_, byte) => byte.toString(16).padStart(2, "0"));
+const HEX_NIBBLE = (() => {
+  const table = new Int8Array(128).fill(-1);
+  for (let i = 0; i <= 9; i += 1) table[48 + i] = i;
+  for (let i = 0; i < 6; i += 1) { table[65 + i] = 10 + i; table[97 + i] = 10 + i; }
+  return table;
+})();
+
+function isLowerSha256(value: string): boolean {
+  if (value.length !== 64) return false;
+  for (let i = 0; i < 64; i += 1) {
+    const code = value.charCodeAt(i);
+    if (!((code >= 48 && code <= 57) || (code >= 97 && code <= 102))) return false;
+  }
+  return true;
+}
+
+function encodeAsciiOrUtf8(text: string): Uint8Array<ArrayBuffer> {
+  const len = text.length;
+  const out = new Uint8Array(len);
+  for (let i = 0; i < len; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code >= 0x80) return UTF8_ENCODER.encode(text);
+    out[i] = code;
+  }
+  return out;
+}
 
 export interface UserspaceRootfsBlob {
   readonly sha256: string;
@@ -42,15 +74,17 @@ export type UserspaceRootfsEntry = { readonly ownership?: FileOwnership; readonl
 export interface UserspaceRootfsManifest {
   readonly manifestUrl?: URL;
   readonly resources?: { readonly memoryMiB: number; readonly maxProcesses?: number };
-  readonly schemaVersion: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9;
+  readonly schemaVersion: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10;
   readonly nativeUtilities?: NativeUtilitySuite;
   readonly packs?: UserspaceRootfsPacks;
   readonly snapshots?:readonly ManagedImageSnapshot[];
   readonly kind: "linux-user-rootfs";
   readonly id: string;
   readonly version: string;
-  readonly architecture: "x86_64";
-  readonly cpuProfile: "x86-64-v2" | "x86-64-v3";
+  readonly architecture: "x86_64" | "aarch64";
+  readonly cpuProfile: UserspaceCpuProfile;
+  readonly androidApi?: 37;
+  readonly pageBytes?: 4096;
   readonly sourceDateEpoch: number;
   readonly rootTreeSha256: string;
   readonly workspaceBaseSha256?: string;
@@ -86,38 +120,58 @@ export function decodeUserspaceRootfsManifest(
 ): UserspaceRootfsManifest {
   const source = record(value, "Userspace rootfs manifest");
   const schemaVersion = integer(source["schemaVersion"], "schemaVersion");
+  const android = schemaVersion === ANDROID_ARM64_ROOTFS_SCHEMA;
   exactKeys(source, [
     "schemaVersion", "kind", "id", "version", "architecture", "cpuProfile",
     "sourceDateEpoch", "rootTreeSha256", "fileCount", "totalBytes", "blobs",
-    "entries", "runtimes", "provenance", ...(schemaVersion >= 3 ? ["workspaceBaseSha256"] : []), ...(schemaVersion >= 8 ? ["packs"] : []),
-  ], [...(schemaVersion >= 5 ? ["resources"] : []),...(schemaVersion >= 7 ? ["snapshots"] : []), ...(schemaVersion >= 9 ? ["nativeUtilities"] : [])]);
-  if (schemaVersion !== 1 && schemaVersion !== 2 && schemaVersion !== 3 && schemaVersion !== 4 && schemaVersion !== 5 && schemaVersion !== 6 && schemaVersion !== 7 && schemaVersion !== 8 && schemaVersion !== USERSPACE_ROOTFS_SCHEMA) {
+    "entries", "runtimes", "provenance", ...(schemaVersion >= 3 ? ["workspaceBaseSha256"] : []), ...(schemaVersion >= 8 && !android ? ["packs"] : []),
+    ...(android ? ["androidApi", "pageBytes"] : []),
+  ], [...(schemaVersion >= 5 ? ["resources"] : []),...(schemaVersion >= 7 && !android ? ["snapshots"] : []), ...(schemaVersion >= 9 ? ["nativeUtilities"] : []), ...(android ? ["packs"] : [])]);
+  if (schemaVersion !== 1 && schemaVersion !== 2 && schemaVersion !== 3 && schemaVersion !== 4 && schemaVersion !== 5 && schemaVersion !== 6 && schemaVersion !== 7 && schemaVersion !== 8 && schemaVersion !== USERSPACE_ROOTFS_SCHEMA && !android) {
     throw protocolError("unsupported Userspace rootfs schema");
   }
   if (string(source["kind"], "kind") !== "linux-user-rootfs") {
     throw protocolError("managed artifact is not a Userspace rootfs");
   }
-  if (string(source["architecture"], "architecture") !== "x86_64") {
-    throw protocolError("Userspace rootfs architecture must be x86_64");
-  }
-  const cpuProfile = string(source["cpuProfile"], "cpuProfile");
-  if (cpuProfile !== "x86-64-v2" && cpuProfile !== "x86-64-v3") {
-    throw protocolError("Userspace rootfs CPU profile is unsupported");
+  const architecture = android ? "aarch64" : "x86_64";
+  const cpuProfile = source["cpuProfile"];
+  if (source["architecture"] !== architecture || !isUserspaceCpuProfile(cpuProfile)
+      || (cpuProfile === "android-arm64") !== android
+      || (android && (source["androidApi"] !== 37 || source["pageBytes"] !== 4096))) {
+    throw protocolError("Unsupported Userspace rootfs architecture or profile");
   }
 
   const blobs = decodeBlobs(source["blobs"], manifestUrl);
-  const entries = decodeRootfsEntries(source["entries"], new Set(blobs.map((blob) => blob.sha256)), schemaVersion >= 4, schemaVersion >= 6);
+  const blobSet = new Set<string>();
+  for (let i = 0; i < blobs.length; i += 1) {
+    const blob = blobs[i];
+    if (blob !== undefined) blobSet.add(blob.sha256);
+  }
+  const entries = decodeRootfsEntries(source["entries"], blobSet, schemaVersion >= 4, schemaVersion >= 6);
+  if (android && !entries.some(entry => entry.path === "system/bin/linker64" && entry.type !== "directory")) {
+    throw protocolError("An Android ARM64 rootfs requires /system/bin/linker64");
+  }
   const fileCount = integer(source["fileCount"], "fileCount", 0, MAX_FILES);
   const totalBytes = integer(source["totalBytes"], "totalBytes", 0, MAX_BYTES);
-  const referenced = new Set(entries.flatMap((entry) => entry.type === "file" ? [entry.blob] : []));
-  const actualBytes = blobs.reduce((total, blob) => referenced.has(blob.sha256) ? total + blob.bytes : total, 0);
+  const referenced = new Set<string>();
+  for (let i = 0; i < entries.length; i += 1) {
+    const entry = entries[i];
+    if (entry?.type === "file") referenced.add(entry.blob);
+  }
+  let actualBytes = 0;
+  for (let i = 0; i < blobs.length; i += 1) {
+    const blob = blobs[i];
+    if (blob !== undefined && referenced.has(blob.sha256)) actualBytes += blob.bytes;
+  }
   if (entries.length !== fileCount || actualBytes !== totalBytes || referenced.size !== blobs.length) {
     throw protocolError("Userspace rootfs file or byte totals do not match its tree");
   }
 
   const runtimes = decodeRootfsRuntimes(source["runtimes"], entries);
   const provenance = decodeProvenance(source["provenance"], manifestUrl);
-  const packs = schemaVersion >= 8 ? decodeUserspaceRootfsPacks(source["packs"], rootfsClosure({blobs,provenance}), manifestUrl) : undefined;
+  const packs = schemaVersion >= 8 && (!android || source["packs"] !== undefined)
+    ? decodeUserspaceRootfsPacks(source["packs"], rootfsClosure({blobs,provenance}), manifestUrl)
+    : undefined;
   return {
     schemaVersion,
     ...(source["nativeUtilities"] === undefined ? {} : { nativeUtilities: decodeNativeUtilitySuite(source["nativeUtilities"]) }),
@@ -127,8 +181,9 @@ export function decodeUserspaceRootfsManifest(
     kind: "linux-user-rootfs",
     id: identifier(source["id"], "id"),
     version: identifier(source["version"], "version"),
-    architecture: "x86_64",
+    architecture,
     cpuProfile,
+    ...(android ? { androidApi: 37, pageBytes: 4096 } as const : {}),
     sourceDateEpoch: integer(source["sourceDateEpoch"], "sourceDateEpoch", 0),
     rootTreeSha256: digest(source["rootTreeSha256"], "rootTreeSha256"),
     ...(schemaVersion >= 3
@@ -162,7 +217,11 @@ export async function verifyUserspaceRootfsManifest(
     throw new VMError("PROTOCOL_ERROR", "Userspace rootfs signing key is not trusted", { reason: "untrusted-key", keyId: manifest.provenance.keyId });
   }
   if (trusted.publicKey.byteLength !== 32) throw protocolError("Userspace rootfs signing key is not trusted");
-  const identities = await userspaceTreeIdentity(manifest.entries, manifest.blobs, manifest.schemaVersion);
+  const encodedEntries = manifest.entries.map(serializeCanonicalEntry);
+  const [identities] = await Promise.all([
+    userspaceTreeIdentityFromEncoded(manifest.entries, encodedEntries, manifest.blobs, manifest.schemaVersion),
+    verifyEd25519(trusted.publicKey, manifest.provenance.signature, canonicalUserspaceRootfsBytes(manifest, encodedEntries), "Userspace rootfs"),
+  ]);
   if (identities.rootTreeSha256 !== manifest.rootTreeSha256) {
     throw protocolError("Userspace rootfs tree hash is invalid");
   }
@@ -171,7 +230,6 @@ export async function verifyUserspaceRootfsManifest(
       throw protocolError("Userspace workspace base hash is invalid");
     }
   }
-  await verifyEd25519(trusted.publicKey, manifest.provenance.signature, canonicalUserspaceRootfsBytes(manifest), "Userspace rootfs");
 }
 
 /** Whether a rootfs entry path is `/workspace` or below it, which the runtime mounts separately. */
@@ -179,38 +237,133 @@ export function isUserspaceWorkspacePath(path: string): boolean {
   return path === "workspace" || path.startsWith("workspace/");
 }
 
+function writeCanonicalTreeBlob(blob: UserspaceRootfsBlob, includeUrl: boolean, out: string[]): void {
+  out.push(`{"bytes":${String(blob.bytes)},"sha256":${JSON.stringify(blob.sha256)}`);
+  if (includeUrl) out.push(`,"url":${JSON.stringify(blob.url.href)}`);
+  out.push("}");
+}
+
+function serializeCanonicalEntry(entry: UserspaceRootfsEntry): string {
+  // Exact alphabetical key order (identical under localeCompare and code-point order):
+  // blob, mode, ownership{gid,uid}, path, target, times{accessNs,modificationNs}, type
+  const out: string[] = ["{"];
+  let first = true;
+  if (entry.type === "file") {
+    out.push(`"blob":${JSON.stringify(entry.blob)}`);
+    first = false;
+  }
+  if (!first) out.push(",");
+  out.push(`"mode":${String(entry.mode)}`);
+  if (entry.ownership !== undefined) {
+    out.push(`,"ownership":{"gid":${String(entry.ownership.gid)},"uid":${String(entry.ownership.uid)}}`);
+  }
+  out.push(`,"path":${JSON.stringify(entry.path)}`);
+  if (entry.type === "symlink" || entry.type === "hardlink") {
+    out.push(`,"target":${JSON.stringify(entry.target)}`);
+  }
+  if (entry.times !== undefined) {
+    out.push(`,"times":{"accessNs":${JSON.stringify(entry.times.accessNs)},"modificationNs":${JSON.stringify(entry.times.modificationNs)}}`);
+  }
+  out.push(`,"type":${JSON.stringify(entry.type)}}`);
+  return out.join("");
+}
+
 /** Shared authoring/verification identity; the worker and builder use this single owner. */
-export async function userspaceTreeIdentity(entries: readonly UserspaceRootfsEntry[], blobs: readonly UserspaceRootfsBlob[], schemaVersion = 5): Promise<{ readonly rootTreeSha256: string; readonly workspaceBaseSha256: string }> {
-  const workspace = entries.filter(({ path }) => isUserspaceWorkspacePath(path));
-  const referenced = new Set(workspace.flatMap(entry => entry.type === "file" ? [entry.blob] : []));
-  return {
-    rootTreeSha256: await sha256(canonicalBytes({ blobs: blobs.map(schemaVersion === 1 ? blobRecord : treeBlobRecord), entries })),
-    workspaceBaseSha256: await sha256(canonicalBytes({ blobs: blobs.filter(({ sha256 }) => referenced.has(sha256)).map(treeBlobRecord), entries: workspace })),
-  };
+export function userspaceTreeIdentity(entries: readonly UserspaceRootfsEntry[], blobs: readonly UserspaceRootfsBlob[], schemaVersion = 5): Promise<{ readonly rootTreeSha256: string; readonly workspaceBaseSha256: string }> {
+  return userspaceTreeIdentityFromEncoded(entries, entries.map(serializeCanonicalEntry), blobs, schemaVersion);
+}
+
+async function userspaceTreeIdentityFromEncoded(
+  entries: readonly UserspaceRootfsEntry[],
+  allEntries: readonly string[],
+  blobs: readonly UserspaceRootfsBlob[],
+  schemaVersion: number,
+): Promise<{ readonly rootTreeSha256: string; readonly workspaceBaseSha256: string }> {
+  const includeUrl = schemaVersion === 1;
+  const wsEntries: string[] = [];
+  const referenced = new Set<string>();
+  for (let i = 0; i < entries.length; i += 1) {
+    const entry = entries[i];
+    const encoded = allEntries[i];
+    if (entry === undefined || encoded === undefined) continue;
+    if (isUserspaceWorkspacePath(entry.path)) {
+      wsEntries.push(encoded);
+      if (entry.type === "file") referenced.add(entry.blob);
+    }
+  }
+  const allParts: string[] = ['{"blobs":['];
+  const wsParts: string[] = ['{"blobs":['];
+  let firstAllBlob = true;
+  let firstWsBlob = true;
+  for (const blob of blobs) {
+    if (!firstAllBlob) allParts.push(",");
+    firstAllBlob = false;
+    writeCanonicalTreeBlob(blob, includeUrl, allParts);
+    if (referenced.has(blob.sha256)) {
+      if (!firstWsBlob) wsParts.push(",");
+      firstWsBlob = false;
+      writeCanonicalTreeBlob(blob, false, wsParts);
+    }
+  }
+  allParts.push('],"entries":[', allEntries.join(","), "]}");
+  wsParts.push('],"entries":[', wsEntries.join(","), "]}");
+  const [rootTreeSha256, workspaceBaseSha256] = await Promise.all([
+    sha256(UTF8_ENCODER.encode(allParts.join(""))),
+    sha256(UTF8_ENCODER.encode(wsParts.join(""))),
+  ]);
+  return { rootTreeSha256, workspaceBaseSha256 };
 }
 
 export function encodeUserspaceRootfsMetadata(
   manifest: UserspaceRootfsManifest,
 ): Uint8Array<ArrayBuffer> {
-  const encoder = new TextEncoder();
-  const blobSizes = new Map(manifest.blobs.map((blob) => [blob.sha256, blob.bytes]));
-  const entries = manifest.entries.map((entry): RootfsMetadataEntry => {
-    if ((entry.ownership !== undefined) !== (manifest.schemaVersion >= 4)) throw protocolError("Rootfs ownership requires schema 4 or newer");
-    if ((entry.times !== undefined) !== (manifest.schemaVersion >= 6)) throw protocolError("Rootfs timestamps require schema 6 or newer");
+  const blobSizes = new Map<string, number>();
+  for (let i = 0; i < manifest.blobs.length; i += 1) {
+    const blob = manifest.blobs[i];
+    if (blob !== undefined) blobSizes.set(blob.sha256, blob.bytes);
+  }
+  const expectOwned = manifest.schemaVersion >= 4;
+  const expectTimed = manifest.schemaVersion >= 6;
+  const entries: RootfsMetadataEntry[] = new Array<RootfsMetadataEntry>(manifest.entries.length);
+  for (let i = 0; i < manifest.entries.length; i += 1) {
+    const entry = manifest.entries[i];
+    if (entry === undefined) continue;
+    if ((entry.ownership !== undefined) !== expectOwned) throw protocolError("Rootfs ownership requires schema 4 or newer");
+    if ((entry.times !== undefined) !== expectTimed) throw protocolError("Rootfs timestamps require schema 6 or newer");
     const pathText = `/${entry.path}`;
-    const metadata = { path: encoder.encode(pathText), pathText, mode: entry.mode,
-      ...(entry.ownership === undefined ? {} : { ownership: entry.ownership }),
-      ...(entry.times === undefined ? {} : { times: entry.times }) };
-    if (entry.type === "directory") return { ...metadata, tag: 0, payload: new Uint8Array() };
-    if (entry.type === "symlink") return { ...metadata, tag: 2, payload: encoder.encode(entry.target) };
-    if (entry.type === "hardlink") return { ...metadata, tag: 4, payload: encoder.encode(`/${entry.target}`) };
-    const size = blobSizes.get(entry.blob);
-    if (size === undefined) throw protocolError("rootfs file references an unknown blob");
-    const payload = new Uint8Array(40);
-    new DataView(payload.buffer).setBigUint64(0, BigInt(size), true);
-    payload.set(hexDigest(entry.blob), 8);
-    return { ...metadata, tag: 3, payload };
-  });
+    const path = encodeAsciiOrUtf8(pathText);
+    if (entry.type === "directory") {
+      entries[i] = { path, pathText, mode: entry.mode, tag: 0, payload: EMPTY_PAYLOAD,
+        ...(entry.ownership === undefined ? {} : { ownership: entry.ownership }),
+        ...(entry.times === undefined ? {} : { times: entry.times }) };
+    } else if (entry.type === "symlink") {
+      entries[i] = { path, pathText, mode: entry.mode, tag: 2, payload: encodeAsciiOrUtf8(entry.target),
+        ...(entry.ownership === undefined ? {} : { ownership: entry.ownership }),
+        ...(entry.times === undefined ? {} : { times: entry.times }) };
+    } else if (entry.type === "hardlink") {
+      entries[i] = { path, pathText, mode: entry.mode, tag: 4, payload: encodeAsciiOrUtf8(`/${entry.target}`),
+        ...(entry.ownership === undefined ? {} : { ownership: entry.ownership }),
+        ...(entry.times === undefined ? {} : { times: entry.times }) };
+    } else {
+      const size = blobSizes.get(entry.blob);
+      if (size === undefined) throw protocolError("rootfs file references an unknown blob");
+      const payload = new Uint8Array(40);
+      const lo = size >>> 0;
+      const hi = Math.floor(size / 0x1_0000_0000) >>> 0;
+      payload[0] = lo & 0xff;
+      payload[1] = (lo >>> 8) & 0xff;
+      payload[2] = (lo >>> 16) & 0xff;
+      payload[3] = (lo >>> 24) & 0xff;
+      payload[4] = hi & 0xff;
+      payload[5] = (hi >>> 8) & 0xff;
+      payload[6] = (hi >>> 16) & 0xff;
+      payload[7] = (hi >>> 24) & 0xff;
+      writeHexDigestInto(entry.blob, payload, 8);
+      entries[i] = { path, pathText, mode: entry.mode, tag: 3, payload,
+        ...(entry.ownership === undefined ? {} : { ownership: entry.ownership }),
+        ...(entry.times === undefined ? {} : { times: entry.times }) };
+    }
+  }
   return encodeFilesystemRecord(entries, "rootfs");
 }
 
@@ -230,7 +383,7 @@ function rootfsMetadataFile(
 ): RootfsFileIdentity {
   let entry = entries.get(requestedPath);
   for (let depth = 0; depth < MAX_DEPTH && entry?.tag === 4; depth += 1) {
-    entry = entries.get(new TextDecoder("utf-8", { fatal: true }).decode(entry.payload));
+    entry = entries.get(UTF8_DECODER.decode(entry.payload));
   }
   if (entry?.tag !== 3) throw protocolError("managed executable is absent from Userspace rootfs metadata");
   const bytes = new DataView(entry.payload.buffer, entry.payload.byteOffset, entry.payload.byteLength)
@@ -275,6 +428,67 @@ async function materializeRootfsEntries(
 /** The workspace mount; the runtime creates it and a recorded entry sets its mode, owner and times. */
 const WORKSPACE_ROOT = "/workspace";
 
+/**
+ * Validates that replaying `snapshot` and/or `delta` onto `rootfs` satisfies every path,
+ * host-identity, and hardlink-ordering invariant without re-encoding or copying file payloads.
+ */
+export function validateUserspaceWorkspaceReplay(
+  rootfs: Uint8Array,
+  snapshot: Uint8Array | undefined,
+  delta: Uint8Array | undefined,
+): void {
+  const workspacePaths = new Map<string, { readonly path: Uint8Array; readonly tag: number; readonly target?: string }>();
+  if (snapshot !== undefined) {
+    const workspaceEntries = decodeFilesystemRecord(snapshot, "snapshot");
+    const available = new Set<string>();
+    for (const entry of workspaceEntries) {
+      if (!(entry.pathText === WORKSPACE_ROOT && entry.tag === 0) && (!entry.pathText.startsWith("/workspace/") || entry.pathText === "/workspace/")) {
+        throw protocolError("workspace overlay contains a path outside /workspace");
+      }
+      if (entry.tag === 3 && entry.payload.byteLength !== 40) {
+        throw protocolError("workspace overlay host file identity is incomplete");
+      }
+      let target: string | undefined;
+      if (entry.tag === 4) {
+        target = UTF8_DECODER.decode(entry.payload);
+        if (!available.has(target)) {
+          throw protocolError("workspace overlay hardlink target must precede the link");
+        }
+      }
+      available.add(entry.pathText);
+      if (delta !== undefined) {
+        workspacePaths.set(entry.pathText, target === undefined ? { path: entry.path, tag: entry.tag } : { path: entry.path, tag: entry.tag, target });
+      }
+    }
+  }
+  if (delta === undefined) return;
+  if (snapshot === undefined) {
+    for (const entry of decodeFilesystemRecord(rootfs, "rootfs")) {
+      if (entry.pathText !== WORKSPACE_ROOT && !entry.pathText.startsWith("/workspace/")) continue;
+      const target = entry.tag === 4 ? UTF8_DECODER.decode(entry.payload) : undefined;
+      workspacePaths.set(entry.pathText, target === undefined ? { path: entry.path, tag: entry.tag } : { path: entry.path, tag: entry.tag, target });
+    }
+  }
+  for (const entry of decodeFilesystemRecord(delta, "delta")) {
+    if (entry.tag === 5) {
+      for (const path of workspacePaths.keys()) {
+        if (path === entry.pathText || path.startsWith(`${entry.pathText}/`)) workspacePaths.delete(path);
+      }
+    } else {
+      const target = entry.tag === 4 ? UTF8_DECODER.decode(entry.payload) : undefined;
+      workspacePaths.set(entry.pathText, target === undefined ? { path: entry.path, tag: entry.tag } : { path: entry.path, tag: entry.tag, target });
+    }
+  }
+  const ordered = [...workspacePaths.entries()].sort(([, left], [, right]) => compareWorkspacePaths(left.path, right.path));
+  const available = new Set<string>();
+  for (const [pathText, entry] of ordered) {
+    if (entry.tag === 4 && (entry.target === undefined || !available.has(entry.target))) {
+      throw protocolError("workspace delta hardlink target must precede the link");
+    }
+    available.add(pathText);
+  }
+}
+
 export function mergeUserspaceWorkspaceSnapshot(
   rootfs: Uint8Array,
   workspace: Uint8Array,
@@ -290,7 +504,7 @@ export function mergeUserspaceWorkspaceSnapshot(
       throw protocolError("workspace overlay host file identity is incomplete");
     }
     if (entry.tag === 4) {
-      const target = new TextDecoder("utf-8", { fatal: true }).decode(entry.payload);
+      const target = UTF8_DECODER.decode(entry.payload);
       if (!available.has(target)) {
         throw protocolError("workspace overlay hardlink target must precede the link");
       }
@@ -339,7 +553,7 @@ export function mergeUserspaceWorkspaceDelta(
   const available = new Set<string>();
   for (const entry of ordered) {
     if (entry.tag === 4) {
-      const target = new TextDecoder("utf-8", { fatal: true }).decode(entry.payload);
+      const target = UTF8_DECODER.decode(entry.payload);
       if (!available.has(target)) throw protocolError("workspace delta hardlink target must precede the link");
     }
     available.add(entry.pathText);
@@ -347,29 +561,116 @@ export function mergeUserspaceWorkspaceDelta(
   return encodeFilesystemRecord(ordered, "rootfs");
 }
 
-function hexDigest(value: string): Uint8Array<ArrayBuffer> {
-  const bytes = new Uint8Array(32);
-  for (let index = 0; index < bytes.length; index += 1) {
-    bytes[index] = Number.parseInt(value.slice(index * 2, index * 2 + 2), 16);
+function writeHexDigestInto(value: string, target: Uint8Array, offset: number): void {
+  for (let index = 0; index < 32; index += 1) {
+    const hi = HEX_NIBBLE[value.charCodeAt(index * 2)] ?? 0;
+    const lo = HEX_NIBBLE[value.charCodeAt(index * 2 + 1)] ?? 0;
+    target[offset + index] = (hi << 4) | lo;
   }
-  return bytes;
 }
 
 function hex(bytes: Uint8Array): string {
-  return [...bytes].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+  let out = "";
+  for (let i = 0; i < bytes.length; i += 1) out += HEX_BYTES[bytes[i] ?? 0] ?? "00";
+  return out;
 }
 
 export function canonicalUserspaceRootfsBytes(
   manifest: UserspaceRootfsManifest,
+  preencodedEntries?: readonly string[],
 ): Uint8Array<ArrayBuffer> {
   if (manifest.schemaVersion >= 5) {
     const { manifestUrl, ...signed } = manifest;
-    return canonicalImageBytes({ ...signed, provenance: { ...manifest.provenance, signature: "" } }, manifestUrl);
+    const base = manifestUrl === undefined ? undefined : new URL(".", manifestUrl);
+    const root: Record<string, unknown> = {
+      ...signed,
+      provenance: { ...manifest.provenance, signature: "" },
+    };
+    const keys = Object.keys(root).sort((left, right) => left < right ? -1 : left > right ? 1 : 0);
+    const parts: string[] = ["{"];
+    let first = true;
+    for (const key of keys) {
+      const entry = root[key];
+      if (entry === undefined) continue;
+      if (!first) parts.push(",");
+      first = false;
+      parts.push(JSON.stringify(key), ":");
+      if (key === "blobs") {
+        parts.push("[");
+        for (let i = 0; i < manifest.blobs.length; i += 1) {
+          const blob = manifest.blobs[i];
+          if (blob === undefined) continue;
+          if (i !== 0) parts.push(",");
+          parts.push(`{"bytes":${String(blob.bytes)},"sha256":${JSON.stringify(blob.sha256)},"url":${JSON.stringify(formatCanonicalArtifactURL(blob.url, base))}}`);
+        }
+        parts.push("]");
+      } else if (key === "entries") {
+        parts.push("[");
+        if (preencodedEntries !== undefined) {
+          parts.push(preencodedEntries.join(","));
+        } else {
+          for (let i = 0; i < manifest.entries.length; i += 1) {
+            const item = manifest.entries[i];
+            if (item === undefined) continue;
+            if (i !== 0) parts.push(",");
+            parts.push(serializeCanonicalEntry(item));
+          }
+        }
+        parts.push("]");
+      } else if (key === "packs" && manifest.packs !== undefined) {
+        writeCanonicalPacks(manifest.packs, parts, base);
+      } else {
+        writeCanonicalImageValue(entry, parts, base);
+      }
+    }
+    parts.push("}");
+    return UTF8_ENCODER.encode(parts.join(""));
   }
   return canonicalBytes(
     { ...manifest, provenance: { ...manifest.provenance, signature: "" } },
     manifest.schemaVersion === 1 ? blobRecord : portableBlobRecord,
   );
+}
+
+function writeCanonicalPacks(
+  packs: UserspaceRootfsPacks,
+  parts: string[],
+  base: URL | undefined,
+): void {
+  parts.push('{"artifacts":[');
+  for (let i = 0; i < packs.artifacts.length; i += 1) {
+    const artifact = packs.artifacts[i];
+    if (artifact === undefined) continue;
+    if (i !== 0) parts.push(",");
+    parts.push(
+      `{"encodedBytes":${String(artifact.encodedBytes)},"encodedSha256":${JSON.stringify(artifact.encodedSha256)},"encoding":${JSON.stringify(artifact.encoding)},"sha256":${JSON.stringify(artifact.sha256)},"url":${JSON.stringify(formatCanonicalArtifactURL(artifact.url, base))}}`,
+    );
+  }
+  parts.push('],"index":{"blobs":[');
+  const { blobs, chunks, version } = packs.index;
+  for (let i = 0; i < blobs.length; i += 1) {
+    const blob = blobs[i];
+    if (blob === undefined) continue;
+    if (i !== 0) parts.push(",");
+    parts.push('{"extents":[');
+    for (let j = 0; j < blob.extents.length; j += 1) {
+      const extent = blob.extents[j];
+      if (extent === undefined) continue;
+      if (j !== 0) parts.push(",");
+      parts.push(
+        `{"bytes":${String(extent.bytes)},"chunk":${JSON.stringify(extent.chunk)},"fileOffset":${String(extent.fileOffset)},"offset":${String(extent.offset)}}`,
+      );
+    }
+    parts.push(`],"sha256":${JSON.stringify(blob.sha256)}}`);
+  }
+  parts.push('],"chunks":[');
+  for (let i = 0; i < chunks.length; i += 1) {
+    const chunk = chunks[i];
+    if (chunk === undefined) continue;
+    if (i !== 0) parts.push(",");
+    parts.push(`{"bytes":${String(chunk.bytes)},"sha256":${JSON.stringify(chunk.sha256)}}`);
+  }
+  parts.push(`],"version":${String(version)}}}`);
 }
 
 function decodeResources(value: unknown): { readonly memoryMiB: number; readonly maxProcesses?: number } {
@@ -381,18 +682,21 @@ function decodeResources(value: unknown): { readonly memoryMiB: number; readonly
 function decodeBlobs(value: unknown, manifestUrl: URL): UserspaceRootfsBlob[] {
   if (!Array.isArray(value) || value.length > MAX_FILES) throw protocolError("rootfs blobs must be a bounded array");
   let previous = "";
-  return value.map((item, index) => {
-    const blob = record(item, `blobs[${index}]`);
-    exactKeys(blob, ["sha256", "bytes", "url"]);
+  const result: UserspaceRootfsBlob[] = new Array<UserspaceRootfsBlob>(value.length);
+  for (let index = 0; index < value.length; index += 1) {
+    const blob = record(value[index], `blobs[${index}]`);
+    exactKeys(blob, BLOB_KEYS);
     const sha256 = digest(blob["sha256"], `blobs[${index}].sha256`);
     if (sha256 <= previous) throw protocolError("rootfs blobs must be unique and sorted by digest");
     previous = sha256;
-    return {
+    const rawUrl = string(blob["url"], `blobs[${index}].url`);
+    result[index] = {
       sha256,
       bytes: integer(blob["bytes"], `blobs[${index}].bytes`, 0, MAX_BYTES),
-      url: rememberArtifactURL(managedImageUrl(string(blob["url"], `blobs[${index}].url`), manifestUrl), string(blob["url"], `blobs[${index}].url`)),
+      url: rememberArtifactURL(managedImageUrl(rawUrl, manifestUrl), rawUrl),
     };
-  });
+  }
+  return result;
 }
 
 function decodeProvenance(value: unknown, manifestUrl: URL): UserspaceRootfsManifest["provenance"] {
@@ -430,16 +734,12 @@ function identifier(value: unknown, label: string): string {
 
 function digest(value: unknown, label: string): string {
   const result = string(value, label);
-  if (!SHA256.test(result)) throw protocolError(`${label} must be lowercase SHA-256`);
+  if (!isLowerSha256(result)) throw protocolError(`${label} must be lowercase SHA-256`);
   return result;
 }
 
 function blobRecord(blob: UserspaceRootfsBlob): { readonly bytes: number; readonly sha256: string; readonly url: string } {
   return { bytes: blob.bytes, sha256: blob.sha256, url: blob.url.href };
-}
-
-function treeBlobRecord(blob: UserspaceRootfsBlob): { readonly bytes: number; readonly sha256: string } {
-  return { bytes: blob.bytes, sha256: blob.sha256 };
 }
 
 function portableBlobRecord(blob: UserspaceRootfsBlob): { readonly bytes: number; readonly sha256: string; readonly url: string } {
@@ -451,7 +751,7 @@ function portableBlobRecord(blob: UserspaceRootfsBlob): { readonly bytes: number
 }
 
 function canonicalBytes(value: unknown, mapBlob?: (blob: UserspaceRootfsBlob) => unknown): Uint8Array<ArrayBuffer> {
-  return new TextEncoder().encode(JSON.stringify(canonical(value, mapBlob)));
+  return UTF8_ENCODER.encode(JSON.stringify(canonical(value, mapBlob)));
 }
 
 function canonical(value: unknown, mapBlob?: (blob: UserspaceRootfsBlob) => unknown): unknown {
@@ -469,6 +769,5 @@ function isRootfsBlob(value: object): value is UserspaceRootfsBlob {
 }
 
 async function sha256(bytes: Uint8Array<ArrayBuffer>): Promise<string> {
-  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
-  return [...digest].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+  return hex(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)));
 }

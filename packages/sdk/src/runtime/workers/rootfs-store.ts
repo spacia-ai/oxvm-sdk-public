@@ -28,7 +28,8 @@ import type { UserspaceRootfsRead } from "./userspace-storage-channel.js";
 import { buildWorkspaceDelta } from "./workspace-delta.js";
 import type { WorkspaceImage } from "./workspace-rebase.js";
 
-import { read as readRootfsCache, remove, verifiedFile, verifiedBytes, openDatabase, sha256, type Backend, type RootfsSpaceReserve } from "./rootfs-store-backend.js";
+import { activate as activateBackend, compactRawManifest, manifestExists, read as readRootfsCache, remove, verifiedFile, verifiedBytes, openDatabase, sha256, type Backend, type RootfsSpaceReserve } from "./rootfs-store-backend.js";
+import { findOxrfFileIdentity, loadVerifiedPackIndex, readVerifiedOxrfCache, readVerifiedPackedBlob, writeVerifiedOxrfCache, type VerifiedOxrfCacheHit } from "./rootfs-oxrf-cache.js";
 import type { RootfsPackMiss } from "./rootfs-pack-failures.js";
 import { RootfsCheckpoints, type RootfsCheckpointOwner, type RootfsCheckpointSource, type RootfsCheckpointDestination, type RootfsCheckpointBaseline } from "./rootfs-checkpoints.js";
 export type { RootfsCheckpointOwner, RootfsCheckpointDestination, RootfsCheckpointBaseline } from "./rootfs-checkpoints.js";
@@ -52,6 +53,19 @@ export class RootfsStore {
   readonly #network: RootfsNetworkClient;
   #active: UserspaceRootfsManifest | undefined;
   #activeSource: RootfsCheckpointSource | undefined;
+  #activeDeferred: {
+    readonly hit: VerifiedOxrfCacheHit;
+    readonly trusted: TrustedRootfsKey;
+    readonly url: URL;
+    hydrating: Promise<RootfsCheckpointSource> | undefined;
+    packIndex: Promise<Uint8Array<ArrayBuffer> | undefined> | undefined;
+  } | undefined;
+  #pendingOxrfWrite: Promise<void> | undefined;
+  #pendingCompact: Promise<void> | undefined;
+  #oxrfTimer: ReturnType<typeof setTimeout> | undefined;
+  #compactTimer: ReturnType<typeof setTimeout> | undefined;
+  #runOxrfWrite: (() => Promise<void>) | undefined;
+  #runCompact: (() => Promise<void>) | undefined;
   #activeTrust: TrustedRootfsKey | undefined;
   readonly #checkpoints: RootfsCheckpoints;
   #activeFiles = new Map<string, UserspaceRootfsBlob>();
@@ -75,6 +89,10 @@ export class RootfsStore {
     return RootfsCheckpoints.inspectCachedImage({kind:"opfs",root},owner,trusted);
   }
 
+  static inspectCachedImagePinFast(root: FileSystemDirectoryHandle, owner: RootfsCheckpointOwner, trusted: TrustedRootfsKey): Promise<VerifiedOxrfCacheHit | undefined> {
+    return RootfsCheckpoints.inspectCachedImageFast({ kind: "opfs", root }, owner, trusted);
+  }
+
   static inspectInstalledImage(root:FileSystemDirectoryHandle,digest:string,trusted:TrustedRootfsKey):Promise<RootfsCheckpointSource|undefined> {
     return RootfsCheckpoints.inspectCachedImage({kind:"opfs",root},installedOwner(digest),trusted,digest);
   }
@@ -93,9 +111,11 @@ export class RootfsStore {
   }
 
   async checkForUpdate(href:string,trusted:TrustedRootfsKey,digest?:string,signal?:AbortSignal):Promise<{readonly id:string;readonly version:string}|null> {
-    const before=this.#activeSource;
+    const before = this.#activeSource ?? this.#activeDeferred;
+    const beforeId = this.#activeSource?.manifest.id ?? this.#activeDeferred?.hit.receipt.id;
+    const beforeVersion = this.#activeSource?.manifest.version ?? this.#activeDeferred?.hit.receipt.versionId;
     const offer=await requestedRootfsImage(this.#backend,this.#network,{href,trusted,...(digest===undefined?{}:{digest})},signal);
-    if(before===undefined||this.#activeSource!==before||offer===undefined||offer.id===before.manifest.id&&offer.version===before.manifest.version)return null;
+    if(before===undefined||(this.#activeSource ?? this.#activeDeferred)!==before||offer===undefined||offer.id===beforeId&&offer.version===beforeVersion)return null;
     this.#requestedImage=offer;return offer;
   }
 
@@ -108,14 +128,21 @@ export class RootfsStore {
    * `manifestBytes` are the pinned manifest's bytes when another owner already fetched them (the runtime page does on a
    * cold start). They replace the download and pass exactly its checks: the pin, then the trusted key's signature.
    */
-  async prepare(manifestHref: string, trusted: TrustedRootfsKey, manifestSHA256?: string,cachedOnly=false,signal?:AbortSignal,imagePreparation:ImagePreparation="on-demand",manifestBytes?:Uint8Array<ArrayBuffer>): Promise<PreparedUserspaceRootfs> {
+  async prepare(manifestHref: string, trusted: TrustedRootfsKey, manifestSHA256?: string,cachedOnly=false,signal?:AbortSignal,imagePreparation:ImagePreparation="on-demand",manifestBytes?:Uint8Array<ArrayBuffer>,preverifiedOxrf?:VerifiedOxrfCacheHit): Promise<PreparedUserspaceRootfs> {
     this.#imagePreparation = imagePreparation;
     this.#checkpoints.beginPreparation();
     try {
       const manifestUrl = managedImageUrl(manifestHref);
       if (manifestBytes !== undefined && (manifestSHA256 === undefined || cachedOnly)) throw new VMError("PROTOCOL_ERROR", "Handed Userspace manifest bytes need their pin and a start that may download");
-      const bytes = manifestBytes ?? await this.#fetchOrCachedManifest(manifestUrl,manifestSHA256,cachedOnly,signal);
-      const manifestDigest=await sha256(bytes);
+      if (imagePreparation === "on-demand" && manifestBytes === undefined && manifestSHA256 !== undefined) {
+        const fast = await this.#tryPrepareFromOxrfCache(manifestUrl, trusted, manifestSHA256, cachedOnly, signal, preverifiedOxrf);
+        if (fast !== undefined) return fast;
+      }
+      const fetched = manifestBytes === undefined
+        ? await this.#fetchOrCachedManifest(manifestUrl, manifestSHA256, cachedOnly, signal)
+        : { bytes: manifestBytes, digest: undefined, fromCache: false };
+      const bytes = fetched.bytes;
+      const manifestDigest = fetched.digest ?? await sha256(bytes);
       if (manifestSHA256 !== undefined && manifestDigest !== manifestSHA256) throw new VMError("PROTOCOL_ERROR", "Userspace manifest digest differs from its pin");
       let decoded: unknown;
       try {
@@ -127,17 +154,154 @@ export class RootfsStore {
       await verifyUserspaceRootfsManifest(manifest, trusted);
       assertImageNativeUtilities(manifest.nativeUtilities);
       const source = { manifest, bytes, url: manifestUrl, digest: manifestDigest };
-      await this.#activateVerifiedSource(source, cachedOnly, imagePreparation, signal ?? new AbortController().signal);
+      await this.#activateVerifiedSource(source, cachedOnly, imagePreparation, signal ?? new AbortController().signal, fetched.fromCache);
       this.retireWorkspaceBase();
+      this.#activeDeferred = undefined;
       this.#activeSource = source;
       this.#cachedOnly = cachedOnly;
       this.#activeTrust = { ...trusted, publicKey: trusted.publicKey.slice() };
       if(!cachedOnly)this.#requestedImage={id:manifest.id,version:manifest.version};
-      return this.#setActive(manifest,manifestDigest,trusted.keyId);
+      const result = this.#setActive(manifest, manifestDigest, trusted.keyId);
+      const metadata = result.metadata instanceof Uint8Array && result.metadata.buffer instanceof ArrayBuffer
+        ? new Uint8Array(result.metadata.buffer, result.metadata.byteOffset, result.metadata.byteLength)
+        : new Uint8Array(result.metadata);
+      this.#scheduleOxrfCacheWrite(source, trusted, metadata);
+      return result;
     } finally { this.#checkpoints.endPreparation(); }
   }
 
-  async #activateVerifiedSource(source: RootfsCheckpointSource, cachedOnly: boolean, preparation: ImagePreparation, signal: AbortSignal): Promise<void> {
+  async #tryPrepareFromOxrfCache(
+    manifestUrl: URL,
+    trusted: TrustedRootfsKey,
+    manifestSHA256: string,
+    cachedOnly: boolean,
+    signal: AbortSignal | undefined,
+    preverifiedOxrf: VerifiedOxrfCacheHit | undefined,
+  ): Promise<PreparedUserspaceRootfs | undefined> {
+    const hit = preverifiedOxrf !== undefined
+      && preverifiedOxrf.receipt.manifestUrl === manifestUrl.href
+      && preverifiedOxrf.receipt.manifestSHA256 === manifestSHA256
+      && preverifiedOxrf.receipt.keyId === trusted.keyId
+      ? preverifiedOxrf
+      : await readVerifiedOxrfCache(this.#backend, manifestUrl, manifestSHA256, trusted);
+    if (hit === undefined) return undefined;
+    signal?.throwIfAborted();
+    const [hasManifest, ...evidenceOk] = await Promise.all([
+      manifestExists(this.#backend, manifestSHA256),
+      ...hit.receipt.evidence.map(ev => verifiedFile(this.#backend, "blobs", ev.sha256, ev.bytes, ev.sha256)),
+    ]);
+    signal?.throwIfAborted();
+    if (!hasManifest || evidenceOk.some(ok => !ok)) return undefined;
+    await activateBackend(this.#backend, manifestUrl, manifestSHA256, hit.receipt.rootTreeSha256, undefined, true);
+    signal?.throwIfAborted();
+    this.retireWorkspaceBase();
+    this.#active = undefined;
+    this.#activeSource = undefined;
+    this.#activeFiles.clear();
+    this.#activeDeferred = {
+      hit,
+      trusted: { keyId: trusted.keyId, publicKey: trusted.publicKey.slice() },
+      url: manifestUrl,
+      hydrating: undefined,
+      packIndex: undefined,
+    };
+    this.#cachedOnly = cachedOnly;
+    this.#activeTrust = { keyId: trusted.keyId, publicKey: trusted.publicKey.slice() };
+    if (!cachedOnly) this.#requestedImage = { id: hit.receipt.id, version: hit.receipt.versionId };
+    this.#requestedImage ??= { id: hit.receipt.id, version: hit.receipt.versionId };
+    const requested = this.#requestedImage;
+    const update = requested.id === hit.receipt.id && requested.version === hit.receipt.versionId
+      ? undefined
+      : requested;
+    const result: PreparedUserspaceRootfs = update === undefined ? hit.prepared : { ...hit.prepared, update };
+    this.#identity = result.identity;
+    this.#prepared = result;
+    return result;
+  }
+
+  #scheduleOxrfCacheWrite(source: RootfsCheckpointSource, trusted: TrustedRootfsKey, metadata: Uint8Array<ArrayBuffer>): void {
+    this.#clearPostPrepareTimers();
+    const trustedCopy: TrustedRootfsKey = { keyId: trusted.keyId, publicKey: trusted.publicKey.slice() };
+    const runOxrf = (): Promise<void> => {
+      this.#runOxrfWrite = undefined;
+      const task = writeVerifiedOxrfCache(this.#backend, {
+        manifestUrl: source.url,
+        manifestSHA256: source.digest,
+        manifestBytes: source.bytes.byteLength,
+        trusted: trustedCopy,
+        manifest: source.manifest,
+        metadata,
+      }).catch(() => undefined);
+      this.#pendingOxrfWrite = task;
+      return task;
+    };
+    const runCompact = (): Promise<void> => {
+      this.#runCompact = undefined;
+      const task = compactRawManifest(this.#backend, `${source.digest}.json`, source.bytes).catch(() => undefined);
+      this.#pendingCompact = task;
+      return task;
+    };
+    this.#runOxrfWrite = runOxrf;
+    this.#runCompact = runCompact;
+    // Write the small warm-boot OXRF cache shortly after cold boot settles (~60 ms),
+    // while deferring heavier gzip manifest compaction (~250 ms) until idle.
+    this.#oxrfTimer = setTimeout(() => {
+      this.#oxrfTimer = undefined;
+      void runOxrf();
+    }, 60);
+    this.#compactTimer = setTimeout(() => {
+      this.#compactTimer = undefined;
+      void runCompact();
+    }, 250);
+  }
+
+  #clearPostPrepareTimers(): void {
+    if (this.#oxrfTimer !== undefined) {
+      clearTimeout(this.#oxrfTimer);
+      this.#oxrfTimer = undefined;
+    }
+    if (this.#compactTimer !== undefined) {
+      clearTimeout(this.#compactTimer);
+      this.#compactTimer = undefined;
+    }
+  }
+
+  async flushBackground(): Promise<void> {
+    this.#clearPostPrepareTimers();
+    await (this.#runOxrfWrite !== undefined ? this.#runOxrfWrite() : this.#pendingOxrfWrite);
+    await (this.#runCompact !== undefined ? this.#runCompact() : this.#pendingCompact);
+  }
+
+  async #hydrateActive(signal?: AbortSignal): Promise<RootfsCheckpointSource> {
+    if (this.#activeSource !== undefined) return this.#activeSource;
+    const deferred = this.#activeDeferred;
+    if (deferred === undefined) throw new VMError("FEATURE_NOT_AVAILABLE", "no Userspace rootfs is active");
+    if (deferred.hydrating === undefined) {
+      deferred.hydrating = (async () => {
+        const bytes = await readRootfsCache(this.#backend, "manifests", `${deferred.hit.receipt.manifestSHA256}.json`, 128 * 1024 ** 2);
+        if (bytes === undefined || bytes.byteLength !== deferred.hit.receipt.manifestBytes || await sha256(bytes) !== deferred.hit.receipt.manifestSHA256) {
+          throw new VMError("STORAGE_ERROR", "Cached rootfs manifest is missing or corrupted", { reason: "image-not-cached" });
+        }
+        const manifest = decodeUserspaceRootfsManifest(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)) as unknown, deferred.url);
+        await verifyUserspaceRootfsManifest(manifest, deferred.trusted);
+        assertImageNativeUtilities(manifest.nativeUtilities);
+        const source: RootfsCheckpointSource = { manifest, bytes, url: deferred.url, digest: deferred.hit.receipt.manifestSHA256 };
+        if (this.#activeDeferred === deferred) {
+          this.#activeDeferred = undefined;
+          this.#activeSource = source;
+          this.#active = manifest;
+          this.#activeFiles = filesOf(manifest);
+        }
+        return source;
+      })();
+      void deferred.hydrating.catch(() => { deferred.hydrating = undefined; });
+    }
+    const source = await deferred.hydrating;
+    signal?.throwIfAborted();
+    return source;
+  }
+
+  async #activateVerifiedSource(source: RootfsCheckpointSource, cachedOnly: boolean, preparation: ImagePreparation, signal: AbortSignal, alreadyStored = false): Promise<void> {
     const { manifest, digest } = source, packs = this.#checkpoints.packs, provenance = manifest.provenance;
     const evidence = [provenance.sbom, provenance.notices, provenance.correspondingSources, provenance.reproducibility] as const;
     // A before-ready install will use this signed pack anyway. Fetch it once when it carries all four evidence files.
@@ -165,14 +329,11 @@ export class RootfsStore {
         if (mayAcquirePack && await (acquiring ??= acquirePack()) && await packed(blob)) return;
         if (cachedOnly && preparation !== "before-ready") throw new VMError("STORAGE_ERROR", "retained rootfs evidence is not cached", { reason: "image-not-cached" });
         await this.#checkpoints.ensureBlob(blob, signal);
-        if (await loose(blob)) return;
-        await remove(this.#backend, "blobs", blob.sha256);
-        throw new VMError("STORAGE_ERROR", "persisted rootfs blob failed verification");
       }));
       const failed = retained.find(outcome => outcome.status === "rejected");
       if (failed !== undefined) { const failure: unknown = failed.reason; throw failure; }
       signal.throwIfAborted();
-      await this.#checkpoints.activate(source, signal, retaining);
+      await this.#checkpoints.activate(source, signal, retaining, alreadyStored, true);
     } finally { await retaining?.(); }
   }
 
@@ -219,6 +380,9 @@ export class RootfsStore {
   }
 
   async openCachedFile(path:string,sha256:string,bytes:number,signal:AbortSignal,snapshotId?:string):Promise<WorkspaceReadLease> {
+    if (snapshotId === undefined && this.#activeSource === undefined && this.#activeDeferred !== undefined) {
+      await this.#hydrateActive(signal);
+    }
     const selected=snapshotId===undefined?undefined:this.#preparedCheckpoint;
     if(snapshotId!==undefined&&selected?.owner.snapshotId!==snapshotId)throw new VMError("PROTOCOL_ERROR","Rootfs read has no verified selected checkpoint source");
     const source=snapshotId===undefined?this.#activeSource:selected?.source;
@@ -247,6 +411,22 @@ export class RootfsStore {
   }
 
   async read(path: string, signal?: AbortSignal): Promise<UserspaceRootfsRead> {
+    if (this.#active === undefined && this.#activeDeferred !== undefined) {
+      const deferred = this.#activeDeferred;
+      const found = findOxrfFileIdentity(deferred.hit.metadata, path);
+      if (found === undefined) throw new VMError("STORAGE_NOT_FOUND", `rootfs file does not exist: ${path}`);
+      if (deferred.hit.receipt.packsSha256 !== undefined) {
+        deferred.packIndex ??= loadVerifiedPackIndex(this.#backend, deferred.hit.receipt);
+        const packIndex = await deferred.packIndex;
+        if (packIndex !== undefined) {
+          const packed = await readVerifiedPackedBlob(this.#backend, packIndex, found.sha256, found.bytes);
+          if (packed !== undefined) return { sha256: found.sha256, bytes: packed };
+        }
+      }
+      const loose = await verifiedBytes(this.#backend, "blobs", found.sha256, found.bytes, found.sha256);
+      if (loose !== undefined) return { sha256: found.sha256, bytes: loose };
+      await this.#hydrateActive(signal);
+    }
     const manifest = this.#active;
     if (manifest === undefined) throw new VMError("FEATURE_NOT_AVAILABLE", "no Userspace rootfs is active");
     const normalized = path.startsWith("/") ? path.slice(1) : path;
@@ -258,12 +438,14 @@ export class RootfsStore {
 
   /** A file of the active image by its content hash, for prepared starts that leave image files out. */
   async readImageFile(sha256: string, bytes: number): Promise<Uint8Array<ArrayBuffer>> {
+    if (this.#active === undefined && this.#activeDeferred !== undefined) await this.#hydrateActive();
     const blob = this.#active?.blobs.find(candidate => candidate.sha256 === sha256 && candidate.bytes === bytes);
     if (blob === undefined) throw new VMError("STORAGE_NOT_FOUND", "the active image holds no such file");
     return this.#readBlob(blob);
   }
 
-  buildWorkspaceDelta(snapshot: Uint8Array<ArrayBuffer>): Promise<Uint8Array<ArrayBuffer>> {
+  async buildWorkspaceDelta(snapshot: Uint8Array<ArrayBuffer>): Promise<Uint8Array<ArrayBuffer>> {
+    if (this.#active === undefined && this.#activeDeferred !== undefined) await this.#hydrateActive();
     const manifest = this.#active;
     if (manifest?.workspaceBaseSha256 === undefined) {
       throw new VMError("STORAGE_ERROR", "active rootfs has no shared workspace identity", {
@@ -279,11 +461,17 @@ export class RootfsStore {
    * hashes the whole workspace tree; undefined when no cached image matches.
    */
   async workspaceImage(workspaceBaseSha256: string): Promise<WorkspaceImage | undefined> {
+    if (this.#activeSource === undefined && this.#activeDeferred?.hit.receipt.workspaceBaseSha256 === workspaceBaseSha256) {
+      await this.#hydrateActive();
+    }
     const source=await cachedWorkspaceSource(this.#backend,workspaceBaseSha256,this.#activeSource);
     return source===undefined?undefined:{entries:source.manifest.entries,blobs:source.manifest.blobs};
   }
 
   async workspaceBaseMetadata(base: string, updateFrom?: RootfsCheckpointOwner, signal?: AbortSignal): Promise<{ readonly metadata: Uint8Array } | undefined> {
+    if (this.#preparedCheckpoint === undefined && this.#activeSource === undefined && this.#activeDeferred !== undefined) {
+      await this.#hydrateActive(signal);
+    }
     if (this.#preparedCheckpoint === undefined && this.#activeSource === undefined) {
       throw new VMError("PROTOCOL_ERROR", "Workspace base inspection requires a verified image");
     }
@@ -321,13 +509,32 @@ export class RootfsStore {
     return verifiedBytes(this.#backend, "blobs", sha256, bytes, sha256);
   }
 
-  pinImage(owner:RootfsCheckpointOwner) {
+  async pinImage(owner:RootfsCheckpointOwner) {
+    if (this.#activeSource === undefined && this.#activeDeferred !== undefined) await this.#hydrateActive();
     if(this.#activeSource===undefined)throw new VMError("FEATURE_NOT_AVAILABLE","No verified rootfs is active");
     return this.#localOnly ? this.#checkpoints.pinInstalledImage(owner,this.#activeSource,installedOwner(this.#activeSource.digest))
       : this.#checkpoints.pinImage(owner,this.#activeSource);
   }
 
-  captureCheckpoint(owner: RootfsCheckpointOwner, progress?: (completedObjects: number) => void, baseline?: RootfsCheckpointBaseline,signal?:AbortSignal,imageProgress?:(progress:ImagePreparationProgress)=>void) {
+  isImagePinned(owner: RootfsCheckpointOwner, rootTreeSha256: string): Promise<boolean> {
+    const source = this.#activeSource;
+    if (source !== undefined) {
+      if (source.manifest.rootTreeSha256 !== rootTreeSha256) return Promise.resolve(false);
+      return this.#checkpoints.isImagePinned(owner, { digest: source.digest, manifestBytes: source.bytes.byteLength, url: source.url });
+    }
+    const deferred = this.#activeDeferred;
+    if (deferred === undefined || deferred.hit.receipt.rootTreeSha256 !== rootTreeSha256) {
+      return Promise.resolve(false);
+    }
+    return this.#checkpoints.isImagePinned(owner, {
+      digest: deferred.hit.receipt.manifestSHA256,
+      manifestBytes: deferred.hit.receipt.manifestBytes,
+      url: deferred.url,
+    });
+  }
+
+  async captureCheckpoint(owner: RootfsCheckpointOwner, progress?: (completedObjects: number) => void, baseline?: RootfsCheckpointBaseline,signal?:AbortSignal,imageProgress?:(progress:ImagePreparationProgress)=>void) {
+    if (this.#activeSource === undefined && this.#activeDeferred !== undefined) await this.#hydrateActive(signal);
     if (this.#activeSource === undefined) throw new VMError("FEATURE_NOT_AVAILABLE", "no Userspace rootfs is active");
     const source = this.#activeSource;
     return this.#checkpoints.capture(owner, source, progress, baseline,signal,imageProgress === undefined ? undefined
@@ -358,6 +565,7 @@ export class RootfsStore {
       return this.#prepared;
     }
     await this.#checkpoints.activate(source);
+    this.#activeDeferred = undefined;
     this.#activeSource = source;
     this.#activeTrust = { ...trusted, publicKey: trusted.publicKey.slice() };
     this.#foreignWorkspace?.retire();this.#foreignWorkspace=undefined;
@@ -374,10 +582,19 @@ export class RootfsStore {
   }
   cachedCheckpointIdentities(availableRoot?: string): Promise<ReadonlySet<string>> { return this.#checkpoints.identities(availableRoot); }
   currentCheckpointSource():UserspaceSnapshotManifest["rootfs"] {
-    const source=this.#activeSource;if(source===undefined)throw new VMError("FEATURE_NOT_AVAILABLE","No image is active");
-    return {origin:"managed",image:{id:source.manifest.id,version:source.manifest.version},rootTreeSha256:source.manifest.rootTreeSha256,manifest:{sha256:source.digest,bytes:source.bytes.length}};
+    const source=this.#activeSource;
+    if (source !== undefined) {
+      return {origin:"managed",image:{id:source.manifest.id,version:source.manifest.version},rootTreeSha256:source.manifest.rootTreeSha256,manifest:{sha256:source.digest,bytes:source.bytes.length}};
+    }
+    const deferred = this.#activeDeferred;
+    if (deferred !== undefined) {
+      const r = deferred.hit.receipt;
+      return { origin: "managed", image: { id: r.id, version: r.versionId }, rootTreeSha256: r.rootTreeSha256, manifest: { sha256: r.manifestSHA256, bytes: r.manifestBytes } };
+    }
+    throw new VMError("FEATURE_NOT_AVAILABLE","No image is active");
   }
   async prepareImage(owner:RootfsCheckpointOwner,signal:AbortSignal,progress:(progress:ImagePreparationProgress)=>void,reason:ImageAcquisitionReason="automatic"):Promise<void> {
+    if (this.#activeSource === undefined && this.#activeDeferred !== undefined) await this.#hydrateActive(signal);
     const source=this.#activeSource;if(source===undefined)throw new VMError("FEATURE_NOT_AVAILABLE","No image is active");
     const installed = installedOwner(source.digest), target = reason === "first-install" ? installed : owner;
     let downloadedBytes = 0, requestCount = 0;
@@ -391,6 +608,7 @@ export class RootfsStore {
     if (this.#imagePreparation === "before-ready") { this.#localOnly = true; this.#checkpoints.requireLocalImage(); }
   }
   async compactImage(signal:AbortSignal):Promise<void> {
+    if (this.#activeSource === undefined && this.#activeDeferred !== undefined) await this.#hydrateActive(signal);
     const source=this.#activeSource;if(source===undefined||source.manifest.packs!==undefined)return;
     if (await this.#checkpoints.packs.index(source.manifest, source.digest) !== undefined && await this.#checkpoints.packs.available(source.manifest, source.digest)) return;
     const quota=await readBrowserQuota(typeof navigator==="object"?navigator.storage:undefined);
@@ -404,7 +622,12 @@ export class RootfsStore {
     finally{this.#checkpoints.endPreparation();}
   }
   reclaimAccelerators():Promise<void>{return this.#collectPacks(()=>this.#checkpoints.packs.reclaim());}
-  collect(): Promise<void> { return this.#collectPacks(()=>this.#checkpoints.collect(this.#activeSource)); }
+  async collect(): Promise<void> {
+    if (this.#activeSource === undefined && this.#activeDeferred !== undefined) {
+      await this.#hydrateActive().catch(() => undefined);
+    }
+    return this.#collectPacks(()=>this.#checkpoints.collect(this.#activeSource));
+  }
   async #collectPacks(work:()=>Promise<void>):Promise<void> {
     await this.#checkpoints.settleReads();
     await this.#checkpoints.packs.settleReads();
@@ -419,29 +642,35 @@ export class RootfsStore {
     this.#foreignWorkspace?.retire();this.#foreignWorkspace=undefined;
     this.#active = undefined;this.#identity=undefined;this.#prepared=undefined;this.#preparedCheckpoint=undefined;this.#requestedImage=undefined;
     this.#activeSource = undefined;
+    this.#activeDeferred = undefined;
+    this.#clearPostPrepareTimers();
+    this.#runOxrfWrite = undefined;
+    this.#runCompact = undefined;
+    this.#pendingOxrfWrite = undefined;
+    this.#pendingCompact = undefined;
     this.#activeTrust = undefined;
     this.#activeFiles.clear();
     if (this.#backend.kind === "indexeddb") void this.#backend.database.then((database) => database.close());
   }
 
-  async #fetchOrCachedManifest(url: URL,digest?:string,cachedOnly=false,signal?:AbortSignal): Promise<Uint8Array<ArrayBuffer>> {
+  async #fetchOrCachedManifest(url: URL,digest?:string,cachedOnly=false,signal?:AbortSignal): Promise<{ readonly bytes: Uint8Array<ArrayBuffer>; readonly digest?: string; readonly fromCache: boolean }> {
     if (!cachedOnly && digest !== undefined) {
       const pinned = await readRootfsCache(this.#backend, "manifests", `${digest}.json`, 128 * 1024 ** 2);
-      if (pinned !== undefined && pinned.length <= 128 * 1024 ** 2 && await sha256(pinned) === digest) return pinned;
+      if (pinned !== undefined && pinned.length <= 128 * 1024 ** 2 && await sha256(pinned) === digest) return { bytes: pinned, digest, fromCache: true };
       const cached = await this.#cachedManifest(url);
-      if (cached !== undefined && cached.length <= 128 * 1024 ** 2 && await sha256(cached) === digest) return cached;
+      if (cached !== undefined && cached.length <= 128 * 1024 ** 2 && await sha256(cached) === digest) return { bytes: cached, digest, fromCache: true };
     }
     if(cachedOnly) {
       if(digest===undefined) throw new VMError("PROTOCOL_ERROR","cached public rootfs startup requires an exact manifest pin");
       const pinned=await readRootfsCache(this.#backend,"manifests",`${digest}.json`,128*1024**2);
-      if(pinned!==undefined) return pinned;
+      if(pinned!==undefined) return { bytes: pinned, fromCache: true };
       const cached=await this.#cachedManifest(url);
-      if(cached!==undefined) return cached;
+      if(cached!==undefined) return { bytes: cached, fromCache: true };
       throw new VMError("STORAGE_NOT_FOUND","retained rootfs manifest is not cached");
     }
-    try {return await this.#network.fetchManifest(url,signal);} catch(error) {
+    try { return { bytes: await this.#network.fetchManifest(url,signal), fromCache: false }; } catch(error) {
       signal?.throwIfAborted();
-      const cached=await this.#cachedManifest(url);if(cached!==undefined) return cached;throw error;
+      const cached=await this.#cachedManifest(url);if(cached!==undefined) return { bytes: cached, fromCache: true };throw error;
     }
   }
   async #cachedManifest(url:URL):Promise<Uint8Array<ArrayBuffer>|undefined> {
@@ -476,8 +705,9 @@ export class RootfsStore {
     try {
       await this.#checkpoints.ensureBlob(blob, signal, source, this.#imagePreparation);
     } catch (error) {
+      const reason = error instanceof VMError ? error.detail?.["reason"] : undefined;
       if (this.#imagePreparation === "on-demand" && (refusedWrite(error)
-        || error instanceof VMError && error.detail?.["reason"] === "image-pack-write-refused")) return transient();
+        || reason === "image-pack-write-refused" || reason === "image-pack-write-failed")) return transient();
       throw error;
     }
     if (source !== undefined) {

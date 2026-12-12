@@ -18,12 +18,20 @@ export function exactKeys(
   required: readonly string[],
   optional: readonly string[] = [],
 ): void {
-  const allowed = new Set([...required, ...optional]);
   for (const key of required) {
     if (!Object.hasOwn(value, key)) {
       throw protocolError(`missing protocol field ${key}`);
     }
   }
+  if (required.length + optional.length <= 12) {
+    for (const key in value) {
+      if (Object.hasOwn(value, key) && !required.includes(key) && !optional.includes(key)) {
+        throw protocolError(`unexpected protocol field ${key}`);
+      }
+    }
+    return;
+  }
+  const allowed = new Set([...required, ...optional]);
   for (const key of Object.keys(value)) {
     if (!allowed.has(key)) {
       throw protocolError(`unexpected protocol field ${key}`);

@@ -26,9 +26,11 @@ export interface TransformProgram {
 const READ_LIMIT_MS = 10_000;
 /** New entries wait this long for more before the file is written. */
 const WRITE_DELAY_MS = 2_000;
+/** Bounded in-memory namespaces kept hot to avoid repeated storage-worker IPC on repeat spawns. */
+const MAX_KEPT_NAMESPACES = 64;
 const encoder = new TextEncoder(), decoder = new TextDecoder();
 
-interface Kept { entries: Map<string, TransformCacheEntry>; used: Set<string>; timer: ReturnType<typeof setTimeout> | undefined; writing: Promise<void> }
+interface Kept { entries: Map<string, TransformCacheEntry>; used: Set<string>; loaded: boolean; timer: ReturnType<typeof setTimeout> | undefined; writing: Promise<void> }
 
 export class TransformStore {
   readonly #kept = new Map<string, Kept>();
@@ -41,22 +43,42 @@ export class TransformStore {
     return `${this.release}-${digest}`;
   }
 
+  /** Returns cached entries (including `[]` for a cached miss) when this namespace is already resident in memory. */
+  peek(program: TransformProgram): readonly TransformCacheEntry[] | undefined {
+    const namespace = this.namespace(program);
+    const kept = this.#kept.get(namespace);
+    if (kept === undefined || !kept.loaded) return undefined;
+    this.#kept.delete(namespace);
+    this.#kept.set(namespace, kept);
+    return [...kept.entries.values()];
+  }
+
   /** The entries the program's last run used; undefined when there are none or they could not be read in time. */
   async load(program: TransformProgram): Promise<TransformCacheEntry[] | undefined> {
     const namespace = this.namespace(program);
+    const cached = this.#kept.get(namespace);
+    if (cached !== undefined && cached.loaded) {
+      this.#kept.delete(namespace);
+      this.#kept.set(namespace, cached);
+      return cached.entries.size === 0 ? undefined : [...cached.entries.values()];
+    }
     let entries: TransformCacheEntry[] | undefined;
+    let succeeded = false;
     try {
       const bytes = await this.files.readTransformCache(namespace, AbortSignal.timeout(READ_LIMIT_MS));
       entries = bytes === undefined ? undefined : decodeTransformCacheEntries(JSON.parse(decoder.decode(bytes)));
+      succeeded = true;
     } catch (error: unknown) { this.warn(error); entries = undefined; }
     const kept = this.#state(namespace);
     for (const entry of entries ?? []) kept.entries.set(entry.key, entry);
+    if (succeeded) kept.loaded = true;
     return entries;
   }
 
   /** A batch a process of the program reported; the file is written once the batches stop for a moment. */
   keep(program: TransformProgram, batch: TransformCacheBatch): void {
     const namespace = this.namespace(program), kept = this.#state(namespace);
+    kept.loaded = true;
     for (const entry of batch.entries) kept.entries.set(entry.key, entry);
     kept.used = new Set(batch.used);
     if (kept.timer !== undefined) clearTimeout(kept.timer);
@@ -77,7 +99,21 @@ export class TransformStore {
 
   #state(namespace: string): Kept {
     let kept = this.#kept.get(namespace);
-    if (kept === undefined) this.#kept.set(namespace, kept = { entries: new Map(), used: new Set(), timer: undefined, writing: Promise.resolve() });
+    if (kept !== undefined) {
+      this.#kept.delete(namespace);
+      this.#kept.set(namespace, kept);
+      return kept;
+    }
+    kept = { entries: new Map(), used: new Set(), loaded: false, timer: undefined, writing: Promise.resolve() };
+    this.#kept.set(namespace, kept);
+    if (this.#kept.size > MAX_KEPT_NAMESPACES) {
+      for (const [oldestKey, oldest] of this.#kept) {
+        if (oldestKey !== namespace && oldest.timer === undefined) {
+          this.#kept.delete(oldestKey);
+          break;
+        }
+      }
+    }
     return kept;
   }
 }

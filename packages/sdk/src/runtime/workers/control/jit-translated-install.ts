@@ -1,16 +1,25 @@
 import { VMError } from "../../errors.js";
-import { assertStatus, callNumber, type Core } from "./core.js";
+import { assertStatus, callBigInt, callNumber, type Core } from "./core.js";
 import type { JitBlock } from "./core.js";
-import { type JitDegradation, recordJitFailure } from "./jit-health.js";
+import { admitJitCode, installJitBlock, rollbackStagedJitBlock } from "./jit-blocks.js";
+import { releaseJitCodeMember } from "./jit-code-budget.js";
+import { type JitDegradation, JitModuleFailure, recordJitFailure } from "./jit-health.js";
 import {
   installCompiledJitModule,
   installLinkedJitMember,
+  instantiateCompiledJitModule,
   instantiateLinkedJitModule,
+  jitImports,
+  nextCompileGeneration,
+  recordJitCompilation,
   type LinkedJitInstance,
   type PreparedJitModule,
 } from "./jit-module-install.js";
+import { synchronizeJitDispatchGeneration } from "./jit-runtime-helpers.js";
 import type { JitTranslation, JitTranslatorClient } from "./jit-translator-client.js";
 import type { JitTranslatedArtifact } from "./jit-translator-protocol.js";
+import { recordCompileLatency } from "./telemetry.js";
+import { systemTraceEnabled } from "./trace.js";
 
 /** The core's `JitSettleOutcome` wire values. */
 const SETTLE_COMPILED = 0;
@@ -21,7 +30,11 @@ const SETTLE_DISCARDED = 0x100;
 /** `oxidevm_jit_emission_settle`: a translator keeps the engine's exchange; nothing changed. */
 const SETTLE_BUSY = 0x101;
 /** Compiled modules held for sites the guest has not come back to; the oldest leave first. */
-const MAXIMUM_HELD_MODULES = 4_096;
+const MAXIMUM_HELD_MODULES = 32_768;
+/** Minimum slice duration (ms) before yielding early while running JIT code. */
+const TRANSLATED_YIELD_MILLISECONDS = 12;
+/** Minimum slice duration (ms) before yielding early while stuck interpreting pending translations. */
+const TRANSLATED_INTERPRETED_YIELD_MILLISECONDS = 0;
 
 /** One compiled module of the translator: one translation, or several linked together. */
 interface TranslatedBatch {
@@ -83,10 +96,11 @@ export function installTranslatedJitModule(loaded: Core, prepared: PreparedJitMo
  * are pending; this owns the translator, the compiled modules and the enable switch.
  */
 export class JitTranslatedInstall {
-  readonly #client: JitTranslatorClient | undefined;
+  #client: JitTranslatorClient | undefined;
   readonly #modules = new Map<string, TranslatedJitModule>();
-  /** Translations received and not settled yet, oldest first. */
+  /** Translations received and not settled yet, oldest first (`#unsettledHead` is the front). */
   #unsettled: UnsettledTranslation[] = [];
+  #unsettledHead = 0;
   /** The core that queues regions for the translator now. */
   #enabledFor: Core | undefined;
   #batches = 0;
@@ -100,23 +114,43 @@ export class JitTranslatedInstall {
     this.#client?.start(module, memory);
   }
 
+  /** Transfers sole ownership of the running translator client (used when mounting `android-arm64`). */
+  takeClient(): JitTranslatorClient | undefined {
+    const client = this.#client;
+    this.#client = undefined;
+    this.#enabledFor = undefined;
+    return client;
+  }
+
   /** Whether translations wait to be settled, or the core's switch lags the translator. */
   hasWork(): boolean {
     const client = this.#client;
     if (client === undefined) return false;
     return client.hasResults()
-      || this.#unsettled.length !== 0
+      || this.#unsettledHead < this.#unsettled.length
       || client.state === "failed"
       || client.state === "running" && this.#enabledFor === undefined
       || client.state === "unavailable" && this.#enabledFor !== undefined;
   }
 
+  /** Whether any off-thread Tier-1 translation submitted by `loaded` is still outstanding. */
+  hasOutstanding(loaded: Core): boolean {
+    if (this.hasWork()) return true;
+    return this.#enabledFor === loaded
+      && typeof loaded.exports["oxidevm_jit_emission_metric"] === "function"
+      && callBigInt(loaded, "oxidevm_jit_emission_metric", [4]) !== 0n;
+  }
+
   /** Whether the guest's slice should end so a finished translation is settled, or the
    * translator's failure is heard. */
-  shouldYield(): boolean {
+  shouldYield(sliceMilliseconds = TRANSLATED_YIELD_MILLISECONDS, interpreted = false): boolean {
     const client = this.#client;
     if (client === undefined) return false;
-    return client.state === "failed" || this.#enabledFor !== undefined && client.resultReady();
+    const threshold = interpreted ? TRANSLATED_INTERPRETED_YIELD_MILLISECONDS : TRANSLATED_YIELD_MILLISECONDS;
+    return client.state === "failed"
+      || this.#enabledFor !== undefined
+        && sliceMilliseconds >= threshold
+        && client.resultReady();
   }
 
   /**
@@ -139,15 +173,25 @@ export class JitTranslatedInstall {
     let degradation: JitDegradation | undefined;
     for (const result of client.take()) this.#receive(result);
     // Another core's memory has another translator; its results cannot arrive here.
-    if (this.#enabledFor !== loaded) this.#unsettled = [];
-    while (this.#unsettled.length !== 0) {
-      const [next] = this.#unsettled;
+    if (this.#enabledFor !== loaded) {
+      this.#unsettled = [];
+      this.#unsettledHead = 0;
+    }
+    while (this.#unsettledHead < this.#unsettled.length) {
+      const next = this.#unsettled[this.#unsettledHead];
       if (next === undefined) break;
       const settled = this.#settleTranslation(loaded, next);
       // The translator keeps the engine's exchange: the rest is settled at the next call.
       if (settled === "busy") break;
-      this.#unsettled.shift();
+      this.#unsettledHead += 1;
       degradation ??= settled;
+    }
+    if (this.#unsettledHead >= this.#unsettled.length) {
+      this.#unsettled = [];
+      this.#unsettledHead = 0;
+    } else if (this.#unsettledHead >= 256 && this.#unsettledHead * 2 >= this.#unsettled.length) {
+      this.#unsettled = this.#unsettled.slice(this.#unsettledHead);
+      this.#unsettledHead = 0;
     }
     const wanted = client.state === "running" && loaded.jitHealth.state === "active";
     if (wanted && this.#enabledFor === undefined) {
@@ -195,6 +239,7 @@ export class JitTranslatedInstall {
   dispose(): void {
     this.#modules.clear();
     this.#unsettled = [];
+    this.#unsettledHead = 0;
     this.#enabledFor = undefined;
     this.#client?.dispose();
   }
@@ -227,9 +272,145 @@ export class JitTranslatedInstall {
         error: { name: outcome.errorName, message: outcome.reason },
       });
     }
-    this.#hold(`${artifact.cacheKey.toString(16)}:${String(artifact.moduleLength)}`, outcome);
+    const artifactKey = `${artifact.cacheKey.toString(16)}:${String(artifact.moduleLength)}`;
+    if (!loaded.jitBlocks.has(artifactKey)) {
+      const eager = this.#tryEagerInstall(loaded, artifact, artifactKey, outcome);
+      if (eager.status === "installed") {
+        settle(SETTLE_COMPILED);
+        return undefined;
+      }
+      if (eager.status === "failed") {
+        settle(SETTLE_FAILED);
+        return eager.degradation;
+      }
+      this.#hold(artifactKey, outcome);
+    }
     settle(SETTLE_COMPILED);
     return undefined;
+  }
+
+  #tryEagerInstall(
+    loaded: Core,
+    artifact: JitTranslatedArtifact,
+    artifactKey: string,
+    held: TranslatedJitModule,
+  ):
+    | { readonly status: "installed" | "fallback" }
+    | { readonly status: "failed"; readonly degradation: JitDegradation | undefined } {
+    if (systemTraceEnabled(loaded) || loaded.dormantJitBlocks.has(artifactKey)) {
+      return { status: "fallback" };
+    }
+    const instructionCount = callNumber(loaded, "oxidevm_jit_emission_settled_instructions");
+    if (instructionCount === 0) return { status: "fallback" };
+    const cacheKey = callBigInt(loaded, "oxidevm_jit_emission_settled_cache_key");
+    const moduleLength = callNumber(loaded, "oxidevm_jit_emission_settled_module_len");
+    const bindingId = callBigInt(loaded, "oxidevm_jit_emission_settled_binding_id");
+    if (cacheKey === 0n || moduleLength === 0) return { status: "fallback" };
+    const { batch } = held;
+    const codeBytes = batch.linkedBytes === null
+      ? loaded.jitCode.estimate(moduleLength)
+      : batch.linked === undefined
+        ? loaded.jitCode.estimate(batch.linkedBytes)
+        : 0;
+    if (codeBytes > 0 && admitJitCode(loaded, codeBytes) !== null) return { status: "fallback" };
+    let block: JitBlock;
+    let compileMilliseconds: number;
+    try {
+      const installStarted = performance.now();
+      if (batch.linkedBytes === null) {
+        const instantiateStarted = performance.now();
+        const instance = instantiateCompiledJitModule(batch.module, jitImports(loaded));
+        loaded.traceProfile.worker.instantiateMilliseconds += performance.now() - instantiateStarted;
+        const codeUnit = loaded.jitCode.register(instance, codeBytes);
+        block = installJitBlock(
+          loaded,
+          moduleLength,
+          instance,
+          {
+            cacheKey,
+            bindingKey: `${cacheKey.toString(16)}:${moduleLength}`,
+            artifactCacheKey: artifact.cacheKey,
+            artifact: { kind: "dynamic" },
+            key: artifactKey,
+            tier: "tier1",
+            instructions: [],
+            profileModuleId: null,
+            compileGeneration: nextCompileGeneration(loaded),
+            codeUnit,
+            bindingId: bindingId === 0n ? undefined : bindingId,
+            eagerWithoutExecutableBytes: true,
+          },
+          instance.exports["trace"],
+          instance.exports["record_trace"],
+        );
+        loaded.jitCode.addMember(codeUnit);
+        compileMilliseconds = batch.compileMilliseconds;
+      } else {
+        batch.linked ??= instantiateLinkedJitModule(loaded, batch.module, batch.members, batch.linkedBytes);
+        const trace: unknown = batch.linked.memberTable.get(held.memberIndex);
+        const recordTrace: unknown = batch.linked.recordMemberTable.get(held.memberIndex);
+        block = installJitBlock(
+          loaded,
+          moduleLength,
+          batch.linked.instance,
+          {
+            cacheKey,
+            bindingKey: `${cacheKey.toString(16)}:${moduleLength}`,
+            artifactCacheKey: artifact.cacheKey,
+            artifact: {
+              kind: "linked",
+              batch: batch.number,
+              memberIndex: held.memberIndex,
+              members: batch.members,
+            },
+            key: artifactKey,
+            tier: "tier1",
+            instructions: [],
+            profileModuleId: null,
+            compileGeneration: nextCompileGeneration(loaded),
+            codeUnit: batch.linked.codeUnit,
+            bindingId: bindingId === 0n ? undefined : bindingId,
+            eagerWithoutExecutableBytes: true,
+          },
+          trace,
+          recordTrace,
+        );
+        loaded.jitCode.addMember(batch.linked.codeUnit);
+        compileMilliseconds = batch.compileMilliseconds / batch.members;
+      }
+      loaded.traceProfile.worker.installMilliseconds += performance.now() - installStarted;
+    } catch (error) {
+      if (error instanceof JitModuleFailure) {
+        return {
+          status: "failed",
+          degradation: recordJitFailure(loaded.jitHealth, {
+            phase: error.phase,
+            generation: loaded.runtimeEpoch,
+            cacheKey,
+            error: error.engineError,
+          }),
+        };
+      }
+      throw error;
+    } finally {
+      if (codeBytes > 0) loaded.jitCode.releaseReservation(codeBytes);
+    }
+    const registration = callNumber(loaded, "oxidevm_jit_emission_register_settled", [
+      artifact.cacheKey,
+      artifact.moduleLength,
+      block.slot,
+    ]);
+    if (registration === SETTLE_DISCARDED) {
+      rollbackStagedJitBlock(loaded, block);
+      releaseJitCodeMember(loaded.jitCode, block.codeUnit);
+      return { status: "fallback" };
+    }
+    assertStatus(registration);
+    synchronizeJitDispatchGeneration(loaded, block);
+    recordJitCompilation(loaded, artifactKey, instructionCount, moduleLength);
+    recordCompileLatency(loaded.runtimeStats, compileMilliseconds);
+    loaded.traceProfile.worker.compileMilliseconds += compileMilliseconds;
+    return { status: "installed" };
   }
 
   #hold(artifactKey: string, module: TranslatedJitModule): void {

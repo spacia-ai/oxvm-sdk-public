@@ -23,7 +23,7 @@ export function rememberDormantJitBlock(
   loaded: DormantJitBlockState,
   block: JitBlock,
 ): void {
-  if (block.artifact.kind === "aot") return;
+  if (block.artifact.kind === "aot" || block.eagerWithoutExecutableBytes) return;
   const replaced = takeDormantJitBlock(loaded, block.key);
   if (replaced !== undefined) releaseJitCodeMember(loaded.jitCode, replaced.codeUnit);
   loaded.dormantJitBlocks.set(block.key, block);

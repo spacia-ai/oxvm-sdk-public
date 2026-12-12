@@ -5,6 +5,7 @@ export type { JSProcessIdentity } from "./codec.js";
 
 const REQUEST_MAGIC = new TextEncoder().encode("OXJR");
 const REQUEST_HEADER_BYTES = 36;
+export const OXJR_VERSION = 5;
 
 export interface JSCompletion extends JSProcessIdentity { readonly sequence: number; readonly pid: number; readonly errno: number; readonly value: bigint; readonly payload: Uint8Array }
 export function encodeJSRequest(identity: JSProcessIdentity, sequence: number, operation: number, payload: Uint8Array): Uint8Array<ArrayBuffer> {
@@ -13,7 +14,7 @@ export function encodeJSRequest(identity: JSProcessIdentity, sequence: number, o
   const bytes = new Uint8Array(length);
   const view = new DataView(bytes.buffer);
   writeBytes(bytes, REQUEST_MAGIC);
-  view.setUint32(4, 4, true);
+  view.setUint32(4, OXJR_VERSION, true);
   view.setBigUint64(8, identity.generation, true);
   view.setBigUint64(16, identity.id, true);
   view.setBigUint64(24, BigInt(integer(sequence, "u64", 0)), true);

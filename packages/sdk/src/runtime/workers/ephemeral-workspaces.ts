@@ -7,7 +7,7 @@ import { isNotFound } from "./snapshot-objects.js";
 // leaves its workspace behind, and the next VM of the same storage scope removes it.
 
 /** Where a workspace keeps its OPFS data, under its storage scope's directory. */
-const STORES = ["workspaces", "workspace-overlays"] as const;
+const STORES = ["workspaces", "workspace-overlays", "volumes"] as const;
 
 /** Removes a workspace's OPFS directories under its scope's directory `oxidevm`; one already gone is fine. */
 export async function removeOpfsWorkspace(oxidevm: FileSystemDirectoryHandle, workspaceId: string): Promise<void> {

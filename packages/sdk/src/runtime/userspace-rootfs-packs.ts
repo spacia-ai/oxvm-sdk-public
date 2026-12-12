@@ -20,9 +20,20 @@ export interface RootfsPackArtifact {
 export interface UserspaceRootfsPacks { readonly index: RootfsPackIndex; readonly artifacts: readonly RootfsPackArtifact[] }
 
 const MAX_BLOBS = 262_148, MAX_CHUNKS = 10_240;
+const PACK_INDEX_KEYS = ["version", "chunks", "blobs"] as const;
+const PACK_CHUNK_KEYS = ["sha256", "bytes"] as const;
+const PACK_BLOB_KEYS = ["sha256", "extents"] as const;
+const PACK_EXTENT_KEYS = ["chunk", "offset", "bytes", "fileOffset"] as const;
+const PACK_ROOT_KEYS = ["index", "artifacts"] as const;
+const PACK_ARTIFACT_KEYS = ["sha256", "encoding", "url", "encodedBytes", "encodedSha256"] as const;
+
 function digest(value: unknown): string {
   const hash = string(value, "pack SHA-256");
-  if (!/^[0-9a-f]{64}$/u.test(hash)) throw protocolError("invalid rootfs pack digest");
+  if (hash.length !== 64) throw protocolError("invalid rootfs pack digest");
+  for (let i = 0; i < 64; i += 1) {
+    const code = hash.charCodeAt(i);
+    if (!((code >= 48 && code <= 57) || (code >= 97 && code <= 102))) throw protocolError("invalid rootfs pack digest");
+  }
   return hash;
 }
 function list(value: unknown, maximum: number): unknown[] {
@@ -32,10 +43,10 @@ function list(value: unknown, maximum: number): unknown[] {
 
 /** The signed file identities remain authoritative for both downloaded and locally packed data. */
 export function decodeRootfsPackIndex(value: unknown, expected: readonly RootfsBlobIdentity[]): RootfsPackIndex {
-  const input = record(value, "rootfs pack index"); exactKeys(input, ["version", "chunks", "blobs"]);
+  const input = record(value, "rootfs pack index"); exactKeys(input, PACK_INDEX_KEYS);
   if (input["version"] !== 1) throw protocolError("unsupported rootfs pack index");
   const chunks = list(input["chunks"], MAX_CHUNKS).map(value => {
-    const chunk = record(value, "rootfs pack chunk"); exactKeys(chunk, ["sha256", "bytes"]);
+    const chunk = record(value, "rootfs pack chunk"); exactKeys(chunk, PACK_CHUNK_KEYS);
     return { sha256: digest(chunk["sha256"]), bytes: integer(chunk["bytes"], "pack bytes", 1, ROOTFS_PACK_BYTES) };
   });
   const byChunk = new Map(chunks.map(chunk => [chunk.sha256, chunk]));
@@ -43,13 +54,13 @@ export function decodeRootfsPackIndex(value: unknown, expected: readonly RootfsB
   const byBlob = new Map(expected.map(blob => [blob.sha256, blob])), seen = new Set<string>(), used = new Set<string>();
   let extentCount = 0;
   const blobs = list(input["blobs"], MAX_BLOBS).map(value => {
-    const source = record(value, "packed rootfs blob"); exactKeys(source, ["sha256", "extents"]);
+    const source = record(value, "packed rootfs blob"); exactKeys(source, PACK_BLOB_KEYS);
     const sha256 = digest(source["sha256"]), original = byBlob.get(sha256);
     if (original === undefined || seen.has(sha256)) throw protocolError("packed blob is unknown or duplicated");
     seen.add(sha256); let offset = 0;
     const extents = list(source["extents"], MAX_CHUNKS).map(value => {
       if (++extentCount > MAX_BLOBS + MAX_CHUNKS * 2) throw protocolError("rootfs pack extent count exceeds its bound");
-      const extent = record(value, "rootfs pack extent"); exactKeys(extent, ["chunk", "offset", "bytes", "fileOffset"]);
+      const extent = record(value, "rootfs pack extent"); exactKeys(extent, PACK_EXTENT_KEYS);
       const chunk = digest(extent["chunk"]), physical = byChunk.get(chunk);
       const start = integer(extent["offset"], "pack offset", 0, ROOTFS_PACK_BYTES);
       const bytes = integer(extent["bytes"], "pack extent bytes", 1, ROOTFS_PACK_BYTES);
@@ -68,10 +79,10 @@ export function decodeRootfsPackIndex(value: unknown, expected: readonly RootfsB
 }
 
 export function decodeUserspaceRootfsPacks(value: unknown, expected: readonly RootfsBlobIdentity[], base: URL): UserspaceRootfsPacks {
-  const input = record(value, "rootfs packs"); exactKeys(input, ["index", "artifacts"]);
+  const input = record(value, "rootfs packs"); exactKeys(input, PACK_ROOT_KEYS);
   const index = decodeRootfsPackIndex(input["index"], expected), chunks = new Set(index.chunks.map(chunk => chunk.sha256)), seen = new Set<string>();
   const artifacts = list(input["artifacts"], MAX_CHUNKS).map(value => {
-    const source = record(value, "rootfs pack artifact"); exactKeys(source, ["sha256", "encoding", "url", "encodedBytes", "encodedSha256"]);
+    const source = record(value, "rootfs pack artifact"); exactKeys(source, PACK_ARTIFACT_KEYS);
     const sha256 = digest(source["sha256"]), literal = string(source["url"], "pack URL");
     if (!chunks.has(sha256) || seen.has(sha256) || source["encoding"] !== "gzip") throw protocolError("invalid rootfs pack artifact");
     seen.add(sha256);

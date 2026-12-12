@@ -88,7 +88,12 @@ export function assertRunsInModuleFrame(manifest: ResolvedManifest): void {
 
 /** `spawnModule`'s start before admission: the runner's launch, and the workspace lease of an exclusive service. */
 /** `spawnModule`'s start: the runner's launch, an exclusive service's lease, and the network reach Rust gives the process (engine ADR 0029). */
-export interface ModuleStart { readonly launch: RunnerHostLaunch; readonly lease: ModuleLease | undefined; readonly reach: ModuleReach }
+export interface ModuleStart {
+  readonly launch: RunnerHostLaunch;
+  readonly lease: ModuleLease | undefined;
+  readonly reach: ModuleReach;
+  readonly durablePaths: readonly string[];
+}
 
 /**
  * Prepares `spawnModule`'s start (engine ADR 0028). An exclusive service's workspace lease comes first, so a busy one is
@@ -102,6 +107,11 @@ export async function prepareModuleStart(descriptor: string, files: Readonly<Rec
   const lease = await takeModuleLease(parsed, sources.locks);
   try {
     const copies = await holdModuleFiles(parsed, { kind: "spawn" }, { copies: sources.copies, supply: suppliedFiles(files) }, signal);
-    return { launch: { kind: "host", descriptor, adapter: copies.adapter, artifacts: copies.artifacts, tls: copies.tls }, lease, reach: moduleReach(parsed.manifest.requires.host) };
+    return {
+      launch: { kind: "host", descriptor, adapter: copies.adapter, artifacts: copies.artifacts, tls: copies.tls },
+      lease,
+      reach: moduleReach(parsed.manifest.requires.host),
+      durablePaths: parsed.manifest.state?.durable ?? [],
+    };
   } catch (error: unknown) { lease?.release(); throw error; }
 }

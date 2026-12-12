@@ -15,6 +15,8 @@ consumer imports of private runtime modules.
 | --- | --- |
 | `mode` | Required: `userspace` or `system` |
 | `image` | Supply a mode-matching `defineImage` reference. This release has no managed defaults |
+| Userspace `target` | `"android-arm64"` selects the opt-in Android profile and requires a matching signed image and engine pin. Omit it for x86-64 |
+| Android ARM64 `jitTier` | `"tier1"` is the default ceiling. `"tier2"` enables promotion to hot traces |
 | `imagePreparation` | `"on-demand"` by default; `"before-ready"` installs the actual selected image durably before admitting guest execution |
 | `workspaceId` | Omitted means ephemeral; present requests exclusive durable activation on the application origin |
 | `memoryMiB` | Explicit validated allocation or the image's recommendation |
@@ -24,10 +26,14 @@ consumer imports of private runtime modules.
 | `signal` | Cancels creation only, with rollback; it does not own a successfully created VM |
 | `onProgress` | Reports loading, validation, boot/restore and ready phases |
 | `restorePoint` in either mode | Explicit managed restore point strategy; see the emitted `ManagedResume` union and usage examples |
+| Userspace `cpus` | Optional integer `1..=8` for parallel Userspace execution (ADR 0032). Omitted defaults to `1` without shared WebAssembly memory, or `clamp(floor(hardwareConcurrency) - 1, 1, 4)` on desktop (`1..=2` on mobile) when cross-origin isolated with shared memory. Explicit counts above `1` without shared memory fail with `FEATURE_NOT_AVAILABLE` |
 | System `vcpus` | Default 1; the current release explicitly rejects unqualified higher counts |
 | Userspace `limits.maxProcesses` | Explicit bounded override of the signed image recommendation, or 32 when neither is supplied; native process admission includes descendants |
-| Userspace `initialUser` | `"user"` (uid/gid 1000) by default; explicit `"root"` starts with Linux root credentials |
+| Userspace `initialUser` | `"user"` by default. The x86-64 profile uses uid/gid 1000 and accepts explicit `"root"`. Android ARM64 requires ordinary guest credentials |
 | Userspace `rootPersistence` | `"ephemeral"` by default; `"persistent"` requires an explicit `workspaceId` and durable browser storage for writable system files |
+
+If the browser refuses to instantiate an ARM64 translation, the VM keeps
+using installed translations and interprets new code for that mount.
 
 Resolved creation means the VFS is mounted or the System agent has answered.
 Immediate workspace and process operations can use the returned VM. Creation
@@ -44,6 +50,18 @@ reads use local data; missing dependencies report `STORAGE_ERROR` with
 "commit"` and byte progress. Preparation events include the manifest identity,
 acquisition reason and consumed download-byte/request counters. An `image-prepared`
 event is not a checkpoint commit. See [installation and legacy packs](images.md).
+
+### Preloading before `createVM`
+
+`preloadVM(options: PreloadVMOptions): Promise<void>` starts downloading, verifying,
+and streaming-compiling the pinned engine WebAssembly module (plus an optional
+signed `image` manifest in self-hosted mode, or pre-mounting the hidden runtime
+frame in `hosting: "frame"` mode) before your application calls `createVM`.
+
+- Options: `mode` (`"userspace"` or `"system"`), optional `target` (`"android-arm64"` in Userspace mode), `runtime`, `image`, `imagePreparation`, and `signal`. Unknown keys or mismatched options fail with `INVALID_ARGUMENT`.
+- A subsequent `createVM` call with matching `mode`, `target`, `runtime`, `imagePreparation`, and `image` transparently adopts the in-flight or completed preload without duplicating network fetches or WebAssembly compilation.
+- All SHA-256 pins, signature verification, and cross-origin isolation checks remain enforced; preloaded engine modules stay private inside the SDK.
+- Aborting `signal` rejects that `preloadVM` call with `ABORTED` and cancels the underlying fetch unless a `createVM` call has already adopted it.
 
 Persistent root files are scoped to the workspace and exact rootfs identity.
 They cover `/var`, `/etc`, `/srv`, and `/usr/local`; `/run`, `/tmp`, sockets,
@@ -191,9 +209,12 @@ retain it.
 
 `listeningPorts`, `watchListeningPorts` and `exposePort` use real guest listeners.
 Port admission validates 1–65535 and configured transport. Exposing a port waits
-for the guest listener and transport, then returns a route with a URL,
+for the guest listener and transport, then returns a route with a URL, `fetch`,
 `setSiteAccess`, `watchBlockedSites` and `close` (see
-[Preview site access](#preview-site-access)). `exposePort(port, { signal?,
+[Preview site access](#preview-site-access)). `fetch(path, { method?, headers?,
+body?, signal? })` sends one bounded HTTP/1.1 request directly through the VM's
+network worker to the exposed guest port without spawning a guest process or
+requiring CORS. `exposePort(port, { signal?,
 siteAccess? })` rejects `null` options and any other option key with
 `INVALID_ARGUMENT`. Repeated exposures of the same port share an owner until the
 final handle closes. Closing a route does not stop its server. VM disposal

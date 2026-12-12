@@ -4,6 +4,7 @@ import { nativeStatus } from "./errors.js";
 import { decodeNativeMetadata, encodeNativeString } from "./strings.js";
 import { NATIVE_BRIDGE_VERSION, type NativeBridgeVersion } from "../../native-bridge-version.js";
 import { NATIVE_OPERATION_SET } from "./versions.js";
+import { validateNativeLoad } from "./load.js";
 
 const arrayFrom = Array.from;
 const BigInt = globalThis.BigInt, Uint8Array = globalThis.Uint8Array;
@@ -24,6 +25,7 @@ function validate(frame: NativeFrame, version: 13 | 14 | NativeBridgeVersion): v
   if (frame.environment < 0n || frame.environment > 0x7fff_ffff_ffff_ffffn || ((frame.kind !== 3 && frame.kind !== 4) && frame.environment !== 0n)) protocol("Invalid native module environment");
   if (frame.scope <= 0n || frame.scope > 0x1_ffff_ffffn || (frame.kind <= 2 && frame.scope !== BigInt(frame.sequence)) || (frame.kind >= 5 && frame.scope !== 0x1_0000_0000n + BigInt(frame.sequence))) protocol("Invalid native handle scope");
   if (!/^[a-z][a-z0-9_-]{0,63}$/u.test(frame.operation) || frame.args.length > 4096 || frame.bytes.byteLength > NATIVE_MAX_FRAME) protocol("Invalid native frame fields");
+  if (frame.kind === 1 && frame.operation === "load" && version >= 15) validateNativeLoad(frame.args, frame.bytes, version);
 }
 export function encodeNativeFrame(frame: NativeFrame, version: NativeBridgeVersion = NATIVE_FRAME_VERSION): Uint8Array<ArrayBuffer> {
   validate(frame, version);

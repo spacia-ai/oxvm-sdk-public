@@ -1,13 +1,13 @@
 import { BinaryCursor, RECORD_HEADER_LENGTH, expectMagic, fault } from "./cursor.ts";
 
-export const JIT_API_VERSION = 105;
+export const JIT_API_VERSION = 107;
 export const JIT_ACTION_RECORD_VERSION = 6;
 export const JIT_ACTION_PAYLOAD_LENGTH = 36;
 export const JIT_OWNER_ACTION_RECORD_VERSION = 7;
 export const JIT_OWNER_ACTION_PAYLOAD_LENGTH = 52;
-export const JIT_ADDRESS_SPACE_OFFSET = 6_315_256;
-export const JIT_CONTEXT_LENGTH = 6_450_816;
-export const JIT_CONTEXT_VERSION = 47;
+export const JIT_ADDRESS_SPACE_OFFSET = 8_707_320;
+export const JIT_CONTEXT_LENGTH = 8_842_944;
+export const JIT_CONTEXT_VERSION = 49;
 export const JIT_EXIT_PERFORMANCE_BOUNDARY = 5;
 export type CoreJitModuleExit = "continue" | "guard" | "budget" | "halted" | "fault" | "performance-overflow-boundary";
 
@@ -39,23 +39,23 @@ export function decodeJitRetiredInstructions(bytes: Uint8Array): bigint {
   return view.getBigUint64(208, true);
 }
 export const JIT_PROFILE_MODULE_IDS_OFFSET = 2_644_960;
-export const JIT_OPERATION_SAMPLE_COUNT_OFFSET = 3_169_248;
-export const JIT_OPERATION_SAMPLE_TOTAL_OFFSET = 3_169_256;
-export const JIT_OPERATION_SAMPLE_DROPPED_OFFSET = 3_169_264;
-export const JIT_OPERATION_SAMPLES_OFFSET = 3_169_272;
+export const JIT_OPERATION_SAMPLE_COUNT_OFFSET = 4_742_112;
+export const JIT_OPERATION_SAMPLE_TOTAL_OFFSET = 4_742_120;
+export const JIT_OPERATION_SAMPLE_DROPPED_OFFSET = 4_742_128;
+export const JIT_OPERATION_SAMPLES_OFFSET = 4_742_136;
 export const JIT_OPERATION_SAMPLE_ENTRIES = 4_096;
 export const JIT_OPERATION_SAMPLE_ENTRY_LENGTH = 16;
 export const JIT_OPERATION_SAMPLE_PERIOD = 65_536;
 export const JIT_EDGE_SAMPLE_PERIOD = 1_048_576;
-export const JIT_EDGE_SAMPLE_TOTAL_OFFSET = 5_856_248;
-export const JIT_EDGE_SAMPLE_DROPPED_OFFSET = 5_856_256;
-export const JIT_DISPATCH_SLOT_GENERATIONS_OFFSET = 5_856_360;
-export const JIT_TRACE_RECORD_COUNT_OFFSET = 6_118_504;
-export const JIT_TRACE_RECORD_DROPPED_OFFSET = 6_118_508;
-export const JIT_TRACE_RECORD_TOTAL_OFFSET = 6_118_512;
-export const JIT_TRACE_RECORDS_OFFSET = 6_118_520;
+export const JIT_EDGE_SAMPLE_TOTAL_OFFSET = 7_429_112;
+export const JIT_EDGE_SAMPLE_DROPPED_OFFSET = 7_429_120;
+export const JIT_DISPATCH_SLOT_GENERATIONS_OFFSET = 7_429_224;
+export const JIT_TRACE_RECORD_COUNT_OFFSET = 8_477_800;
+export const JIT_TRACE_RECORD_DROPPED_OFFSET = 8_477_804;
+export const JIT_TRACE_RECORD_TOTAL_OFFSET = 8_477_808;
+export const JIT_TRACE_RECORDS_OFFSET = 8_477_816;
 export const JIT_TRACE_RECORD_ENTRIES = 4_096;
-export const JIT_TRACE_RECORD_ENTRY_LENGTH = 48;
+export const JIT_TRACE_RECORD_ENTRY_LENGTH = 56;
 
 /** A bound slot carries an eight-bit generation and a binding bit in the context. */
 export function decodeJitDispatchGeneration(word: number): number {

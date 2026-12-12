@@ -114,9 +114,8 @@ export function decodeImageRecipe(value: unknown): ImageRecipe {
   const id = text(input["id"], "id"); const version = text(input["version"], "version");
   if (![id, version].every(value => /^[a-z0-9][a-z0-9._-]{0,63}$/u.test(value))) throw new VMError("INVALID_ARGUMENT", "image ID/version must be bounded portable identifiers");
   const cpuProfile = input["cpuProfile"];
-  if (cpuProfile !== undefined && cpuProfile !== "x86-64-v2" && cpuProfile !== "x86-64-v3") throw new VMError("INVALID_ARGUMENT", "invalid CPU profile");
+  if (cpuProfile !== undefined && cpuProfile !== "x86-64-v2" && cpuProfile !== "x86-64-v3" && cpuProfile !== "android-arm64") throw new VMError("INVALID_ARGUMENT", "invalid CPU profile");
   const common: CommonImageRecipe = { id, version, smokeTest: smoke(input["smokeTest"]),
-    ...(cpuProfile === undefined ? {} : { cpuProfile }),
     ...(input["sourceDateEpoch"] === undefined ? {} : { sourceDateEpoch: integer(input["sourceDateEpoch"], "sourceDateEpoch", 0) }),
     ...(input["evidence"] === undefined ? {} : { evidence: evidence(input["evidence"]) }) };
   const decodedSource = source(input["source"]);
@@ -126,20 +125,25 @@ export function decodeImageRecipe(value: unknown): ImageRecipe {
   if (input["mode"] === "userspace") {
     if (input["boot"] !== undefined || input["disk"] !== undefined || decodedSource.kind === "boot-files") throw new VMError("INVALID_ARGUMENT", "Userspace recipes cannot contain boot files or a disk");
     if (resources !== undefined) exactKeys(resources, [], ["memoryMiB", "maxProcesses"]);
-    return { ...common, mode: "userspace", source: decodedSource,
+    if (cpuProfile === "android-arm64" && decodedSource.kind !== "directory" && decodedSource.kind !== "archive") {
+      throw new VMError("INVALID_ARGUMENT", "Android ARM64 requires a directory or archive rootfs");
+    }
+    return { ...common, mode: "userspace", source: decodedSource, ...(cpuProfile === undefined ? {} : { cpuProfile }),
       ...(input["nativeUtilities"] === undefined ? {} : { nativeUtilities: decodeNativeUtilitySuite(input["nativeUtilities"]) }),
       ...(resources === undefined ? {} : { resources: { ...memoryMiB, ...(resources["maxProcesses"] === undefined ? {} : { maxProcesses: integer(resources["maxProcesses"], "maxProcesses", 1, 64) }) } }),
       ...(input["workspace"] === undefined ? {} : { workspace: workspace(input["workspace"]) }),
       ...(input["packFirst"] === undefined ? {} : { packFirst: packFirst(input["packFirst"]) }) };
   }
   if (input["mode"] !== "system") throw new VMError("INVALID_ARGUMENT", "mode must be system or userspace");
+  if (cpuProfile === "android-arm64") throw new VMError("INVALID_ARGUMENT", "Android ARM64 requires Userspace mode");
   if (input["nativeUtilities"] !== undefined) throw new VMError("INVALID_ARGUMENT", "nativeUtilities is a Userspace recipe option");
   if (input["workspace"] !== undefined) throw new VMError("INVALID_ARGUMENT", "workspace ownership is a Userspace recipe option; a System disk keeps the owners its source recorded");
   if (input["packFirst"] !== undefined) throw new VMError("INVALID_ARGUMENT", "packFirst is a Userspace recipe option; a System disk is delivered in fixed chunks");
   if (resources !== undefined) exactKeys(resources, [], ["memoryMiB", "vcpus"]);
   const vcpus = resources?.["vcpus"];
   if (vcpus !== undefined && vcpus !== 1 && vcpus !== 2 && vcpus !== 3 && vcpus !== 4) throw new VMError("INVALID_ARGUMENT", "invalid vCPU count");
-  const system: CommonImageRecipe & Pick<SystemImageRecipe, "mode" | "resources"> = { ...common, mode: "system", ...(resources === undefined ? {} : { resources: { ...memoryMiB, ...(vcpus === undefined ? {} : { vcpus }) } }) };
+  const system: CommonImageRecipe & Pick<SystemImageRecipe, "mode" | "resources" | "cpuProfile"> = { ...common, mode: "system",
+    ...(cpuProfile === undefined ? {} : { cpuProfile }), ...(resources === undefined ? {} : { resources: { ...memoryMiB, ...(vcpus === undefined ? {} : { vcpus }) } }) };
   if (decodedSource.kind === "boot-files") {
     if (input["boot"] !== undefined || input["disk"] !== undefined) throw new VMError("INVALID_ARGUMENT", "boot-files cannot also configure boot or disk");
     return { ...system, source: decodedSource };

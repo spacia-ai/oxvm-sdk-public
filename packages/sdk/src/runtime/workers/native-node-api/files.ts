@@ -8,12 +8,10 @@ import type { LinuxClient } from "../../js-process/transport.js";
 import type { AssistanceOperation, AssistanceSocketAddress } from "../../protocol/assistance.js";
 import type { AssistanceResult, AssistanceStat } from "../../protocol/assistance-reply.js";
 import { NativeFileWatches } from "./watches.js";
-import { nodeResult } from "../assistance/node-file-operations.js";
+import { nativeOpenFlags, nodeResult } from "../assistance/node-file-operations.js";
 import type { ModulePathInfo } from "../assistance/module-files.js";
 import { linuxErrnoCode } from "../../linux-errno.js";
 
-// Mode10 is a private adapter capability and never enters the system-agent wire.
-const openFlags = [0, 2, 0o1101, 0o1102, 0o1301, 0o1302, 0o2101, 0o2102, 0o2301, 0o2302, 0o101];
 const AT_SYMLINK_NOFOLLOW = 0x100, AT_EMPTY_PATH = 0x1000;
 type Request = Generator<LinuxOperation<LinuxResult>, AssistanceResult, LinuxResult>;
 
@@ -62,7 +60,7 @@ function* fileRequest(input: AssistanceOperation, watches: NativeFileWatches): R
       case "watch-add": return watches.add(input.path);
       case "watch-remove": return watches.remove(input.watch);
       case "watch-read": return yield* perform(watches.read());
-      case "open": { const flags = openFlags[input.flags]; if (flags === undefined) protocol("Invalid Node open flags"); return { kind: "opened", fd: yield* perform(operations.open(input.path, flags, input.mode)) }; }
+      case "open": { const flags = nativeOpenFlags[input.flags]; if (flags === undefined) protocol("Invalid Node open flags"); return { kind: "opened", fd: yield* perform(operations.open(input.path, flags, input.mode)) }; }
       case "close": case "socket-close": yield* perform(operations.close(input.fd)); break;
       case "read": case "socket-read": {
         const offset = input.kind === "read" ? input.offset : null;

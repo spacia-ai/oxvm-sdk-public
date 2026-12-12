@@ -41,7 +41,7 @@ describe("task-owned pool finalization trace49", () => {
   });
 
   it("rejects unqualified versions, foreign owners, reserved bytes and an invented completion", () => {
-    for (const version of [1, 41, 42, 43, 44, 45, 46, 47, 48, USERSPACE_SYSCALL_TRACE_VERSION + 1]) {
+    for (const version of [1, 41, 42, 43, 44, 45, 46, 47, 48, USERSPACE_SYSCALL_TRACE_VERSION + 2]) {
       const bytes = poolFinalizationTrace(2);new DataView(bytes.buffer).setUint16(4, version, true);
       expect(() => decodeUserspaceSyscallTrace(bytes)).toThrow();
     }

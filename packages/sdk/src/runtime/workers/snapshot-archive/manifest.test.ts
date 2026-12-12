@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { decodeSnapshotManifest, type SnapshotManifest } from "../snapshot-manifest.js";
+import { decodeSnapshotManifest, USERSPACE_SNAPSHOT_SCHEMA, type SnapshotManifest } from "../snapshot-manifest.js";
 import { backupFixture, hash, MIB, NOW } from "./backup.test-support.js";
 import { backupObjectsOf, decodeBackupManifest, encodeBackupManifest, MAX_BACKUP_MANIFEST_BYTES } from "./manifest.js";
 
@@ -60,7 +60,7 @@ describe("backup manifest", () => {
       [encoder.encode('{"format":"zip"}'), "backup-wrong-file"],
       [encoder.encode('{"format":"oxidevm-backup","formatVersion":2,"somethingNew":true}'), "backup-newer"],
       [encoder.encode('{"format":"oxidevm-backup","formatVersion":0}'), "backup-older"],
-      [edited((fields) => { fields["snapshot"] = { schema: 5, somethingNew: true }; }), "backup-newer"],
+      [edited((fields) => { fields["snapshot"] = { schema: USERSPACE_SNAPSHOT_SCHEMA + 1, somethingNew: true }; }), "backup-newer"],
       [edited((fields) => { fields["snapshot"] = { schema: 1 }; }), "backup-older"],
       [edited((fields) => { fields["extra"] = true; }), "backup-damaged"],
       [encoder.encode('{"format":"oxidevm-backup","formatVersion":"1"}'), "backup-damaged"],

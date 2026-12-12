@@ -1,10 +1,19 @@
 import { exactKeys, record } from "../../decode.js";
 import { VMError } from "../../errors.js";
 import { decodeJSIdentity, protocol, type JSProcessIdentity } from "../../js-process/codec.js";
+import { decodeForkExecArgv } from "../../protocol/assistance-fork.js";
 import type { NativeProcessContext } from "../../userspace-command-abi.js";
 import { NATIVE_TASK_CONTROL_VERSION, decodeThreadMetadata, type NativeThreadMetadata } from "./thread-metadata.js";
 
-interface Route { readonly identity: JSProcessIdentity; readonly parent: bigint | null; readonly kind: NativeProcessContext["kind"]; readonly port: MessagePort; readonly begin: (metadata: NativeThreadMetadata | null) => void; disconnect?: () => void }
+interface Route {
+  readonly systemCa: { readonly startup: string; readonly state: SharedArrayBuffer } | null;
+  readonly identity: JSProcessIdentity;
+  readonly parent: bigint | null;
+  readonly kind: NativeProcessContext["kind"];
+  readonly port: MessagePort;
+  readonly begin: (metadata: NativeThreadMetadata | null) => void;
+  disconnect?: () => void;
+}
 interface Waiting { readonly parent: bigint; readonly metadata: NativeThreadMetadata }
 const key = (identity: JSProcessIdentity) => `${String(identity.generation)}:${String(identity.id)}`;
 
@@ -12,23 +21,30 @@ const key = (identity: JSProcessIdentity) => `${String(identity.generation)}:${S
 export class NativeThreadRouter {
   readonly #routes = new Map<string, Route>();
   readonly #waiting = new Map<string, Waiting>();
-  attach(identity: JSProcessIdentity, context: NativeProcessContext, begin: (port: MessagePort, metadata: NativeThreadMetadata | null) => void, failed: (error: unknown) => void) {
+  attach(identity: JSProcessIdentity, context: NativeProcessContext, begin: (port: MessagePort, metadata: NativeThreadMetadata | null,
+    systemCa: SharedArrayBuffer | null) => void, failed: (error: unknown) => void, startup: string | null = null) {
     const token = key(identity); if (this.#routes.has(token) || this.#routes.size >= 32) protocol("Duplicate or exhausted native environment route");
-    if (context.kind !== "main" && !this.#routes.has(key(decodeJSIdentity(identity.generation, context.parent)))) protocol("Native environment parent has retired");
+    const parentRoute = context.kind === "main" ? undefined : this.#routes.get(key(decodeJSIdentity(identity.generation, context.parent)));
+    if (context.kind !== "main" && parentRoute === undefined) protocol("Native environment parent has retired");
+    // A fork starts a new Node process. Only worker threads share the first system CA lookup.
+    const inherited = context.kind === "thread" ? parentRoute?.systemCa ?? null : null;
+    if (context.kind === "thread" && (inherited?.startup ?? null) !== startup) protocol("Native thread changed its CA startup");
+    const systemCa = startup === null ? null : inherited ?? { startup, state: new SharedArrayBuffer(4) };
     const channel = new MessageChannel(); let started = false;
-    const route: Route = { identity, kind: context.kind, parent: context.kind === "main" ? null : context.parent, port: channel.port1, begin: metadata => {
+    const route: Route = { identity, systemCa, kind: context.kind, parent: context.kind === "main" ? null : context.parent, port: channel.port1, begin: metadata => {
       if (started) { metadata?.port.close(); protocol("Native environment has already started"); }
       started = true;
       if (context.kind === "fork") {
         if (metadata === null) protocol("Native fork IPC is absent");
+        decodeForkExecArgv(metadata.execArgv);
         const ipc = new MessageChannel(), parent = metadata.port;
         let open = true;
         parent.onmessage = event => { if (open) ipc.port1.postMessage(event.data); };
         ipc.port1.onmessage = event => { if (open) parent.postMessage(event.data); };
         parent.onmessageerror = failed; ipc.port1.onmessageerror = failed; parent.start(); ipc.port1.start();
         route.disconnect = () => { if (!open) return; open = false; parent.postMessage({ disconnect: true }); ipc.port1.postMessage({ disconnect: true }); parent.close(); ipc.port1.close(); };
-        begin(channel.port2, { ...metadata, port: ipc.port2 });
-      } else begin(channel.port2, metadata);
+        begin(channel.port2, { ...metadata, port: ipc.port2 }, systemCa?.state ?? null);
+      } else begin(channel.port2, metadata, systemCa?.state ?? null);
     } };
     if (context.kind === "fork") route.disconnect = () => { failed(new VMError("VM_FAULT", "Native fork parent retired before IPC bootstrap")); };
     this.#routes.set(token, route);

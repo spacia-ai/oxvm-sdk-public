@@ -8,7 +8,7 @@ import {
   type ObjectRef,
   SNAPSHOT_SCHEMA,
   type SnapshotManifest,
-  USERSPACE_SNAPSHOT_SCHEMA,
+  USERSPACE_SNAPSHOT_SCHEMA, isUserspaceManifest,
 } from "../snapshot-manifest.js";
 import { backupObjectsOf, MAX_BACKUP_MANIFEST_BYTES } from "./manifest.js";
 import { decodeShippedTransport, type ShippedTransport, transportBytes } from "./shipped-transport.js";
@@ -104,7 +104,7 @@ export async function verifyShippedManifest(bytes: Uint8Array, expected: Shipped
     signature = string(signing["signature"], "shipped signature");
     snapshot = decodeSnapshotManifest(manifest["snapshot"]);
     if (transported) {
-      if (snapshot.schema !== USERSPACE_SNAPSHOT_SCHEMA) throw new VMError("PROTOCOL_ERROR", "only a Userspace start leaves out image files");
+      if (!isUserspaceManifest(snapshot)) throw new VMError("PROTOCOL_ERROR", "only a Userspace start leaves out image files");
       transport = decodeShippedTransport(manifest["transport"], snapshot.payloads);
     }
   } catch (error) {
@@ -126,10 +126,10 @@ export async function verifyShippedManifest(bytes: Uint8Array, expected: Shipped
   ) {
     throw shippedError("damaged", "the shipped restore point is not the one its profile lists");
   }
-  if(expected.image.mode!==undefined&&expected.image.mode!==(snapshot.schema===USERSPACE_SNAPSHOT_SCHEMA?"userspace":"system")) throw shippedError("incompatible","the shipped start belongs to another runtime");
+  if(expected.image.mode!==undefined&&expected.image.mode!==(isUserspaceManifest(snapshot)?"userspace":"system")) throw shippedError("incompatible","the shipped start belongs to another runtime");
   const disk = snapshot.schema === 2 ? snapshot.disk : undefined;
   if (
-    snapshot.schema === USERSPACE_SNAPSHOT_SCHEMA
+    isUserspaceManifest(snapshot)
       ? snapshot.rootfs.rootTreeSha256 !== expected.image.identity || snapshot.rootfs.image.id !== expected.image.id || snapshot.rootfs.image.version !== expected.image.version
       : disk?.origin !== "managed" || disk.baseIdentity !== expected.image.identity || disk.image.id !== expected.image.id || disk.image.version !== expected.image.version
   ) {
@@ -140,7 +140,7 @@ export async function verifyShippedManifest(bytes: Uint8Array, expected: Shipped
 
 /** What a transported start downloads: every object but the payload stream, then the literal stream. */
 function transportedObjects(snapshot: SnapshotManifest, transport: ShippedTransport): ObjectRef[] {
-  if (snapshot.schema !== USERSPACE_SNAPSHOT_SCHEMA) throw shippedError("damaged", "only a Userspace start leaves out image files");
+  if (!isUserspaceManifest(snapshot)) throw shippedError("damaged", "only a Userspace start leaves out image files");
   const objects = new Map(backupObjectsOf({ ...snapshot, payloads: { bytes: 0, chunks: [] } }).map(object => [object.sha256, object]));
   for (const chunk of transport.literal.chunks) {
     const known = objects.get(chunk.sha256);

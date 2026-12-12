@@ -281,7 +281,8 @@ export async function adaptVM(runtime: RuntimeVM, options: ValidatedVMOptions, i
     network: runtime.network,
     capabilities: {
       previews: options.preview === undefined ? { available: false, reason: "not-configured" } as const : { available: true } as const,
-      snapshots: { available: true } as const,
+      snapshots: options.mode === "userspace" && options.target === "android-arm64"
+        ? { available: false, reason: "mode-unsupported" } as const : { available: true } as const,
       maximumVcpus: 1 as const,
       commandAcceleration,
       crossOriginIsolated: globalThis.crossOriginIsolated,

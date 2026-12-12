@@ -33,19 +33,34 @@ it("binds captured eval source to a worker context and rejects forged origins", 
     .u32(0).strings([]).u32(0).u8(16).u32(0).u32(134217728).u8(0).u8(1).u32(24).u64(17n).u32(5).u32(6).u32(7)
     .strings(["node", "[worker eval]"]).strings([]).finish();
   const program = decodeUserspaceCommandRequest(bytes).program;
-  expect(program).toMatchObject({ kind: "native-node", entry: "[worker eval]", source: { kind: "eval", code }, context: { kind: "thread", tid: 24, parent: 17n } });
+  expect(program).toMatchObject({ kind: "native-node", entry: "[worker eval]", source: { kind: "eval", code }, hostMode: { kind: "bridge", input: 3, output: 4, bridgeVersion: 16 }, context: { kind: "thread", tid: 24, parent: 17n } });
   if (program.kind !== "native-node") throw new Error("Expected native worker");
   for (const source of [{ kind: "file", code }, { kind: "script", code }, { kind: "eval", code: 1 }, { kind: "eval", code, extra: true }]) expect(() => decodeNativeProcessProgram({ ...program, source })).toThrow();
-  expect(() => decodeNativeProcessProgram({ ...program, context: { kind: "main" } })).toThrow(/worker context/u);
+  expect(() => decodeNativeProcessProgram({ ...program, context: { kind: "main" } })).toThrow();
+  expect(() => decodeNativeProcessProgram({ ...program, entry: "[eval]", context: { kind: "fork", parent: 17n } })).toThrow(/context/u);
   expect(() => decodeNativeProcessProgram({ ...program, entry: "/workspace/fake.cjs" })).toThrow();
-  const stale = bytes.slice(); new DataView(stale.buffer).setUint32(4, 11, true);
-  expect(() => decodeUserspaceCommandRequest(stale)).toThrow(/version mismatch/u);
-  new DataView(stale.buffer).setUint32(4, 14, true);
-  expect(() => decodeUserspaceCommandRequest(stale)).toThrow(/version mismatch/u);
-  new DataView(stale.buffer).setUint32(4, 15, true);
-  expect(() => decodeUserspaceCommandRequest(stale)).toThrow(/version mismatch/u);
-  new DataView(stale.buffer).setUint32(4, 17, true);
-  expect(() => decodeUserspaceCommandRequest(stale)).toThrow(/version mismatch/u);
+  // Main-process inline CLI eval (`node -e` / `node -p`) uses entry `[eval]` and OXCR 26 proxy host mode.
+  const cliEvalBytes = new Writer().raw(new TextEncoder().encode("OXCR")).u32(26).u64(7n).u64(19n)
+    .u32(23).u8(0).path("/workspace").u8(2).u8(1).blob(encodeNativeEvalSource("1+2"))
+    .u8(0).path("/usr/bin/node").path("af89883ff1f2dbe825aa7fd55004276e752da3c84391f2709692759bbb61a7ab").path("node24-bun1-v1").u32(0).u8(1).u64(11n)
+    .u32(0).strings([]).u32(0).u32(0).u32(134217728).u8(0).u8(0).u8(0)
+    .strings(["node", "-e", "1+2"]).strings([]).finish();
+  expect(decodeUserspaceCommandRequest(cliEvalBytes).program).toMatchObject({
+    kind: "native-node", entry: "[eval]", source: { kind: "eval", code: "1+2" }, hostMode: { kind: "proxy" }, context: { kind: "main" },
+  });
+  // Proxy mode supports worker threads with 3 distinct stdio FDs and no bridge FDs.
+  const proxyThreadBytes = new Writer().raw(new TextEncoder().encode("OXCR")).u32(26).u64(7n).u64(19n)
+    .u32(23).u8(0).path("/workspace").u8(2).u8(0).path("/workspace/worker.cjs")
+    .u8(0).path("/usr/bin/node").path("af89883ff1f2dbe825aa7fd55004276e752da3c84391f2709692759bbb61a7ab").path("node24-bun1-v1").u32(0).u8(1).u64(11n)
+    .u32(0).strings([]).u32(0).u32(0).u32(134217728).u8(0).u8(0).u8(1).u32(24).u64(17n).u32(3).u32(4).u32(5)
+    .strings(["node", "/workspace/worker.cjs"]).strings([]).finish();
+  expect(decodeUserspaceCommandRequest(proxyThreadBytes).program).toMatchObject({
+    kind: "native-node", hostMode: { kind: "proxy" }, context: { kind: "thread", tid: 24, parent: 17n, stdio: [3, 4, 5] },
+  });
+  for (const staleVersion of [11, 14, 15, 17, 20, 24]) {
+    const stale = bytes.slice(); new DataView(stale.buffer).setUint32(4, staleVersion, true);
+    expect(() => decodeUserspaceCommandRequest(stale)).toThrow(/version mismatch/u);
+  }
 });
 
 it("binds generic native artifacts to hashes, canonical inode identity and dependency generation", () => {
@@ -58,6 +73,8 @@ it("binds generic native artifacts to hashes, canonical inode identity and depen
   const program = decodeUserspaceCommandRequest(bytes).program;
   expect(program).toMatchObject({ profile: { identity: "native-parity-fixture-v1", dependencyGeneration: 11n, artifacts: [{ kind: "node-api", path, sha256, inode: 71n }] } });
   if (program.kind !== "native-node") throw new Error("Expected native process");
+  // Proxy host mode is refused whenever artifacts or non-NoAddons basis are present.
+  expect(() => decodeNativeProcessProgram({ ...program, hostMode: { kind: "proxy" } })).toThrow(/no-addons/u);
   for (const patch of [{ sha256: "modified" }, { inode: 0n }, { kind: "v8" }, { path: "/workspace/escaped.node" }, { extra: true }]) {
     expect(() => decodeNativeProcessProgram({ ...program, profile: { ...program.profile, artifacts: [{ kind: "node-api", path, sha256, inode: 71n, ...patch }] } })).toThrow();
   }
@@ -98,13 +115,13 @@ function launch({ version = 21, bridge = 16, build = Uint8Array.of(0), operation
   if (fork) writer.u64(8n);
   return writer.strings(["node", "scripts/custom.cjs"]).strings(["PATH=/usr/bin:/bin"]).finish();
 }
-it("carries the host helper's bridge version from the acceleration profile (OXCR 19): 15 to 18, anything else refused", () => {
-  for (const bridge of [15, 16, 17, 18]) expect(decodeUserspaceCommandRequest(launch({ bridge })).program).toMatchObject({ kind: "native-node", profile: { bridgeVersion: bridge } });
-  for (const bridge of [0, 14, 19, 255]) expect(() => decodeUserspaceCommandRequest(launch({ bridge }))).toThrow(/bridge version/u);
-  for (const version of [19, 20, 22]) expect(() => decodeUserspaceCommandRequest(launch({ version }))).toThrow(/version mismatch/u);
+it("carries the host helper's bridge version inside bridge hostMode (OXCR 19–25): 15 to 19, anything else refused", () => {
+  for (const bridge of [15, 16, 17, 18, 19]) expect(decodeUserspaceCommandRequest(launch({ bridge })).program).toMatchObject({ kind: "native-node", hostMode: { kind: "bridge", bridgeVersion: bridge } });
+  for (const bridge of [0, 14, 20, 255]) expect(() => decodeUserspaceCommandRequest(launch({ bridge }))).toThrow(/bridge version/u);
+  for (const version of [19, 20, 22, 24]) expect(() => decodeUserspaceCommandRequest(launch({ version }))).toThrow(/version mismatch/u);
   const program = decodeUserspaceCommandRequest(launch()).program;
-  if (program.kind !== "native-node") throw new Error("Expected native profile");
-  for (const bridgeVersion of [undefined, 14, 19, "16", 16n]) expect(() => decodeNativeProcessProgram({ ...program, profile: { ...program.profile, bridgeVersion } })).toThrow();
+  if (program.kind !== "native-node" || program.hostMode.kind !== "bridge") throw new Error("Expected native bridge profile");
+  for (const bridgeVersion of [undefined, 14, 20, "16", 16n]) expect(() => decodeNativeProcessProgram({ ...program, hostMode: { ...program.hostMode, bridgeVersion } })).toThrow();
 });
 it("carries the bytes a launch may share with native code and rejects a budget outside the bridge's limit (OXCR 21)", () => {
   const program = decodeUserspaceCommandRequest(launch({ budget: 8 * 1024 * 1024 })).program;
@@ -154,7 +171,7 @@ it("validates ordered module search paths at binary and worker bootstrap boundar
 });
 it("preserves editable module placement, runtime identity, generation and private descriptors", () => {
   expect(decodeUserspaceCommandRequest(launch())).toMatchObject({ generation: 7n, id: 19n, pid: 23, tty: true,
-    cwd: "/workspace", args: ["node", "scripts/custom.cjs"], program: { kind: "native-node", entry: "/workspace/scripts/custom.cjs", input: 3, output: 4,
+    cwd: "/workspace", args: ["node", "scripts/custom.cjs"], program: { kind: "native-node", entry: "/workspace/scripts/custom.cjs", hostMode: { kind: "bridge", input: 3, output: 4, bridgeVersion: 16 },
       profile: { runtime: "bun", executable: "/usr/local/bin/bun", identity: "node24-bun1-v1", roots: [{ kind: "dependencies", path: "/workspace/node_modules" }], basis: "qualified", dependencyGeneration: 11n } } });
   for (const bytes of [launch({ version: 7 }), launch({ version: 8 }), launch({ input: 1 }), launch({ output: 3 }), launch({ entry: "/other.cjs" }), launch({ entry: "/workspace/../other.cjs" }), launch({ runtime: 9 }), launch({ executable: "/usr/bin/node" }), launch({ profile: "unqualified" }), launch({ generation: 0n }), launch({ addon: "/workspace/other.node" }), launch().subarray(0, -1)]) {
     expect(() => decodeUserspaceCommandRequest(bytes)).toThrow();
@@ -162,14 +179,20 @@ it("preserves editable module placement, runtime identity, generation and privat
 });
 
 type Root = readonly [kind: number, path: string];
-function rootsLaunch(roots: readonly Root[], { basis = 1, artifacts = [] as readonly string[], moduleSearchPaths = [] as readonly string[], entry = "/workspace/app/main.cjs", source = 0 } = {}) {
-  const writer = new Writer().raw(new TextEncoder().encode("OXCR")).u32(21).u64(7n).u64(19n)
-    .u32(23).u8(0).path("/workspace/app").u8(2).u8(source).path(entry).u32(3).u32(4)
-    .u8(0).path("/usr/bin/node").path("af89883ff1f2dbe825aa7fd55004276e752da3c84391f2709692759bbb61a7ab").path("node24-bun1-v1").u32(roots.length);
+function rootsLaunch(roots: readonly Root[], { basis = 1, artifacts = [] as readonly string[], moduleSearchPaths = [] as readonly string[], entry = "/workspace/app/main.cjs", source = 0, proxy }: { readonly basis?: number; readonly artifacts?: readonly string[]; readonly moduleSearchPaths?: readonly string[]; readonly entry?: string; readonly source?: number; readonly proxy?: boolean } = {}) {
+  const isProxy = proxy ?? (basis === 1 && artifacts.length === 0 && source !== 2);
+  const writer = new Writer().raw(new TextEncoder().encode("OXCR")).u32(isProxy ? 26 : 21).u64(7n).u64(19n)
+    .u32(23).u8(0).path("/workspace/app").u8(2).u8(source).path(entry);
+  if (!isProxy) writer.u32(3).u32(4);
+  writer.u8(0).path("/usr/bin/node").path("af89883ff1f2dbe825aa7fd55004276e752da3c84391f2709692759bbb61a7ab").path("node24-bun1-v1").u32(roots.length);
   for (const [kind, path] of roots) writer.u8(kind).path(path);
   writer.u8(basis).u64(11n).u32(artifacts.length);
   for (const path of artifacts) writer.u8(0).path(path).path("a".repeat(64)).u64(71n);
-  return writer.strings(moduleSearchPaths).u32(0).u8(16).u32(0).u32(134217728).u8(0).u8(0).strings(["node", "main.cjs"]).strings([]).finish();
+  writer.strings(moduleSearchPaths).u32(0);
+  if (!isProxy) writer.u8(16);
+  writer.u32(0).u32(134217728).u8(0);
+  if (isProxy) writer.u8(0);
+  return writer.u8(0).strings(["node", "main.cjs"]).strings([]).finish();
 }
 
 it("decodes Rust's ordered dependency and store roots with the admission basis", () => {
@@ -205,7 +228,7 @@ it("rejects roots, add-ons and search paths Rust cannot have admitted", () => {
   expect(() => decodeNativeProcessProgram({ ...program, profile: { ...program.profile, basis: "verified" } })).toThrow();
 });
 
-/** An OXCR 19 module command launch (ADR 0027): tag 4 with the registration, name, stub path and terminal bits, then the full argv. */
+/** An OXCR 21 module command launch (ADR 0027): tag 4 with the registration, name, stub path and terminal bits, then the full argv. */
 function moduleLaunch({ version = 21, registration = 3, name = "typst", path = `/usr/local/bin/${name}`, terminals = 0b011, tty = 1, args = ["typst", "compile", "a.typ"] }: { readonly version?: number; readonly registration?: number; readonly name?: string; readonly path?: string; readonly terminals?: number; readonly tty?: number; readonly args?: readonly string[] } = {}) {
   return new Writer().raw(new TextEncoder().encode("OXCR")).u32(version).u64(7n).u64(19n).u32(23).u8(tty).path("/workspace/doc")
     .u8(4).u32(registration).blob(new TextEncoder().encode(name)).blob(new TextEncoder().encode(path)).u8(terminals)
@@ -309,6 +332,16 @@ it("admits a trial load of an add-on in a package store root", () => {
   const roots: readonly Root[] = [[0, "/workspace/app/node_modules"], [1, store]];
   expect(decodeUserspaceCommandRequest(rootsLaunch(roots, { basis: 3, artifacts: [addon], entry: addon, source: 2 })).program).toMatchObject({ entry: addon, source: { kind: "probe" } });
   expect(() => decodeUserspaceCommandRequest(rootsLaunch(roots, { basis: 3, artifacts: ["/home/user/elsewhere/pkg.node"], entry: "/home/user/elsewhere/pkg.node", source: 2 }))).toThrow();
+});
+
+it("carries the target for an APK-named Android Node executable across the Rust and worker protocols", () => {
+  const executable = "/data/local/tmp/test-bundle/libnode.so";
+  const build = probedBuild();
+  build[0] = 2;
+  const program = decodeUserspaceCommandRequest(launch({ runtime: 0, executable, build }, "a".repeat(64))).program;
+  if (program.kind !== "native-node") throw new Error("Missing native program");
+  expect(decodeNativeProcessProgram(program).profile.runtimeBuild?.target).toBe("android-arm64");
+  expect(() => decodeNativeProcessProgram({ ...program, profile: { ...program.profile, runtimeBuild: { ...program.profile.runtimeBuild, target: "x86" } } })).toThrow();
 });
 
 /** The probe's report as Rust forwards it: five u16-prefixed fields, then the u32-prefixed configuration. */

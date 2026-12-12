@@ -13,8 +13,8 @@ interface ImageTestLocation {
  * image itself, and a locally staged runtime has no hosted native-execution assets to accelerate
  * with. A System test never resumes an earlier workspace.
  */
-export function imageTestVMOptions(mode: "system" | "userspace", image: ImageTestLocation, workspaceId: string, signal: AbortSignal): CreateVMOptions {
+export function imageTestVMOptions(mode: "system" | "userspace", image: ImageTestLocation, workspaceId: string, signal: AbortSignal, target?: "android-arm64"): CreateVMOptions {
   return mode === "system"
     ? { mode, image: defineImage({ mode, ...image }), workspaceId, restorePoint: "none", signal }
-    : { mode, image: defineImage({ mode, ...image }), workspaceId, commandInterceptors: "off", signal };
+    : { mode, image: defineImage({ mode, ...image }), workspaceId, commandInterceptors: "off", signal, ...(target === undefined ? {} : { target }) };
 }

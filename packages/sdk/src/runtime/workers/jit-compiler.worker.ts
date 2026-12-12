@@ -7,7 +7,8 @@
 import { serializeUnknownError } from "../errors.js";
 import { postCounted, type AttentionCounter } from "../host-attention.js";
 import { decodeJitModuleExit, JIT_CONTEXT_LENGTH } from "../core-abi.js";
-import { JIT_DISPATCH_TABLE_ENTRIES, MAX_LINKED_JIT_MEMBERS } from "../jit-cache.js";
+import { JIT_DISPATCH_TABLE_INITIAL_ENTRIES, MAX_LINKED_JIT_MEMBERS } from "../jit-cache.js";
+import { warmArm64ModuleEntries } from "./arm64-wasm-warm.js";
 import {
   JIT_COMPILER_PROTOCOL_VERSION,
   type JitCompilerRequest,
@@ -76,16 +77,21 @@ function compile(request: Extract<JitCompilerRequest, { readonly type: "compile"
 }
 
 function warmModuleEntries(module: WebAssembly.Module): void {
+  const moduleImports = WebAssembly.Module.imports(module);
+  if (moduleImports.some(entry => entry.module === "env")) {
+    warmArm64ModuleEntries(module, moduleImports);
+    return;
+  }
   if (scratch === undefined) {
     const pages = Math.ceil(JIT_CONTEXT_LENGTH / 65_536);
-    const table = new WebAssembly.Table({ element: "anyfunc", initial: JIT_DISPATCH_TABLE_ENTRIES });
+    const table = new WebAssembly.Table({ element: "anyfunc", initial: JIT_DISPATCH_TABLE_INITIAL_ENTRIES });
     scratch = {
       memory: new WebAssembly.Memory({ initial: pages, maximum: pages }),
       dispatch_table: table,
       record_dispatch_table: table,
     };
   }
-  const functions = WebAssembly.Module.imports(module).filter(entry => entry.kind === "function");
+  const functions = moduleImports.filter(entry => entry.kind === "function");
   const imports = Object.fromEntries(functions.map(entry => [entry.name, warmupImport]));
   const instance = new WebAssembly.Instance(module, { oxidevm: { ...imports, ...scratch } });
   const members = instance.exports["member_table"];

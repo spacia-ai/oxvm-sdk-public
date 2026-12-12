@@ -119,6 +119,30 @@ describe("preview HTTP bridge", () => {
     expect(upgrade).toContain("host: localhost:3000\r\n");
     expect(upgrade).toContain("origin: http://localhost:3000\r\n");
   });
+
+  it.each([
+    { ancestor: "https://studio.example", expected: true },
+    { ancestor: "https://other.example", expected: false },
+    { ancestor: undefined, expected: false },
+  ])("uses the session jar for upgrades only with matching client context ($ancestor)", async ({ ancestor, expected }) => {
+    const runtime = new ScriptedRuntime("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
+    const session = new MessageChannel();
+    const request = new MessageChannel();
+    const jar = new PreviewCookieJar("preview.example", undefined, "https://studio.example");
+    jar.receive(["session=authorized; Path=/; HttpOnly; SameSite=Strict"], "/.site-maker/session");
+    const close = servePreviewSession(session.port2, 3000, runtime, { jar, guestHostname: "127.0.0.1" });
+    const response = new Promise<unknown>(resolve => { request.port1.onmessage = (event: MessageEvent<unknown>) => resolve(event.data); });
+    try {
+      session.port1.postMessage({ kind: "websocket", port: request.port2, path: "/hmr", protocols: [],
+        ...(ancestor === undefined ? {} : { client: { frame: "nested", ancestor, navigate: false } }),
+      }, [request.port2]);
+      await expect(response).resolves.toEqual({ kind: "error" });
+      const head = new TextDecoder().decode(runtime.written[0]);
+      expect(head).toContain("host: 127.0.0.1:3000\r\n");
+      expect(head).toContain("origin: http://127.0.0.1:3000\r\n");
+      expect(head.includes("cookie: session=authorized\r\n")).toBe(expected);
+    } finally { request.port1.close(); session.port1.close(); close(); }
+  });
 });
 
 class ScriptedWebSocketRuntime implements PreviewRuntimePort {

@@ -17,8 +17,9 @@ export interface NativeCheckpointDestination {
 }
 export interface NativeCheckpointConfiguration { readonly mount: FileMount; readonly destination: NativeCheckpointDestination }
 export interface NativeCheckpointSave { readonly snapshot: SnapshotRef; readonly pauseMilliseconds: number }
+export type NativeColdStartInput = { readonly directReady: true } | { readonly directReady?: undefined; readonly sourceId: string };
 export interface NativeCheckpointOperations {
-  readonly "cold-start": Operation<{readonly sourceId:string}, UserspaceWorkspaceStart>;
+  readonly "cold-start": Operation<NativeColdStartInput, UserspaceWorkspaceStart>;
   readonly configure: Operation<NativeCheckpointConfiguration, undefined>;
   readonly capture: Operation<{ readonly kind: SnapshotKind; readonly label?: string }, NativeCheckpointSave>;
   readonly restore: Operation<{ readonly snapshot: SnapshotRef; readonly replacedId?: string; readonly startup?: true; readonly initialStart?: ShippedInstallIdentity }, RestoredSnapshot>;
@@ -29,7 +30,7 @@ export interface NativeCheckpointOperations {
   readonly flush: Operation<undefined, undefined>;
 }
 export type NativeCheckpointRequest = RequestBase & (
-  | {readonly type:"cold-start";readonly sourceId:string}
+  | ({ readonly type: "cold-start" } & NativeColdStartInput)
   | ({ readonly type: "configure" } & NativeCheckpointConfiguration)
   | { readonly type: "capture"; readonly kind: SnapshotKind; readonly label?: string }
   | { readonly type: "restore"; readonly snapshot: SnapshotRef; readonly replacedId?: string; readonly startup?: true; readonly initialStart?: ShippedInstallIdentity }
@@ -57,7 +58,13 @@ export function decodeNativeCheckpointRequest(value: unknown): NativeCheckpointR
   const base = decodeRequestBase(message), type = message["type"];
   switch (type) {
     case "cold-start":
-      exactKeys(message,["id","version","type","sourceId"]);return {...base,type,sourceId:decodeSnapshotId(message["sourceId"])};
+      if ("directReady" in message) {
+        exactKeys(message, ["id", "version", "type", "directReady"]);
+        if (message["directReady"] !== true) invalid();
+        return { ...base, type, directReady: true };
+      }
+      exactKeys(message, ["id", "version", "type", "sourceId"]);
+      return { ...base, type, sourceId: decodeSnapshotId(message["sourceId"]) };
     case "configure":
       exactKeys(message, ["id", "version", "type", "mount", "destination"]);
       return { ...base, type, ...decodeNativeCheckpointConfiguration(message) };
