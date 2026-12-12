@@ -11,7 +11,7 @@ const BASE_STAT: LinuxFileStat = {
 };
 
 const S_IFREG = 0o100000, S_IFDIR = 0o040000, S_IFLNK = 0o120000, S_IFCHR = 0o020000;
-const O_ACCMODE = 0o3, O_RDONLY = 0, O_WRONLY = 0o1;
+const O_ACCMODE = 0o3, O_RDONLY = 0, O_WRONLY = 0o1, O_APPEND = 0o2000;
 
 const text = (value: string): Uint8Array => new TextEncoder().encode(value);
 
@@ -120,7 +120,8 @@ function makeFakeHost(initialFiles: Record<string, Uint8Array> = {}) {
     counts.pwrite++;
     const entry = openFds.get(fd);
     if (entry === undefined || (entry.flags & O_ACCMODE) === O_RDONLY) throw new LinuxError(9);
-    return writeAt(entry.node, bytes, Number(offset));
+    // On Linux, pwrite on an O_APPEND descriptor appends whatever offset it is given.
+    return writeAt(entry.node, bytes, (entry.flags & O_APPEND) !== 0 ? entry.node.data.byteLength : Number(offset));
   };
 
   const host: BufferedFsHost = {
@@ -156,7 +157,7 @@ function makeFakeHost(initialFiles: Record<string, Uint8Array> = {}) {
       counts.write++;
       const entry = openFds.get(fd);
       if (entry === undefined || (entry.flags & O_ACCMODE) === O_RDONLY) throw new LinuxError(9);
-      const pos = (entry.flags & 0o2000) !== 0 ? entry.node.data.byteLength : entry.offset;
+      const pos = (entry.flags & O_APPEND) !== 0 ? entry.node.data.byteLength : entry.offset;
       const wrote = writeAt(entry.node, bytes, pos);
       entry.offset = pos + wrote;
       return wrote;
@@ -695,6 +696,45 @@ describe("host.kit.posix.bufferedFs and emscriptenFs", () => {
     fs.close(appender);
     fs.close(fd);
     expect(new TextDecoder().decode(fake.files.get("/data/log"))).toBe("ZAAAX");
+  });
+
+  it("flushes pages buffered before an append through a non-append descriptor when that one closes first", () => {
+    const fake = makeFakeHost({ "/data/log": text("AAAA") });
+    const fs = bufferedFs(fake.host, { root: "/data", mode: "exclusive", pageBytes: 4096 });
+    const appender = fs.open("/log", 0o2001);
+    // The append descriptor joins the file's group first, so it is the first writable descriptor found.
+    expect(fs.fstat(appender).size).toBe(4n);
+    const fd = fs.open("/log", 0o2);
+    fs.write(fd, text("Z"), 0, 1, 0);
+    fs.close(fd);
+    expect(new TextDecoder().decode(fake.files.get("/data/log"))).toBe("ZAAA");
+
+    expect(fs.write(appender, text("X"), 0, 1, 0)).toBe(1);
+    fs.flushSync();
+    fs.close(appender);
+    expect(new TextDecoder().decode(fake.files.get("/data/log"))).toBe("ZAAAX");
+  });
+
+  it("writes buffered pages back through a non-append descriptor on flushSync and eviction", () => {
+    const fake = makeFakeHost({ "/data/log": text("AAAA"), "/data/other": text("") });
+    const fs = bufferedFs(fake.host, { root: "/data", mode: "exclusive", pageBytes: 4096, maxCacheBytes: 8192 });
+    const appender = fs.open("/log", 0o2001);
+    // The append descriptor joins the file's group first, so it is the first writable descriptor found.
+    expect(fs.fstat(appender).size).toBe(4n);
+    const fd = fs.open("/log", 0o2);
+    fs.write(fd, text("Z"), 0, 1, 0);
+    fs.flushSync();
+    expect(new TextDecoder().decode(fake.files.get("/data/log"))).toBe("ZAAA");
+
+    fs.write(fd, text("Y"), 0, 1, 1);
+    const other = fs.open("/other", 0o2);
+    fs.write(other, text("O"), 0, 1, 0);
+    // The third page evicts the least recently used one, /log's dirty page.
+    fs.write(other, text("P"), 0, 1, 4096);
+    expect(new TextDecoder().decode(fake.files.get("/data/log"))).toBe("ZYAA");
+    fs.close(other);
+    fs.close(fd);
+    fs.close(appender);
   });
 
   it("reads non-regular files through the host instead of the page cache", () => {

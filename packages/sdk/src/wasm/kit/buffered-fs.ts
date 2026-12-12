@@ -91,6 +91,8 @@ type NameState = { readonly kind: "absent" } | { readonly kind: "file"; readonly
 
 const canRead = (flags: number): boolean => (flags & O_ACCMODE) === O_RDONLY || (flags & O_ACCMODE) === O_RDWR;
 const canWrite = (flags: number): boolean => (flags & O_ACCMODE) === O_WRONLY || (flags & O_ACCMODE) === O_RDWR;
+/** Whether a descriptor can write cached pages back: Linux `pwrite` on an `O_APPEND` descriptor appends whatever the offset. */
+const canWriteBack = (flags: number): boolean => canWrite(flags) && (flags & O_APPEND) === 0;
 
 /**
  * Reusable buffered POSIX filesystem adapter over OxideVM's synchronous Linux file bridge (`host.fs`).
@@ -114,17 +116,21 @@ export function bufferedFs(files: BufferedFsHost, options: BufferedFsOptions): B
   let statHits = 0;
   let statMisses = 0;
 
+  /** A descriptor of file `key` that can write its dirty pages back at their offsets (writable, not `O_APPEND`). */
   const writableFdFor = (key: string, except?: FileDescriptor): FileDescriptor | undefined => {
     const group = groups.get(key);
     if (group === undefined) return undefined;
     for (const fd of group.fds) {
       const item = descriptors.get(fd);
-      if (fd !== except && item !== undefined && canWrite(item.flags)) return fd;
+      if (fd !== except && item !== undefined && canWriteBack(item.flags)) return fd;
     }
     return undefined;
   };
 
-  /** Dirty pages exist only while a writable descriptor of their file is open, because the last one flushes them as it closes. */
+  /**
+   * Dirty pages exist only while a non-append writable descriptor of their file is open: only such a descriptor
+   * buffers writes (an append drops the file's pages), and the last one flushes them as it closes.
+   */
   const requireWritableFd = (key: string): FileDescriptor => {
     const fd = writableFdFor(key);
     if (fd === undefined) throw new LinuxError(EIO);
@@ -136,9 +142,9 @@ export function bufferedFs(files: BufferedFsHost, options: BufferedFsOptions): B
     io.writeBack(extents.map(extent => ({ key, fd, extent })), "none");
   };
 
-  const flushDirty = (key: string, fd?: FileDescriptor): void => {
+  const flushDirty = (key: string): void => {
     if (!cache.hasDirty(key)) return;
-    flushExtents(key, cache.collectDirtyExtents(key), fd ?? requireWritableFd(key));
+    flushExtents(key, cache.collectDirtyExtents(key), requireWritableFd(key));
   };
 
   const io = hostIo(files, (key, offset, length) => {
@@ -354,7 +360,7 @@ export function bufferedFs(files: BufferedFsHost, options: BufferedFsOptions): B
   const close = (fd: FileDescriptor): void => {
     const item = handleOf(fd);
     const key = item.route.kind === "cached" ? item.route.key : undefined;
-    if (key !== undefined && canWrite(item.flags) && cache.hasDirty(key) && writableFdFor(key, fd) === undefined) {
+    if (key !== undefined && canWriteBack(item.flags) && cache.hasDirty(key) && writableFdFor(key, fd) === undefined) {
       closeFlushing(item, key);
       return;
     }
@@ -376,9 +382,12 @@ export function bufferedFs(files: BufferedFsHost, options: BufferedFsOptions): B
       io.pread(item.fd, count, pageOffset));
   };
 
-  /** Hands a file back to the host after `fd` writes it directly: flushes its dirty pages and drops its cached pages and stats. */
-  const uncacheForHostWrite = (group: FileGroup, fd: FileDescriptor): void => {
-    flushDirty(group.key, fd);
+  /**
+   * Hands a file back to the host before a descriptor writes it directly: flushes its dirty pages (through a
+   * descriptor that writes at their offsets, never an `O_APPEND` one) and drops its cached pages and stats.
+   */
+  const uncacheForHostWrite = (group: FileGroup): void => {
+    flushDirty(group.key);
     cache.remove(group.key);
     invalidateIdentity(group.key);
     group.modified = true;
@@ -394,7 +403,7 @@ export function bufferedFs(files: BufferedFsHost, options: BufferedFsOptions): B
     const group = resolve(item);
 
     if ((item.flags & O_APPEND) !== 0) {
-      if (group !== undefined) uncacheForHostWrite(group, item.fd);
+      if (group !== undefined) uncacheForHostWrite(group);
       return files.write(item.fd, source.subarray(offset, offset + boundedLen));
     }
     if (group === undefined) {
@@ -413,7 +422,7 @@ export function bufferedFs(files: BufferedFsHost, options: BufferedFsOptions): B
     if (cached < boundedLen) {
       // A write-only descriptor cannot load the existing bytes of a partly written page, so the rest
       // of the write goes straight to the host after the file's dirty pages, whose cache is dropped.
-      uncacheForHostWrite(group, item.fd);
+      uncacheForHostWrite(group);
       io.pwriteFully(item.fd, source.subarray(offset, offset + boundedLen), position, cached);
       return boundedLen;
     }

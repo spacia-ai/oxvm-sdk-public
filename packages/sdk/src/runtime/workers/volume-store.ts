@@ -260,9 +260,12 @@ export class ModuleVolumeStore {
           this.#entries.set(to, { ...source, path: to, ctimeNs: op.nowNs.toString() });
           if (source.kind === "directory") {
             const prefix = `${from}/`;
-            for (const [childPath, child] of Array.from(this.#entries.entries())) {
+            for (const childPath of Array.from(this.#entries.keys())) {
               if (childPath.startsWith(prefix)) {
                 await flushQueuedWritesFor(childPath);
+                // The flush replaces the child's entry with its written size, so the entry is read after it.
+                const child = this.#entries.get(childPath);
+                if (child === undefined) continue;
                 const movedPath = `${to}/${childPath.slice(prefix.length)}`;
                 this.#entries.delete(childPath);
                 this.#entries.set(movedPath, { ...child, path: movedPath });
