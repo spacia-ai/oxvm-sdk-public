@@ -57,11 +57,18 @@ const PERMISSION_BITS = 0o7777;
 const MAX_IO_BYTES = 16 * 1024 * 1024;
 const EIO = 5, EBADF = 9, EEXIST = 17;
 const DEFAULT_MAX_STAT_ENTRIES = 2048;
+/** Suffix of the descriptor-grouping key of a rename-replaced file; `targetPath` rejects NUL, so no path collides. */
+const REPLACED_KEY_SUFFIX = "\0replaced";
 
 interface OpenHandle {
   readonly fd: FileDescriptor;
   path: string;
   readonly flags: number;
+  /**
+   * The descriptor's file was replaced by a rename and has no path; its I/O and fstat bypass the path-keyed
+   * page and stat caches, and `path` is a key no real path can take, so it never groups with the new file.
+   */
+  detached: boolean;
 }
 
 interface PendingWriteChunk {
@@ -298,15 +305,16 @@ export function bufferedFs(files: BufferedFsHost, options: BufferedFsOptions): B
   const open = (path: string, flags: number, permissions = 0o600): FileDescriptor => {
     const target = targetPath(path);
     const createsOrTruncates = (flags & (O_CREAT | O_TRUNC)) !== 0;
-    if ((flags & O_TRUNC) !== 0 && exclusive) {
-      cache.truncate(target, 0);
-    }
     const fd = files.open(target, flags, permissions & PERMISSION_BITS);
-    registerFd({ fd, path: target, flags });
+    registerFd({ fd, path: target, flags, detached: false });
     if (createsOrTruncates) {
       invalidateStat(target);
       needsMetadataSync = true;
-      if ((flags & O_TRUNC) !== 0 && exclusive) cache.setKnownSize(target, 0);
+      // Only a successful truncating open discards buffered contents; a failed one (EEXIST, EACCES) keeps them.
+      if ((flags & O_TRUNC) !== 0 && exclusive) {
+        cache.truncate(target, 0);
+        cache.setKnownSize(target, 0);
+      }
     }
     return fd;
   };
@@ -355,7 +363,7 @@ export function bufferedFs(files: BufferedFsHost, options: BufferedFsOptions): B
   const read = (fd: FileDescriptor, buffer: Uint8Array, offset: number, length: number, position: number): number => {
     const item = handleOf(fd);
     if (length <= 0) return 0;
-    if (!exclusive) {
+    if (!exclusive || item.detached) {
       const data = preadHost(item.fd, length, position);
       buffer.set(data, offset);
       return data.byteLength;
@@ -380,7 +388,7 @@ export function bufferedFs(files: BufferedFsHost, options: BufferedFsOptions): B
       return files.write(item.fd, source.subarray(offset, offset + boundedLen));
     }
 
-    if (!exclusive) {
+    if (!exclusive || item.detached) {
       return pwriteHost(item.fd, source.subarray(offset, offset + boundedLen), position);
     }
 
@@ -432,6 +440,7 @@ export function bufferedFs(files: BufferedFsHost, options: BufferedFsOptions): B
 
   const fstat = (fd: FileDescriptor): LinuxFileStat => {
     const item = handleOf(fd);
+    if (item.detached) return files.fstat(item.fd);
     if (exclusive) {
       const cached = statCache.get(item.path);
       if (cached !== undefined) {
@@ -479,7 +488,24 @@ export function bufferedFs(files: BufferedFsHost, options: BufferedFsOptions): B
   const rename = (oldPath: string, newPath: string): void => {
     const from = targetPath(oldPath), to = targetPath(newPath);
     flushPathIfDirty(from);
+    if (from !== to) flushPathIfDirty(to);
     files.rename(from, to);
+    const replacedFds = from === to ? undefined : fdsByPath.get(to);
+    if (replacedFds !== undefined) {
+      // Descriptors of the replaced destination keep its old inode, so they leave the path's group and cache.
+      fdsByPath.delete(to);
+      const replacedKey = `${to}${REPLACED_KEY_SUFFIX}`;
+      const replacedSet = fdsByPath.get(replacedKey) ?? new Set<FileDescriptor>();
+      for (const fd of replacedFds) {
+        const handle = descriptors.get(fd);
+        if (handle !== undefined) {
+          handle.path = replacedKey;
+          handle.detached = true;
+        }
+        replacedSet.add(fd);
+      }
+      fdsByPath.set(replacedKey, replacedSet);
+    }
     const movedFds = fdsByPath.get(from);
     if (movedFds !== undefined) {
       fdsByPath.delete(from);

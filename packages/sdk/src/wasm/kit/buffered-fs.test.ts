@@ -10,34 +10,41 @@ const BASE_STAT: LinuxFileStat = {
   accessedNs: 1_000_000_000n, modifiedNs: 2_000_000_000n, changedNs: 3_000_000_000n,
 };
 
+/** One host file; descriptors keep their inode across rename and unlink, as on Linux. */
+interface FakeInode {
+  data: Uint8Array;
+}
+
 function makeFakeHost(initialFiles: Record<string, Uint8Array> = {}) {
-  const files = new Map<string, Uint8Array>(Object.entries(initialFiles).map(([path, bytes]) => [path, bytes.slice()]));
-  const openFds = new Map<FileDescriptor, { path: string; offset: number; flags: number }>();
+  const nodes = new Map<string, FakeInode>(Object.entries(initialFiles).map(([path, bytes]) => [path, { data: bytes.slice() }]));
+  const files = { get: (path: string): Uint8Array | undefined => nodes.get(path)?.data };
+  const openFds = new Map<FileDescriptor, { node: FakeInode; offset: number; flags: number }>();
   let nextFd = 3;
   const counts = { pread: 0, pwrite: 0, seek: 0, read: 0, write: 0, fsync: 0, fdatasync: 0, batch: 0, lstat: 0, fstat: 0, open: 0, close: 0 };
   let failBatchErrno: number | undefined;
   let shortBatchWriteBytes: number | undefined;
 
-  const ensureFile = (path: string, flags: number): Uint8Array => {
-    let data = files.get(path);
-    if (data === undefined) {
+  const ensureFile = (path: string, flags: number): FakeInode => {
+    let node = nodes.get(path);
+    if (node === undefined) {
       if ((flags & 0o100) === 0) throw new LinuxError(2);
-      data = new Uint8Array(0);
-      files.set(path, data);
+      node = { data: new Uint8Array(0) };
+      nodes.set(path, node);
+    } else if ((flags & 0o300) === 0o300) {
+      throw new LinuxError(17);
     } else if ((flags & 0o1000) !== 0) {
-      data = new Uint8Array(0);
-      files.set(path, data);
+      node.data = new Uint8Array(0);
     }
-    return data;
+    return node;
   };
 
-  const writeAt = (path: string, bytes: Uint8Array, offset: number): number => {
-    const existing = files.get(path) ?? new Uint8Array(0);
+  const writeAt = (node: FakeInode, bytes: Uint8Array, offset: number): number => {
+    const existing = node.data;
     const needed = offset + bytes.byteLength;
     const next = needed > existing.byteLength ? new Uint8Array(needed) : existing.slice();
     if (needed > existing.byteLength) next.set(existing, 0);
     next.set(bytes, offset);
-    files.set(path, next);
+    node.data = next;
     return bytes.byteLength;
   };
 
@@ -45,25 +52,24 @@ function makeFakeHost(initialFiles: Record<string, Uint8Array> = {}) {
     counts.pread++;
     const entry = openFds.get(fd);
     if (entry === undefined) throw new LinuxError(9);
-    const data = files.get(entry.path) ?? new Uint8Array(0);
     const start = Number(offset);
-    return data.slice(start, start + count);
+    return entry.node.data.slice(start, start + count);
   };
 
   const pwrite = (fd: FileDescriptor, bytes: Uint8Array, offset: bigint): number => {
     counts.pwrite++;
     const entry = openFds.get(fd);
     if (entry === undefined) throw new LinuxError(9);
-    return writeAt(entry.path, bytes, Number(offset));
+    return writeAt(entry.node, bytes, Number(offset));
   };
 
   const host: BufferedFsHost = {
     open(path, flags = 0) {
       counts.open++;
       const name = typeof path === "string" ? path : new TextDecoder().decode(path);
-      if (name !== "/data") ensureFile(name, flags);
+      const node = name === "/data" ? { data: new Uint8Array(0) } : ensureFile(name, flags);
       const fd = descriptor(nextFd++);
-      openFds.set(fd, { path: name, offset: 0, flags });
+      openFds.set(fd, { node, offset: 0, flags });
       return fd;
     },
     close(fd) {
@@ -89,9 +95,8 @@ function makeFakeHost(initialFiles: Record<string, Uint8Array> = {}) {
       counts.write++;
       const entry = openFds.get(fd);
       if (entry === undefined) throw new LinuxError(9);
-      const existing = files.get(entry.path) ?? new Uint8Array(0);
-      const pos = (entry.flags & 0o2000) !== 0 ? existing.byteLength : entry.offset;
-      const wrote = writeAt(entry.path, bytes, pos);
+      const pos = (entry.flags & 0o2000) !== 0 ? entry.node.data.byteLength : entry.offset;
+      const wrote = writeAt(entry.node, bytes, pos);
       entry.offset = pos + wrote;
       return wrote;
     },
@@ -139,39 +144,39 @@ function makeFakeHost(initialFiles: Record<string, Uint8Array> = {}) {
     lstat(path) {
       counts.lstat++;
       const name = typeof path === "string" ? path : new TextDecoder().decode(path);
-      const data = files.get(name);
-      if (data === undefined) throw new LinuxError(2);
-      return { ...BASE_STAT, size: BigInt(data.byteLength) };
+      const node = nodes.get(name);
+      if (node === undefined) throw new LinuxError(2);
+      return { ...BASE_STAT, size: BigInt(node.data.byteLength) };
     },
     fstat(fd) {
       counts.fstat++;
       const entry = openFds.get(fd);
       if (entry === undefined) throw new LinuxError(9);
-      const data = files.get(entry.path);
-      return { ...BASE_STAT, size: BigInt(data?.byteLength ?? 0) };
+      return { ...BASE_STAT, size: BigInt(entry.node.data.byteLength) };
     },
     mkdir() { /* no-op */ },
     rename(from, to) {
       const a = typeof from === "string" ? from : new TextDecoder().decode(from);
       const b = typeof to === "string" ? to : new TextDecoder().decode(to);
-      const data = files.get(a);
-      if (data === undefined) throw new LinuxError(2);
-      files.delete(a);
-      files.set(b, data);
+      const node = nodes.get(a);
+      if (node === undefined) throw new LinuxError(2);
+      nodes.delete(a);
+      nodes.set(b, node);
     },
     unlink(path) {
       const name = typeof path === "string" ? path : new TextDecoder().decode(path);
-      if (!files.delete(name)) throw new LinuxError(2);
+      if (!nodes.delete(name)) throw new LinuxError(2);
     },
     readdir() { return []; },
     chmod() { /* no-op */ },
     truncate(path, length) {
       const name = typeof path === "string" ? path : new TextDecoder().decode(path);
-      const existing = files.get(name) ?? new Uint8Array(0);
+      const node = nodes.get(name);
+      if (node === undefined) throw new LinuxError(2);
       const size = Number(length);
       const next = new Uint8Array(size);
-      next.set(existing.subarray(0, Math.min(size, existing.byteLength)));
-      files.set(name, next);
+      next.set(node.data.subarray(0, Math.min(size, node.data.byteLength)));
+      node.data = next;
     },
     utimes() { /* no-op */ },
   };
@@ -341,6 +346,92 @@ describe("host.kit.posix.bufferedFs and emscriptenFs", () => {
     expect(buffer.subarray(0, 16)).toEqual(new Uint8Array(16).fill(0x41));
     expect(buffer.subarray(16)).toEqual(new Uint8Array(16));
     fs.close(fd);
+  });
+
+  it("keeps buffered writes when an exclusive truncating open fails with EEXIST", () => {
+    const fake = makeFakeHost({ "/data/x": new TextEncoder().encode("AAAA") });
+    const fs = bufferedFs(fake.host, { root: "/data", mode: "exclusive", pageBytes: 4096 });
+    const fd = fs.open("/x", 0o2);
+    fs.write(fd, new TextEncoder().encode("B"), 0, 1, 1);
+
+    // O_WRONLY | O_CREAT | O_EXCL | O_TRUNC, the Emscripten adapter's "wx" mode.
+    expect(() => fs.open("/x", 0o1301)).toThrow(LinuxError);
+    fs.flushSync();
+    expect(new TextDecoder().decode(fake.files.get("/data/x"))).toBe("ABAA");
+    const buffer = new Uint8Array(4);
+    expect(fs.read(fd, buffer, 0, 4, 0)).toBe(4);
+    expect(new TextDecoder().decode(buffer)).toBe("ABAA");
+    fs.close(fd);
+  });
+
+  it("reads the zero-filled gap and new data after a write grows a file past a cached partial page", () => {
+    const fake = makeFakeHost({ "/data/g": new Uint8Array(16).fill(0x41) });
+    const fs = bufferedFs(fake.host, { root: "/data", mode: "exclusive", pageBytes: 4096 });
+    const fd = fs.open("/g", 0o2);
+    const buffer = new Uint8Array(4097).fill(0xff);
+    expect(fs.read(fd, buffer, 0, 16, 0)).toBe(16);
+    fs.write(fd, new TextEncoder().encode("Z"), 0, 1, 4096);
+
+    const expected = new Uint8Array(4097);
+    expected.fill(0x41, 0, 16);
+    expected[4096] = 0x5a;
+    expect(fs.read(fd, buffer, 0, 4097, 0)).toBe(4097);
+    expect(buffer).toEqual(expected);
+    const hole = new Uint8Array(8).fill(0xff);
+    expect(fs.read(fd, hole, 0, 8, 100)).toBe(8);
+    expect(hole).toEqual(new Uint8Array(8));
+
+    fs.flushSync();
+    expect(fake.files.get("/data/g")).toEqual(expected);
+    buffer.fill(0xff);
+    expect(fs.read(fd, buffer, 0, 4097, 0)).toBe(4097);
+    expect(buffer).toEqual(expected);
+    fs.close(fd);
+  });
+
+  it("reads uncached hole pages as zeros after a write grows a file by several pages", () => {
+    const fake = makeFakeHost({ "/data/h": new Uint8Array(16).fill(0x41) });
+    const fs = bufferedFs(fake.host, { root: "/data", mode: "exclusive", pageBytes: 4096 });
+    const fd = fs.open("/h", 0o2);
+    fs.write(fd, new TextEncoder().encode("Z"), 0, 1, 8192);
+
+    const middle = new Uint8Array(4).fill(0xff);
+    expect(fs.read(fd, middle, 0, 4, 4096)).toBe(4);
+    expect(middle).toEqual(new Uint8Array(4));
+    const head = new Uint8Array(32).fill(0xff);
+    expect(fs.read(fd, head, 0, 32, 0)).toBe(32);
+    expect(head.subarray(0, 16)).toEqual(new Uint8Array(16).fill(0x41));
+    expect(head.subarray(16)).toEqual(new Uint8Array(16));
+    const tail = new Uint8Array(1);
+    expect(fs.read(fd, tail, 0, 1, 8192)).toBe(1);
+    expect(tail[0]).toBe(0x5a);
+    fs.close(fd);
+  });
+
+  it("keeps a rename-replaced destination descriptor on its own file", () => {
+    const fake = makeFakeHost({ "/data/A": new TextEncoder().encode("AAAA"), "/data/B": new TextEncoder().encode("BBBB") });
+    const fs = bufferedFs(fake.host, { root: "/data", mode: "exclusive", pageBytes: 4096 });
+    const fdA = fs.open("/A", 0o2);
+    const fdB = fs.open("/B", 0o2);
+    const buffer = new Uint8Array(4);
+    expect(fs.read(fdA, buffer, 0, 4, 0)).toBe(4);
+    fs.write(fdB, new TextEncoder().encode("b"), 0, 1, 0);
+
+    fs.rename("/A", "/B");
+    expect(fs.read(fdB, buffer, 0, 4, 0)).toBe(4);
+    expect(new TextDecoder().decode(buffer)).toBe("bBBB");
+    fs.write(fdB, new TextEncoder().encode("y"), 0, 1, 1);
+    fs.write(fdA, new TextEncoder().encode("x"), 0, 1, 1);
+    expect(fs.read(fdA, buffer, 0, 4, 0)).toBe(4);
+    expect(new TextDecoder().decode(buffer)).toBe("AxAA");
+    expect(fs.read(fdB, buffer, 0, 4, 0)).toBe(4);
+    expect(new TextDecoder().decode(buffer)).toBe("byBB");
+
+    fs.flushSync();
+    expect(new TextDecoder().decode(fake.files.get("/data/B"))).toBe("AxAA");
+    fs.close(fdB);
+    fs.close(fdA);
+    expect(new TextDecoder().decode(fake.files.get("/data/B"))).toBe("AxAA");
   });
 
   it("keeps writes immediately visible in write-through mode while still using pread/pwrite", () => {

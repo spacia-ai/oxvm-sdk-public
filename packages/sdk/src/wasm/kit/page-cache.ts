@@ -153,20 +153,22 @@ export class FilePageCache {
       if (file.size !== undefined && cursor >= file.size) break;
       const pageIndex = Math.floor(cursor / this.#pageBytes);
       const offsetInPage = cursor - pageIndex * this.#pageBytes;
+      const pageOffset = pageIndex * this.#pageBytes;
       let slot = file.pages.get(pageIndex);
       if (slot !== undefined) {
         this.#hits++;
         this.#touch(path, pageIndex);
       } else {
         this.#misses++;
-        const pageOffset = pageIndex * this.#pageBytes;
         const bytes = fillPage(pageOffset, this.#pageBytes);
         slot = this.#insertPage(path, file, pageIndex, bytes);
         if (bytes.byteLength < this.#pageBytes) {
-          const observedEnd = pageOffset + bytes.byteLength;
+          // The host's EOF; unflushed writes past it still count toward the file size.
+          const observedEnd = Math.max(pageOffset + bytes.byteLength, file.writtenEnd);
           file.size = file.size === undefined ? observedEnd : Math.min(file.size, observedEnd);
         }
       }
+      this.#extendToSize(file, slot, pageOffset);
       const available = slot.validLength - offsetInPage;
       if (available <= 0) break;
       const chunk = Math.min(length - copied, available);
@@ -381,6 +383,18 @@ export class FilePageCache {
     this.#files.clear();
     this.#lru.clear();
     this.#totalBytes = 0;
+  }
+
+  /**
+   * A page cached short at an earlier EOF gains the zero-filled gap up to the current size, which a later
+   * write past that page (not yet flushed) grew; the host holds nothing there that the cache has not seen.
+   */
+  #extendToSize(file: CachedFile, slot: PageSlot, pageOffset: number): void {
+    const end = Math.max(file.size ?? 0, file.writtenEnd);
+    const tail = Math.min(this.#pageBytes, end - pageOffset);
+    if (tail <= slot.validLength) return;
+    slot.data.fill(0, slot.validLength, tail);
+    slot.validLength = tail;
   }
 
   #ensureFile(path: string): CachedFile {
