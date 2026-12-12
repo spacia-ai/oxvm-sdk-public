@@ -23,7 +23,10 @@ export interface NodeUnixSockets {
   address(fd: number): SocketInfo;
 }
 
-export type NodeSocketIO = Pick<ProcessIO, "call" | "callSync" | "retain"> & { readonly unixSockets?: NodeUnixSockets };
+export type NodeSocketIO = Pick<ProcessIO, "call" | "callSync" | "retain"> & {
+  readonly callRaw?: ProcessIO["call"];
+  readonly unixSockets?: NodeUnixSockets;
+};
 
 export function isPipeName(value: unknown): value is string {
   return typeof value === "string" && !(Number(value) >= 0);

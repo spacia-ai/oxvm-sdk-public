@@ -1,4 +1,4 @@
-import type { FileOpenModes } from "./node-file-operations.js";
+import type { CompoundFilePort, FileOpenModes } from "./node-file-operations.js";
 import { VMError, deserializeError, serializeUnknownError } from "../../errors.js";
 import type { ListenableSignal } from "../../process-signals.js";
 import { ASSISTANCE_LIMITS, decodeAssistanceOperation, encodeAssistanceRequest, isAssistanceSupervisoryOperation, type AssistanceIdentity, type AssistanceOperation, type AssistanceRequest } from "../../protocol/assistance.js";
@@ -415,6 +415,8 @@ export type ProcessRuntimeIO = Pick<ProcessIO,
   "forkOutputAck" | "setForkEvents" | "fail" | "terminate" | "halt" | "setExceptionHandler" | "applicationException"
 > & {
   readonly unixSockets?: NodeUnixSockets;
+  /** Optional unscheduled async call for owners (like `net.Socket`) that deliver every completion through `ProcessScheduler.execute` themselves. */
+  callRaw?: ProcessIO["call"];
   /** A signal without a listener ends the process. The assisted runtime only delivers SIGHUP, SIGINT and SIGTERM. */
   signalExit(signal: number): void;
   /** Native Node only: a listener for `signal` came or its last one went (bridge 16), or is refused (bridge 15). */
@@ -423,6 +425,8 @@ export type ProcessRuntimeIO = Pick<ProcessIO,
   networkInterfaces?(): NetworkInterfaces;
   signalProcess?(pid: number, signal: number): void;
   readonly openModes?: FileOpenModes;
+  /** Optional Userspace-only compound VFS port (OXJR 6 ops 65560..=65563). */
+  readonly compoundFiles?: CompoundFilePort;
   /** Available only when the engine can create a new Linux session before exec. */
   spawnDetachedSync?(input: Extract<AssistanceOperation, { kind: "spawn" }>, stdio: NonNullable<NativeChildSpec["stdio"]>): AssistanceResult;
   spawnSync?(input: Extract<AssistanceOperation, { kind: "spawn" }>, stdio: NonNullable<NativeChildSpec["stdio"]>): AssistanceResult;

@@ -45,6 +45,10 @@ export function createNodeSockets(io: NodeSocketIO, context: AsyncContext, sched
   const defaults = createSocketDefaults(networking.defaults);
   const deliver = <Result>(callback: () => Result): Promise<Result> => scheduler === undefined
     ? Promise.resolve(callback()) : scheduler.execute(callback);
+  // Every socket read/write/finish/close completion is explicitly delivered through `deliver(...)`,
+  // so avoid a redundant pre-delivery scheduler hop when the transport offers `callRaw`.
+  const callSocket = (operation: Parameters<NodeSocketIO["call"]>[0], referenced?: boolean, signal?: AbortSignal) =>
+    scheduler !== undefined && io.callRaw !== undefined ? io.callRaw(operation, referenced, signal) : io.call(operation, referenced, signal);
   class Socket extends Duplex {
     #info: SocketInfo | undefined;
     readonly #ready = Promise.withResolvers<SocketInfo>();
@@ -193,7 +197,7 @@ export function createNodeSockets(io: NodeSocketIO, context: AsyncContext, sched
         try {
           const socket = await this.#ready.promise;
           if (!this.#live()) return;
-          const result = nodeResult(await io.call({ kind: "socket-read", fd: socket.fd, length: ASSISTANCE_LIMITS.chunk }, false));
+          const result = nodeResult(await callSocket({ kind: "socket-read", fd: socket.fd, length: ASSISTANCE_LIMITS.chunk }, false));
           if (result.kind !== "data") throw new VMError("PROTOCOL_ERROR", "Invalid Linux socket read");
           if (!this.#live()) return;
           if (result.bytes.length === 0) { this.#eof = true; await deliver(() => run(() => { this.push(null); this.read(0); })); return; }
@@ -212,7 +216,7 @@ export function createNodeSockets(io: NodeSocketIO, context: AsyncContext, sched
         const socket = await this.#ready.promise;
         for (let offset = 0; offset < chunk.byteLength;) {
           const bytes = Uint8Array.from(chunk.subarray(offset, offset + ASSISTANCE_LIMITS.chunk));
-          const result = nodeResult(await io.call({ kind: "socket-write", fd: socket.fd, bytes }, false));
+          const result = nodeResult(await callSocket({ kind: "socket-write", fd: socket.fd, bytes }, false));
           if (result.kind !== "written" || result.count < 1 || result.count > bytes.length) throw new VMError("PROTOCOL_ERROR", "Invalid Linux socket write");
           offset += result.count; this.#refreshTimeout();
         }
@@ -226,7 +230,7 @@ export function createNodeSockets(io: NodeSocketIO, context: AsyncContext, sched
       try {
         if (!this.#connecting && this.#info === undefined) throw socketError("ERR_SOCKET_CLOSED", "Socket is not connected");
         const socket = await this.#ready.promise;
-        nodeResult(await io.call({ kind: "socket-shutdown", fd: socket.fd, direction: "write" }));
+        nodeResult(await callSocket({ kind: "socket-shutdown", fd: socket.fd, direction: "write" }));
         await deliver(() => run(() => done()));
       } catch (error) { await deliver(() => run(() => done(streamError(error)))); }
     }
@@ -237,7 +241,7 @@ export function createNodeSockets(io: NodeSocketIO, context: AsyncContext, sched
       const run = context.capture();
       try {
         if (this.#connecting) { try { await this.#ready.promise; } catch { /* Connection failure has no descriptor. */ } }
-        if (this.#info !== undefined) nodeResult(await io.call({ kind: "socket-close", fd: this.#info.fd }));
+        if (this.#info !== undefined) nodeResult(await callSocket({ kind: "socket-close", fd: this.#info.fd }));
       } catch (failure) { error ??= streamError(failure); }
       finally {
         this.#info = undefined;

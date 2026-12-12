@@ -1,7 +1,8 @@
+import { VMError } from "../../errors.js";
 import type { AssistanceOperation } from "../../protocol/assistance.js";
 import type { AssistanceResult } from "../../protocol/assistance-reply.js";
 import type { AsyncContext } from "./async-context.js";
-import { fileAccessConstants, createFileOperations, type FileOpenModes, type FileOperation } from "./node-file-operations.js";
+import { fileAccessConstants, createFileOperations, isCompoundFileStep, type CompoundFilePort, type FileOpenModes, type FileOperation, type FileStep, type FileStepReply } from "./node-file-operations.js";
 import { mkdtemp } from "./node-file-mkdtemp.js";
 import { invalidArgType, type Inspect } from "./node-arg-type.js";
 import { unavailableNodeApi } from "./node-capability.js";
@@ -17,10 +18,10 @@ export function createAsyncFiles(
   context: AsyncContext,
   retain: () => () => void,
   dispatch: (callback: () => void) => void = callback => callback(),
-  options: { readonly openModes?: FileOpenModes; readonly inspect?: Inspect } = {},
+  options: { readonly openModes?: FileOpenModes; readonly inspect?: Inspect; readonly compound?: CompoundFilePort } = {},
 ) {
-  const { openModes, inspect } = options;
-  const operations = createFileOperations(cwd, true, openModes);
+  const { openModes, inspect, compound } = options;
+  const operations = createFileOperations(cwd, true, openModes, compound !== undefined);
   // Node queues file work on its thread pool; a program may start any number at once (@vercel/nft starts 1,024).
   // Here each running operation holds one of the process's activity slots, so the ones beyond the bound wait in
   // order. A finishing operation hands its slot straight to the next waiter, which keeps the process alive.
@@ -36,13 +37,20 @@ export function createAsyncFiles(
     if (next !== undefined) { next(release); return; }
     running -= 1; release();
   }
-  async function run<Result>(program: FileOperation<Result>, initial?: IteratorResult<AssistanceOperation, Result>): Promise<Result> {
+  async function run<Result>(program: FileOperation<Result>, initial?: IteratorResult<FileStep, Result>): Promise<Result> {
     const slot = acquire(), release = typeof slot === "function" ? slot : await slot;
     try {
       let step = initial ?? program.next();
       while (step.done !== true) {
-        let result: AssistanceResult;
-        try { result = await call(step.value); }
+        let result: FileStepReply;
+        try {
+          if (isCompoundFileStep(step.value)) {
+            if (compound === undefined) throw new VMError("PROTOCOL_ERROR", "Compound file operation without compound port");
+            result = await compound.call(step.value);
+          } else {
+            result = await call(step.value);
+          }
+        }
         catch (error) { step = program.throw(error); continue; }
         step = program.next(result);
       }

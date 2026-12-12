@@ -1,8 +1,9 @@
+import { Buffer } from "buffer";
 import { VMError } from "../../errors.js";
 import { integer } from "../../decode.js";
 import { protocol } from "../../js-process/codec.js";
 import { createNativeError, NapiFailure, NativeErrorCodeFailure } from "./errors.js";
-import { nativeIntrinsicGetter, nativeIsArrayBuffer, nativeIsDataView, nativeIsSharedArrayBuffer } from "./value-brands.js";
+import { nativeIntrinsicGetter, nativeIsArrayBuffer, nativeIsDataView, nativeIsDetachedArrayBuffer, nativeIsSharedArrayBuffer } from "./value-brands.js";
 
 /*
  * The typed-array, DataView and ArrayBuffer operations of operation set 2 (engine ADR 0026, practical profile), as
@@ -35,6 +36,10 @@ export function nativeSetTwoOperation(operation: string): boolean {
     case "napi_get_arraybuffer_info": case "napi_get_dataview_info": case "napi_detach_arraybuffer": case "napi_create_typedarray": case "napi_create_dataview": return true;
     default: return false;
   }
+}
+/** Whether `operation` is added by operation set 3 (154/154 stable Node-API 1-10). */
+export function nativeSetThreeOperation(operation: string): boolean {
+  return operation === "node_api_create_buffer_from_arraybuffer";
 }
 function isArrayBuffer(value: unknown): value is ArrayBuffer { return nativeIsArrayBuffer(value); }
 function isDataView(value: unknown): value is DataView { return nativeIsDataView(value); }
@@ -79,4 +84,12 @@ export function createNativeDataView(length: bigint | undefined, value: unknown,
   const count = unsigned(length), start = unsigned(offset), buffer = arrayBuffer(value, "napi_create_dataview");
   if (count + start > BigInt(buffer.byteLength)) throw createNativeError("napi_create_range_error", "ERR_NAPI_INVALID_DATAVIEW_ARGS", "byte_offset + byte_length should be less than or equal to the size in bytes of the array passed in", runtime);
   return new NativeDataView(buffer, Number(start), Number(count));
+}
+/** Operation set 3: creates a Node Buffer sharing an ArrayBuffer slice without copying bytes. */
+export function createNativeBufferFromArrayBuffer(value: unknown, offset: bigint | undefined, length: bigint | undefined, runtime: "node" | "bun"): Buffer {
+  const start = unsigned(offset), count = unsigned(length), buffer = arrayBuffer(value, "node_api_create_buffer_from_arraybuffer");
+  if (nativeIsDetachedArrayBuffer(buffer) || count + start > BigInt(buffer.byteLength)) {
+    throw createNativeError("napi_create_range_error", "ERR_OUT_OF_RANGE", "The byte offset + length is out of range", runtime);
+  }
+  return Buffer.from(buffer, Number(start), Number(count));
 }

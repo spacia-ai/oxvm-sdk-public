@@ -44,11 +44,11 @@ function frozenEntry(name: string): boolean {
 /** Linux owns lookups. Rust publishes the frozen roots (ADR 0026); only metadata inside their
  * frozen entries survives a call, and installed code outside every root is refused. */
 export function createGuestModules(files: GuestModuleFiles, selected?: ModuleDependencyIdentity, loadNative?: NativeAddonLoader, pathInfo?: (path: string) => ModulePathInfo,
-  conditions: readonly string[] = [], build?: ModuleBuild): LocalModuleFiles & { readonly lookup: ModuleLookup } {
+  conditions: readonly string[] = [], build?: ModuleBuild, stripTypesOption?: boolean): LocalModuleFiles & { readonly lookup: ModuleLookup } {
   const dependencies = selected === undefined ? undefined : Object.freeze({ ...selected });
   const roots = dependencies !== undefined && "profile" in dependencies ? dependencies.roots : undefined;
   const node = dependencies === undefined || !("profile" in dependencies) || dependencies.runtime === "node";
-  const stripImageTypes = node && stripsTypes(build);
+  const stripTypesEnabled = node && stripsTypes(build) && stripTypesOption !== false;
   const paths = createNodePath(() => "/");
   const canonicalMetadata = new Map<string, ModulePathInfo>();
   const packageMetadata = new Map<string, Record<string, unknown>>();
@@ -296,10 +296,10 @@ export function createGuestModules(files: GuestModuleFiles, selected?: ModuleDep
       admit(path);
       const typed = typeScriptFile(path, kind, node);
       if (typed) {
-        if (!stripImageTypes || entry(path)?.root.kind !== "image" || paths.normalize(path) !== path || canonical(path) !== path) {
+        if (!stripTypesEnabled || paths.normalize(path) !== path) {
           throw lateFailureError("unavailable-builtin", "TypeScript type stripping is unavailable in browser-assisted processes", "TypeScript type stripping");
         }
-        if (path.split("/").includes("node_modules")) {
+        if (path.split("/").includes("node_modules") || canonical(path).split("/").includes("node_modules")) {
           throw Object.assign(new Error(`Stripping types is currently unsupported for files under node_modules, for "${path}"`),
             { code: "ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING" });
         }

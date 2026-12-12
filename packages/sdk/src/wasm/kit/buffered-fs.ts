@@ -1,4 +1,4 @@
-import type { FileDescriptor, LinuxFileBatchOp, LinuxFileStat, LinuxSyncFiles } from "../../js-process-types.js";
+import type { FileDescriptor, LinuxFileBatchOp, LinuxFileBatchStepResult, LinuxFileStat, LinuxSyncFiles } from "../../js-process-types.js";
 import { LinuxError } from "../../runtime/js-process/codec.js";
 import { MAX_FILE_BATCH_DATA_BYTES, MAX_FILE_BATCH_OPS } from "../../runtime/js-process/file-batch.js";
 import { FilePageCache, type DirtyExtent, type PageCacheStats } from "./page-cache.js";
@@ -55,7 +55,7 @@ export interface BufferedPosixFs {
 const O_ACCMODE = 0o3, O_RDONLY = 0, O_WRONLY = 0o1, O_RDWR = 0o2, O_CREAT = 0o100, O_TRUNC = 0o1000, O_APPEND = 0o2000;
 const PERMISSION_BITS = 0o7777;
 const MAX_IO_BYTES = 16 * 1024 * 1024;
-const EBADF = 9, EEXIST = 17;
+const EIO = 5, EBADF = 9, EEXIST = 17;
 const DEFAULT_MAX_STAT_ENTRIES = 2048;
 
 interface OpenHandle {
@@ -68,6 +68,12 @@ interface PendingWriteChunk {
   readonly path: string;
   readonly fd: FileDescriptor;
   readonly extent: DirtyExtent;
+}
+
+/** Bytes a batched `pwrite` step reports, bounded to the extent it was given. */
+function batchWritten(result: LinuxFileBatchStepResult | undefined, requested: number): number {
+  if (result?.kind !== "pwrite") return 0;
+  return Math.max(0, Math.min(requested, result.written));
 }
 
 /**
@@ -104,6 +110,43 @@ export function bufferedFs(files: BufferedFsHost, options: BufferedFsOptions): B
     if (files.pwrite !== undefined) return files.pwrite(fd, bytes, BigInt(position));
     files.seek(fd, BigInt(position), "start");
     return files.write(fd, bytes);
+  };
+
+  /** Writes `bytes[from..]` at `position + from`, retrying short writes; a zero-byte write fails with EIO. */
+  const pwriteFully = (fd: FileDescriptor, bytes: Uint8Array, position: number, from: number): void => {
+    let offset = from;
+    while (offset < bytes.byteLength) {
+      const wrote = pwriteHost(fd, bytes.subarray(offset), position + offset);
+      if (wrote <= 0) throw new LinuxError(EIO);
+      offset += wrote;
+    }
+  };
+
+  const syncHost = (syncMode: "data" | "metadata", fd: FileDescriptor): void => {
+    syncBarriers++;
+    if (syncMode === "data" && files.fdatasync !== undefined) files.fdatasync(fd);
+    else files.fsync(fd);
+  };
+
+  /**
+   * Marks the written prefix of each batched extent clean and returns the extents the host wrote only
+   * partly, so their unwritten suffix stays dirty until it is retried.
+   */
+  const settleBatchedWrites = (
+    chunks: readonly PendingWriteChunk[],
+    results: readonly LinuxFileBatchStepResult[],
+  ): Array<{ readonly chunk: PendingWriteChunk; readonly written: number }> => {
+    const short: Array<{ readonly chunk: PendingWriteChunk; readonly written: number }> = [];
+    const completed = Math.min(results.length, chunks.length);
+    for (let index = 0; index < completed; index++) {
+      const chunk = chunks[index];
+      if (chunk === undefined) continue;
+      const requested = chunk.extent.bytes.byteLength;
+      const written = batchWritten(results[index], requested);
+      cache.markRangeClean(chunk.path, chunk.extent.offset, written);
+      if (written < requested) short.push({ chunk, written });
+    }
+    return short;
   };
 
   const writableFdFor = (path: string): FileDescriptor | undefined => {
@@ -158,33 +201,28 @@ export function bufferedFs(files: BufferedFsHost, options: BufferedFsOptions): B
         if (ops.length === 0) break;
         batchCalls++;
         const reply = files.batch(ops);
-        const completedWrites = Math.min(reply.results.length, batchChunks.length);
-        for (let index = 0; index < completedWrites; index++) {
-          const done = batchChunks[index];
-          if (done !== undefined) cache.markRangeClean(done.path, done.extent.offset, done.extent.bytes.byteLength);
-        }
+        const short = settleBatchedWrites(batchChunks, reply.results);
         if (reply.error !== undefined) {
           throw new LinuxError(reply.error.errno);
         }
-        if (attachSync) break;
+        for (const { chunk, written } of short) {
+          pwriteFully(chunk.fd, chunk.extent.bytes, chunk.extent.offset, written);
+          cache.markRangeClean(chunk.path, chunk.extent.offset, chunk.extent.bytes.byteLength);
+        }
+        if (attachSync) {
+          // The batch's barrier ran before the retried suffixes reached the host.
+          if (short.length > 0) syncHost(syncMode, syncFd);
+          break;
+        }
       }
       return;
     }
 
     for (const item of chunks) {
-      let offset = 0;
-      while (offset < item.extent.bytes.byteLength) {
-        const wrote = pwriteHost(item.fd, item.extent.bytes.subarray(offset), item.extent.offset + offset);
-        if (wrote === 0) throw new LinuxError(5);
-        offset += wrote;
-      }
+      pwriteFully(item.fd, item.extent.bytes, item.extent.offset, 0);
       cache.markRangeClean(item.path, item.extent.offset, item.extent.bytes.byteLength);
     }
-    if (syncMode !== "none" && syncFd !== undefined) {
-      syncBarriers++;
-      if (syncMode === "data" && files.fdatasync !== undefined) files.fdatasync(syncFd);
-      else files.fsync(syncFd);
-    }
+    if (syncMode !== "none" && syncFd !== undefined) syncHost(syncMode, syncFd);
   };
 
   const cache = new FilePageCache({
@@ -293,11 +331,7 @@ export function bufferedFs(files: BufferedFsHost, options: BufferedFsOptions): B
           ops.push({ kind: "close", fd: item.fd });
           batchCalls++;
           const reply = files.batch(ops);
-          const completedWrites = Math.min(reply.results.length, extents.length);
-          for (let index = 0; index < completedWrites; index++) {
-            const done = extents[index];
-            if (done !== undefined) cache.markRangeClean(item.path, done.offset, done.bytes.byteLength);
-          }
+          const short = settleBatchedWrites(extents.map(extent => ({ path: item.path, fd: item.fd, extent })), reply.results);
           if (reply.error !== undefined) {
             if (reply.error.index < extents.length) {
               // Close still needs to happen or surface the write error cleanly.
@@ -307,6 +341,8 @@ export function bufferedFs(files: BufferedFsHost, options: BufferedFsOptions): B
             throw new LinuxError(reply.error.errno);
           }
           unregisterFd(item);
+          // The batch closed the descriptor after a short write; the still-dirty suffixes go through a fresh one.
+          if (short.length > 0) flushPathIfDirty(item.path);
           return;
         }
       }
@@ -349,7 +385,7 @@ export function bufferedFs(files: BufferedFsHost, options: BufferedFsOptions): B
     }
 
     const readable = (item.flags & O_ACCMODE) !== O_WRONLY;
-    const written = cache.writeRange(
+    const cached = cache.writeRange(
       item.path,
       position,
       source,
@@ -357,9 +393,18 @@ export function bufferedFs(files: BufferedFsHost, options: BufferedFsOptions): B
       boundedLen,
       readable ? (pageOffset, count) => preadHost(item.fd, count, pageOffset) : undefined,
     );
+    if (cached < boundedLen) {
+      // A write-only descriptor cannot load the existing bytes of a partly written page, so the rest
+      // of the write goes straight to the host after the path's dirty pages, whose cache is dropped.
+      flushPathIfDirty(item.path, item.fd);
+      cache.remove(item.path);
+      invalidateStat(item.path);
+      pwriteFully(item.fd, source.subarray(offset, offset + boundedLen), position, cached);
+      return boundedLen;
+    }
     const known = cache.knownSize(item.path);
     if (known !== undefined) patchStatSize(item.path, known);
-    return written;
+    return cached;
   };
 
   const lstat = (path: string): LinuxFileStat => {

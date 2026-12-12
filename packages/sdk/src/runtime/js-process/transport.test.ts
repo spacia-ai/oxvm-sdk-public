@@ -243,3 +243,26 @@ it("reports the end of its process by a trappable signal, counted like a request
     expect(() => { client.signaled(9); }).toThrow(VMError);
   } finally { client.dispose(); channel.port2.close(); }
 });
+
+it("accepts split signalPort replies/nudges and posts external attention notices directly", async () => {
+  const service = new MessageChannel(), signalChannel = new MessageChannel(), notices = new MessageChannel();
+  const buffer = new SharedArrayBuffer(SIGNAL_BUFFER_BYTES), words = new Int32Array(buffer);
+  const client = new LinuxClient(service.port1, new SharedArrayBuffer(JS_MAILBOX_BYTES), buffer, { signalPort: signalChannel.port1, attention: notices.port1 });
+  const events: string[] = [];
+  let noticed = 0;
+  notices.port2.onmessage = () => { noticed += 1; }; notices.port2.start();
+  service.port2.onmessage = (event: MessageEvent<unknown>) => {
+    const request = record(event.data, "request"), sequence = integer(request["sequence"], "sequence", 1);
+    // Simulate broker-ordered signal + relayed EINTR reply on signalPort.
+    pend(words, 2);
+    signalChannel.port2.postMessage({ version: JS_PROCESS_PROTOCOL_VERSION, type: "signal" });
+    signalChannel.port2.postMessage({ version: JS_PROCESS_PROTOCOL_VERSION, type: "reply", sequence, errno: 4, value: 0n, payload: new Uint8Array() });
+  }; service.port2.start();
+  try {
+    client.listenForSignals(arrivals => { events.push(`sig:${arrivals.map(a => a.signal).join(",")}`); });
+    const err = await client.call(operation(0, new Writer().u64(0).u64(1), () => undefined)).catch((e: unknown) => e);
+    events.push(err instanceof LinuxError ? `errno:${String(err.errno)}` : "unexpected");
+    expect(events).toEqual(["sig:2", "errno:4"]);
+    await vi.waitFor(() => expect(noticed).toBe(1));
+  } finally { client.dispose(); service.port2.close(); signalChannel.port2.close(); notices.port2.close(); }
+});

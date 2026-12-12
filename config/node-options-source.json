@@ -5,7 +5,7 @@
     {
       "path": "spec/acceleration/node-options.vectors.tsv",
       "copy": "packages/sdk/src/runtime/protocol/node-options.vectors.tsv",
-      "sha256": "1852f96b9e9ddbfb937d51a497926a86c26b5363fc0ac3854457dd0047e5a395"
+      "sha256": "4ab8c2b0ca02fb56cf58ff8a0a486b936f1c0fd55ada7c78ac3a1285c94f2176"
     }
   ]
 }

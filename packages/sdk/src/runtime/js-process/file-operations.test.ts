@@ -7,7 +7,7 @@ import { VMError } from "../errors.js";
 it("versions bounded multi-descriptor readiness and refuses mismatched replies", () => {
   const request = files.poll([{ fd: 3, events: 1 }, { fd: 4, events: 4 }]);
   const encoded = encodeJSRequest(decodeJSIdentity(1n, 1n), 1, request.number, request.payload);
-  expect(new DataView(encoded.buffer).getUint32(4, true)).toBe(5);
+  expect(new DataView(encoded.buffer).getUint32(4, true)).toBe(6);
   expect(() => files.poll([])).toThrow();
   expect(() => files.poll(Array.from({ length: 17 }, () => ({ fd: 3, events: 1 })))).toThrow();
   const bytes = new Uint8Array(16), view = new DataView(bytes.buffer);

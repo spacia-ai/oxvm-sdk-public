@@ -67,10 +67,8 @@ it("abort and duplicate close release exactly once and suppress queued data", as
   f.watchers.dispose();
 });
 
-it("lost sequences fail explicitly and unsupported recursive watching is not a no-op", async () => {
+it("lost sequences fail explicitly", async () => {
   const f = fixture();
-  expect(() => f.watchers.watch("/workspace", { recursive: true })).toThrow("fs.watch recursive");
-  expect(f.pending).toHaveLength(0);
   f.watchers.watch("/workspace");
   f.pending[0]?.resolve({ kind: "watch-events", events: [{ sequence: 2n, watch: 1, change: "change", mask: 2, cookie: 0, name: null }] });
   await vi.waitFor(() => expect(f.failures).toHaveLength(1));

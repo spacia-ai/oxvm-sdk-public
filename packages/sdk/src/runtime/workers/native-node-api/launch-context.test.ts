@@ -35,3 +35,11 @@ it("keeps the original preload bytes, runner and trailing arguments separate", (
   expect(nativeArguments(["/apk/lib/node.so", preload, "./runner.mjs", "/workspace", "--import=tail"]))
     .toEqual({ kind: "file", entry: "./runner.mjs", execArgv: [preload], args: ["/workspace", "--import=tail"] });
 });
+
+it("parses node --test runner flags and trailing file targets while keeping Bun refused", () => {
+  expect(nativeArguments(["node", "--test", "--test-reporter=tap", "--test-only", "a.test.js", "b.test.ts"]))
+    .toEqual({ kind: "test", execArgv: ["--test", "--test-reporter=tap", "--test-only"], args: ["a.test.js", "b.test.ts"] });
+  expect(nativeArguments(["node", "--test", "--test-name-pattern", "math", "--test-timeout=5000"]))
+    .toEqual({ kind: "test", execArgv: ["--test", "--test-name-pattern", "math", "--test-timeout=5000"], args: [] });
+  expect(() => nativeArguments(["bun", "--test"], "bun")).toThrow();
+});

@@ -8,8 +8,10 @@ export const NATIVE_TASK_CONTROL_VERSION = 4;
  * carries Rust's ordered dependency roots and admission basis (ADR 0026).
  * 18 carries the process-wide Android system CA lookup state.
  * 19 carries the engine's optional detached spawn version. 20 adds the optional timer service version.
- * 21 carries `hostMode` (`bridge` | `proxy`) and the broker-owned `signals` SharedArrayBuffer (or null for `bridge`). */
-export const NATIVE_PROCESS_BOOTSTRAP_VERSION = 21;
+ * 21 carries `hostMode` (`bridge` | `proxy`) and the broker-owned `signals` SharedArrayBuffer (or null for `bridge`).
+ * 22 splits native Linux IPC into direct `port` (requests + async replies), broker `signalPort` (signal nudges +
+ * signal-fenced replies), optional `attention` notice port, and optional pre-compiled `brotliModule` / `sqliteModule`. */
+export const NATIVE_PROCESS_BOOTSTRAP_VERSION = 22;
 
 export interface NativeThreadMetadata {
   readonly port: MessagePort;

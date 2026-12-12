@@ -47,6 +47,8 @@ import { createNodeVm, realmEvaluator } from "./node-vm.ts";
 import { createNodeWatchers } from "./node-watch.ts";
 import { createNodeZlib } from "./node-zlib-stream.ts";
 import { createNodeBrotli } from "./node-brotli.ts";
+import { createFastBrotli } from "./brotli-codec.ts";
+import { createFastZstd } from "./zstd-codec.ts";
 import { ProcessScheduler } from "./process-scheduler.js";
 import { createHttpServers } from "./node-http-server.ts";
 import { createHttpValidators } from "./node-http-validators.ts";
@@ -56,7 +58,9 @@ import { createNodeTls } from "./node-tls.ts";
 import { createHttpClients } from "./node-http-client.ts";
 import { createNodeReport } from "./node-report.js";
 import { createNodeV8 } from "./node-memory.ts";
-import { nodeSqlite } from "./node-sqlite.js";
+import { createNodeSqlite, nodeSqlite } from "./node-sqlite.js";
+import { sqliteFileHostFromLinux } from "./sqlite-vfs.ts";
+import type { LinuxSyncFiles } from "../../../js-process-types.js";
 import { createNodeWasi } from "./node-wasi.ts";
 import type { WasiHost } from "../../../wasm/kit/wasi/host.js";
 import { clearRefusedNodeApi, refusedNodeApi, unavailableNodeApi } from "./node-capability.ts";
@@ -88,6 +92,7 @@ import { installNodeFetch } from "./node-fetch.js";
 import { installNodeBodies } from "./node-web-bodies.js";
 import { installNodeHeaders } from "./node-web-headers.js";
 import { installGeneratedFunctions } from "./generated-functions.js";
+import { installWebAssemblyActivity } from "./webassembly-activity.js";
 import { Console, context as consoleContext, createNodeConsole, createTask } from "./node-console.ts";
 import { createProcessTimers } from "./process-timers.js";
 import { installGuestDate } from "./guest-date.js";
@@ -114,6 +119,9 @@ import { probeAddon } from "./trial-load.js";
 import { installProxyRegistry } from "../../proxy-brand.js";
 import { createLazyBuiltins, type BuiltinEntry } from "./lazy-builtins.ts";
 import { BUN_BUILTIN_EXPORTS, NODE_BUILTIN_EXPORTS } from "./builtin-exports.generated.ts";
+import { createNodeTest } from "./node-test.ts";
+import { nodeTestReporters } from "./node-test-reporters.ts";
+import { runTestCli, runTestFilesStream, type ChildTestResult, type TestFileDiscoveryFs } from "./node-test-runner.ts";
 
 export interface LocalProcessStart {
   /** `probe`: an ADR 0026 trial load, which requires one add-on and runs no application code. */
@@ -149,6 +157,9 @@ export interface ProcessRuntime {
   readonly transforms?: ModuleTransforms;
   readonly systemSource: string;
   readonly httpParser: WebAssembly.Module;
+  readonly brotli?: WebAssembly.Module;
+  readonly sqlite?: { readonly module: WebAssembly.Module; readonly files: LinuxSyncFiles };
+  readonly zstd?: WebAssembly.Module;
   readonly metadata: {
     readonly nodeVersion: string;
     readonly target?: "android-arm64";
@@ -178,8 +189,9 @@ function withoutPrototype<T extends object>(value: T): T { Object.setPrototypeOf
 
 export async function runLocalProcess(start: LocalProcessStart, io: ProcessRuntimeIO, runtime: ProcessRuntime): Promise<void> {
   const { compiler, systemSource, httpParser } = runtime;
-  const entry = start.entry.kind === "eval" ? (start.entry.filename ?? "[worker eval]") : start.entry.path;
+  const entry = start.entry.kind === "eval" ? (start.entry.filename ?? "[worker eval]") : start.entry.kind === "test" ? "[test]" : start.entry.path;
   const isCliEval = start.entry.kind === "eval" && start.entry.filename === "[eval]";
+  const isCliTest = start.entry.kind === "test";
   const executionOptions = validateNodeEnvironment(start.env, entry, start.execArgv, runtime.socketRuntime?.runtime ?? "node");
   if ((start.env["EXPERIMENTAL_DEBUG_MEMORY_USAGE"] ?? "") !== "") unavailableNodeApi("Next memory debugging");
   const context = createAsyncContext();
@@ -189,10 +201,11 @@ export async function runLocalProcess(start: LocalProcessStart, io: ProcessRunti
   const directory = createProcessDirectory(operation => io.callSync(operation), start.cwd, runtime.metadata.isMainThread ?? true);
   const dependencyWrites = keepingDependencyWrites();
   const inspectArgument = (value: unknown, options: { readonly depth: -1 }): string => nodeUtil.inspect(value, options);
-  const files = createSyncFiles(dependencyWrites.sync(operation => io.callSync(operation)), directory.cwd, io.openModes, inspectArgument);
-  const asynchronous = createAsyncFiles(dependencyWrites.asynchronous(operation => io.call(operation)), directory.cwd, context, () => io.retain(), callback => scheduler.enqueue(callback), { ...(io.openModes === undefined ? {} : { openModes: io.openModes }), inspect: inspectArgument });
+  const compoundFiles = io.compoundFiles === undefined ? undefined : dependencyWrites.compound(io.compoundFiles);
+  const files = createSyncFiles(dependencyWrites.sync(operation => io.callSync(operation)), directory.cwd, io.openModes, inspectArgument, compoundFiles);
+  const asynchronous = createAsyncFiles(dependencyWrites.asynchronous(operation => io.call(operation)), directory.cwd, context, () => io.retain(), callback => scheduler.enqueue(callback), { ...(io.openModes === undefined ? {} : { openModes: io.openModes }), inspect: inspectArgument, ...(compoundFiles === undefined ? {} : { compound: compoundFiles }) });
   const addons = runtime.loadNative === undefined ? undefined : refusingAddonLoader(runtime.loadNative);
-  const admitted = refusingModules(createGuestModules(files, start.dependencies, addons === undefined ? undefined : (...input) => addons.load(...input), runtime.modulePathInfo, executionOptions.conditions, runtime.metadata)), modules = admitted.modules;
+  const admitted = refusingModules(createGuestModules(files, start.dependencies, addons === undefined ? undefined : (...input) => addons.load(...input), runtime.modulePathInfo, executionOptions.conditions, runtime.metadata, executionOptions.stripTypes)), modules = admitted.modules;
   const input = createInputStream(context);
   io.setInput(bytes => input.receive(bytes).catch((error: unknown) => { io.applicationException(error); }));
   const children = createNativeChildren(io, context, start.env, scheduler);
@@ -222,7 +235,7 @@ export async function runLocalProcess(start: LocalProcessStart, io: ProcessRunti
     ...(addons === undefined ? {} : { dlopen: createProcessDlopen((...args) => addons.load(...args)) }),
     platform: system.platform, arch: system.arch,
     kill: createProcessKill(io.signalProcess?.bind(io)),
-    argv: isCliEval ? [execPath, ...start.args] : [execPath, start.argvEntry ?? entry, ...start.args],
+    argv: isCliEval || isCliTest ? [execPath, ...start.args] : [execPath, start.argvEntry ?? entry, ...start.args],
     ...(runtime.loadNative === undefined ? {} : { report: createNodeReport(files, runtime.metadata.nodeVersion, system) }),
     execArgv, argv0: runtime.metadata.argv0,
     // Node's own component versions; what the image recorded about its runtime wins. Bun reports only its own.
@@ -311,9 +324,17 @@ export async function runLocalProcess(start: LocalProcessStart, io: ProcessRunti
       { Console: class BoundConsole extends Console { constructor(options: unknown) { super(options, nodeUtil.format); } }, context: consoleContext, createTask });
     const buffer = createNodeBuffer(globalThis, Buffer, runtime.socketRuntime?.runtime ?? "node");
     const nodePath = createNodePath(directory.cwd, (value, options) => nodeUtil.inspect(value, options));
-    const util = createNodeUtil(process, line => { stderr.write(`${line}\n`); }, runtime.exactPromiseQueries === true);
+    const abortListenerRef: { add: ((signal: unknown, listener: unknown) => Disposable) | undefined } = { add: undefined };
+    const util = createNodeUtil(process, line => { stderr.write(`${line}\n`); }, runtime.exactPromiseQueries === true, (signal, listener) => {
+      if (abortListenerRef.add !== undefined) return abortListenerRef.add(signal, listener);
+      if (!(signal instanceof AbortSignal) || typeof listener !== "function") throw new TypeError("Invalid abort listener arguments");
+      const onAbort = (): void => { Reflect.apply(listener, signal, []); };
+      signal.addEventListener("abort", onAbort, { once: true });
+      return { [Symbol.dispose]: () => { signal.removeEventListener("abort", onAbort); } };
+    });
     const asyncHooks = createNodeAsyncHooks(context, util);
     const events = createNodeEvents(EventEmitter, asyncHooks, scheduler.nextTick);
+    abortListenerRef.add = (signal, listener) => events.module.addAbortListener(signal, listener);
     restore.push(events.restore);
     // Before the guard below, which reports a real export this process object lacks. The loader exists after it.
     let builtinModule: (id: string) => unknown = () => undefined;
@@ -332,6 +353,7 @@ export async function runLocalProcess(start: LocalProcessStart, io: ProcessRunti
     });
     const getDns = memo(() => {
       const dns = createNodeDns(children, context, stderr, callback => scheduler.enqueue(callback), {
+        nextTick: callback => { scheduler.nextTick(callback); },
         retain: () => io.retain(),
         ...(runtime.dnsSockets === undefined ? {} : { transport: createDnsTransport(runtime.dnsSockets, linuxText) }),
         // Lookups are answered in the process, from the hosts file and the VM's resolver: compared with the guest's
@@ -382,7 +404,16 @@ export async function runLocalProcess(start: LocalProcessStart, io: ProcessRunti
       const { tls, tlsServers } = getTlsBundle(), http = getHttp(), httpsServers = createHttpsServers(tlsServers, http);
       return { ...createHttpClients({ createConnection: tls.connect }, httpParser, context, scheduler.nextTick, () => io.retain(), "https:", http.Agent), Server: httpsServers.Server, createServer: httpsServers.createServer };
     });
-    const getZlib = memo(() => ({ ...createNodeZlib(context, scheduler), ...createNodeBrotli(children, context, () => io.retain(), scheduler) }));
+    const getZlib = memo(() => {
+      const guestBrotli = createNodeBrotli(children, context, () => io.retain(), scheduler);
+      const brotli = runtime.brotli === undefined
+        ? guestBrotli
+        : createFastBrotli(runtime.brotli, context, scheduler, () => io.retain(), guestBrotli);
+      const zstd = runtime.zstd === undefined
+        ? {}
+        : createFastZstd(runtime.zstd, context, scheduler, () => io.retain());
+      return { ...createNodeZlib(context, scheduler), ...brotli, ...zstd };
+    });
     const getFsBundle = memo(() => {
       const fsConstants = getFsConstants();
       const filesMore = createNodeFilesMore(asynchronous.promises);
@@ -447,6 +478,7 @@ export async function runLocalProcess(start: LocalProcessStart, io: ProcessRunti
     const realExports = (runtime.socketRuntime?.runtime ?? "node") === "bun" ? BUN_BUILTIN_EXPORTS : NODE_BUILTIN_EXPORTS;
     const dgramSockets = runtime.dgramSockets;
     const wasiHost = runtime.wasiHost;
+    const sqliteConfig = runtime.sqlite;
     const builtinEntries: Record<string, BuiltinEntry> = {
       fs: lazy(() => getFsBundle().fileModule), "fs/promises": lazy(() => getFsBundle().filePromises),
       tls: lazy(() => getTlsBundle().tls), https: lazy(getHttps),
@@ -485,11 +517,85 @@ export async function runLocalProcess(start: LocalProcessStart, io: ProcessRunti
       _http_server: lazy(() => getLegacyHttp()._http_server),
       zlib: lazy(getZlib),
       querystring: eager(nodeQuerystring), url: lazy(() => createNodeUrl(directory.cwd)), util: eager(util), crypto: lazy(getCrypto),
-      v8: lazy(() => createNodeV8({ promises: context.resources, heapLimit: () => getOs().totalmem() })), sqlite: eager(nodeSqlite),
+      v8: lazy(() => createNodeV8({ promises: context.resources, heapLimit: () => getOs().totalmem() })),
+      sqlite: sqliteConfig !== undefined
+        ? lazy(() => createNodeSqlite({ module: sqliteConfig.module, host: sqliteFileHostFromLinux(sqliteConfig.files, directory.cwd) }))
+        : eager(nodeSqlite),
+      test: lazy(() => {
+        const parsePatterns = (raw: string | undefined): readonly RegExp[] | undefined => {
+          if (raw === undefined || raw === "") return undefined;
+          try {
+            const parsed: unknown = JSON.parse(raw);
+            return Array.isArray(parsed) ? parsed.filter((v): v is string => typeof v === "string").map(p => new RegExp(p, "u")) : undefined;
+          } catch { return undefined; }
+        };
+        return createNodeTest({
+          writeStdout: text => { stdout.write(text); },
+          setExitCode: code => { process.exitCode = code; },
+          retain: () => io.retain(),
+          schedule: callback => { scheduler.enqueue(callback); },
+          filePath: () => start.entry.kind === "file" ? start.entry.path : undefined,
+          defaultReporter: () => start.env["OXVM_NODE_TEST_REPORTER"] ?? executionOptions.testReporter,
+          defaultConfig: () => {
+            const namePatterns = parsePatterns(start.env["OXVM_NODE_TEST_NAME_PATTERNS"]) ?? (executionOptions.testNamePatterns.length > 0 ? executionOptions.testNamePatterns.map(p => new RegExp(p, "u")) : undefined);
+            const skipPatterns = parsePatterns(start.env["OXVM_NODE_TEST_SKIP_PATTERNS"]) ?? (executionOptions.testSkipPatterns.length > 0 ? executionOptions.testSkipPatterns.map(p => new RegExp(p, "u")) : undefined);
+            const envTimeout = start.env["OXVM_NODE_TEST_TIMEOUT"] !== undefined ? Number(start.env["OXVM_NODE_TEST_TIMEOUT"]) : undefined;
+            return {
+              only: start.env["OXVM_NODE_TEST_ONLY"] === "1" || executionOptions.testOnly,
+              ...(namePatterns !== undefined ? { testNamePatterns: namePatterns } : {}),
+              ...(skipPatterns !== undefined ? { testSkipPatterns: skipPatterns } : {}),
+              ...(envTimeout !== undefined && Number.isFinite(envTimeout) ? { timeout: envTimeout } : executionOptions.testTimeout !== undefined ? { timeout: executionOptions.testTimeout } : {}),
+            };
+          },
+          runFiles: (testFiles, opts) => runTestFilesStream(testFiles, opts, {
+            cwd: directory.cwd,
+            fs: testDiscoveryFs(),
+            runFile: runChildTestFile,
+            env: process.env,
+          }),
+        });
+      }),
+      "test/reporters": eager(nodeTestReporters),
       ...(wasiHost === undefined ? {} : { wasi: lazy(() => createNodeWasi({ host: wasiHost, exit: code => process.exit(code) })) }),
       ...(runtime.tty === undefined ? {} : { tty: eager(runtime.tty) }),
       ...(runtime.nextCompiler === undefined ? {} : { [NEXT_COMPILER_BUILTIN]: eager(runtime.nextCompiler) }),
     };
+    const testDiscoveryFs = (): TestFileDiscoveryFs => ({
+      readdirSync: (dir: string) => {
+        const result: unknown = files.readdirSync(dir);
+        return Array.isArray(result) ? result.filter((item): item is string => typeof item === "string") : [];
+      },
+      statSync: (target: string) => {
+        try {
+          const info: unknown = files.statSync(target);
+          if (typeof info === "object" && info !== null) {
+            const isFile: unknown = Reflect.get(info, "isFile");
+            const isDirectory: unknown = Reflect.get(info, "isDirectory");
+            if (typeof isFile === "function" && typeof isDirectory === "function") {
+              return {
+                isFile: () => Reflect.apply(isFile, info, []) === true,
+                isDirectory: () => Reflect.apply(isDirectory, info, []) === true,
+              };
+            }
+          }
+          return undefined;
+        } catch { return undefined; }
+      },
+    });
+    const runChildTestFile = (file: string, extraArgs: readonly string[], env: Readonly<Record<string, string | undefined>>): Promise<ChildTestResult> => new Promise(resolve => {
+      const started = performance.now();
+      const child = children.spawn(execPath, [...extraArgs, file], { cwd: directory.cwd(), env, stdio: "pipe" });
+      let out = "";
+      let err = "";
+      child.stdout?.on("data", (chunk: unknown) => { out += typeof chunk === "string" ? chunk : chunk instanceof Uint8Array ? new TextDecoder().decode(chunk) : ""; });
+      child.stderr?.on("data", (chunk: unknown) => { err += typeof chunk === "string" ? chunk : chunk instanceof Uint8Array ? new TextDecoder().decode(chunk) : ""; });
+      child.on("close", (code: unknown) => {
+        resolve({ exitCode: typeof code === "number" ? code : 1, stdout: out, stderr: err, durationMs: performance.now() - started });
+      });
+      child.on("error", (error: unknown) => {
+        resolve({ exitCode: 1, stdout: out, stderr: `${err}${error instanceof Error ? error.message : ""}`, durationMs: performance.now() - started });
+      });
+    });
     const lazyBuiltins = createLazyBuiltins(builtinEntries, realExports);
     const builtins = lazyBuiltins.builtins;
     touched = lazyBuiltins.touched;
@@ -534,6 +640,9 @@ export async function runLocalProcess(start: LocalProcessStart, io: ProcessRunti
     restore.push(webSocket.install(globalThis));
     restore.push(installNodeFetch(globalThis, { http: (options, callback) => getHttp().request(options, callback), https: (options, callback) => getHttps().request(options, callback),
       decoders: { gzip: () => getZlib().createGunzip(), deflate: () => getZlib().createInflate(), br: () => getZlib().createBrotliDecompress() } }));
+    restore.push(installWebAssemblyActivity(globalThis, () => io.retain(), release => {
+      try { scheduler.nativeImmediate(release); } catch { release(); }
+    }));
     io.ready(input.readRequested, input.closed);
     // Older guest dialects retain local-script execution without this image
     // asset. Installed tasks require the version-matched compiler handoff.
@@ -548,7 +657,22 @@ export async function runLocalProcess(start: LocalProcessStart, io: ProcessRunti
       } else {
         const job = runNodeEntry(source, executionOptions, loader, modules, scheduler, install, result => {
           stdout.write(`${util.inspect(result, { colors: Reflect.get(stdout, "isTTY") === true })}\n`);
-        });
+        }, patterns => runTestCli(patterns, {
+          only: executionOptions.testOnly,
+          testNamePatterns: executionOptions.testNamePatterns,
+          testSkipPatterns: executionOptions.testSkipPatterns,
+          ...(executionOptions.testReporter !== undefined ? { reporter: executionOptions.testReporter } : {}),
+          ...(executionOptions.testConcurrency !== undefined ? { concurrency: executionOptions.testConcurrency } : {}),
+          ...(executionOptions.testTimeout !== undefined ? { timeout: executionOptions.testTimeout } : {}),
+        }, {
+          cwd: directory.cwd,
+          fs: testDiscoveryFs(),
+          runFile: runChildTestFile,
+          writeStdout: text => { stdout.write(text); },
+          writeStderr: text => { stderr.write(text); },
+          setExitCode: code => { process.exitCode = code; },
+          env: process.env,
+        }));
         if (job !== undefined) await job;
       }
     } catch (error) { if (!scheduler.handleException(error)) throw error; }

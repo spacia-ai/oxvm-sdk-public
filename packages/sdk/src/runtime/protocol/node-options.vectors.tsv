@@ -118,3 +118,19 @@ option	node	!refused	--import=data:text/javascript,%2580 main.mjs
 option	node	!refused	--import=data:text/javascript,%2500 main.mjs
 option	node-options	!refused	--import=data:text/javascript,1
 option	bun	!refused	--import=data:text/javascript,1 main.mjs
+# TypeScript strip-types toggle (Node 24 default on, Bun refused, --experimental-transform-types refused).
+option	node	1	--experimental-strip-types main.ts
+option	node	1	--no-experimental-strip-types main.js
+option	node-options	1	--experimental-strip-types
+option	node-options	1	--no-experimental-strip-types
+option	node	!refused	--experimental-transform-types main.ts
+option	bun	!refused	--experimental-strip-types main.ts
+# Built-in test runner CLI flags (command-line only, Bun refused).
+option	node	1	--test
+option	node	2	--test --test-only
+option	node	3	--test --test-reporter=tap --test-concurrency=2
+option	node	5	--test --test-name-pattern foo --test-timeout 5000 a.test.js
+option	node	!refused	--test-concurrency=0
+option	node	!refused	--test-timeout=abc
+option	node-options	!refused	--test
+option	bun	!refused	--test

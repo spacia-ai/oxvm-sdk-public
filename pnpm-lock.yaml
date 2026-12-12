@@ -141,12 +141,21 @@ importers:
       '@pkgjs/parseargs':
         specifier: 0.11.0
         version: 0.11.0
+      '@sqlite.org/sqlite-wasm':
+        specifier: 3.55.0-build1
+        version: 3.55.0-build1
       '@swc/wasm-web':
         specifier: 1.16.18
         version: 1.16.18
+      '@tootallnate/zstd-wasm':
+        specifier: 0.1.0
+        version: 0.1.0
       assert:
         specifier: 2.1.0
         version: 2.1.0(patch_hash=d959e522b249ce98327ec2900bc237c988e8dacedef3de8af1cc629004f095c2)
+      brotli-wasm:
+        specifier: 3.0.1
+        version: 3.0.1
       buffer:
         specifier: 6.0.3
         version: 6.0.3(patch_hash=e4a7353312a853b4d2d00dd2631f32f8c09428d75b5de3101834247ec5ebeebb)
@@ -600,8 +609,15 @@ packages:
   '@rolldown/pluginutils@1.0.1':
     resolution: {integrity: sha512-2j9bGt5Jh8hj+vPtgzPtl72j0yRxHAyumoo6TNfAjsLB04UtpSvPbPcDcBMxz7n+9CYB0c1GxQFxYRg2jimqGw==}
 
+  '@sqlite.org/sqlite-wasm@3.55.0-build1':
+    resolution: {integrity: sha512-2ajHNbyUy2uYQRSRJzHOV/AofeV2Cf0EuXg/3oCvlvJa7QXurx2BEn5YiDsCpnUcilXbtc178Tf5um1ZpYZ5BA==}
+    engines: {node: '>=22'}
+
   '@swc/wasm-web@1.16.18':
     resolution: {integrity: sha512-oi8tvn0Pt3r0KTKxQZ3OCcJuh11yeCBxCBW6TeMbQtwihzqxm+rzyv7bxTgPa/Hq2ErhPHckrlKEMFTpLwHYUQ==}
+
+  '@tootallnate/zstd-wasm@0.1.0':
+    resolution: {integrity: sha512-cIJiBKLTWjIONc2KDlQg9YjBxg99eXLmseWZumZibDb+TAZxWH4btuu4mK4XpNlCAXlkuZsQjebYfIypriDgLw==}
 
   '@types/babel__generator@7.27.0':
     resolution: {integrity: sha512-ufFd2Xi92OAVPYsy+P4n7/U7e68fex0+Ee8gSG9KX7eo084CWiQ4sdxktvdl0bOPupXtVJPY19zk6EwWqUQ8lg==}
@@ -744,6 +760,10 @@ packages:
   brace-expansion@5.0.12:
     resolution: {integrity: sha512-YovQ3rzhaLMIrDjNDMkNS01tea93qhEhG5xy8f6+R0l+dw3Ki+5sCoIoI942iuLZTHWogWktgwVDhU09iNEimQ==}
     engines: {node: 20 || >=22}
+
+  brotli-wasm@3.0.1:
+    resolution: {integrity: sha512-U3K72/JAi3jITpdhZBqzSUq+DUY697tLxOuFXB+FpAE/Ug+5C3VZrv4uA674EUZHxNAuQ9wETXNqQkxZD6oL4A==}
+    engines: {node: '>=v18.0.0'}
 
   buffer@6.0.3:
     resolution: {integrity: sha512-FTiCpNxtwiZZHEZbcbTIcZjERVICn9yq/pDFkTl95/AxzD1naBctN7YO68riM/gLSDY7sdrMby8hofADYuuqOA==}
@@ -1711,7 +1731,11 @@ snapshots:
 
   '@rolldown/pluginutils@1.0.1': {}
 
+  '@sqlite.org/sqlite-wasm@3.55.0-build1': {}
+
   '@swc/wasm-web@1.16.18': {}
+
+  '@tootallnate/zstd-wasm@0.1.0': {}
 
   '@types/babel__generator@7.27.0':
     dependencies:
@@ -1882,6 +1906,8 @@ snapshots:
   brace-expansion@5.0.12:
     dependencies:
       balanced-match: 4.0.4
+
+  brotli-wasm@3.0.1: {}
 
   buffer@6.0.3(patch_hash=e4a7353312a853b4d2d00dd2631f32f8c09428d75b5de3101834247ec5ebeebb):
     dependencies:

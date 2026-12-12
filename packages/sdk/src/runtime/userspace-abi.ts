@@ -26,7 +26,9 @@ export { decodeUserspaceSpawnResult, type UserspaceSpawnResult } from "./userspa
 /** API 159 adds decoupled per-module durable OPFS volumes (SL-007: OXVM/OXVB, OXDR v2) and O(dirty) workspace deltas (SL-008). */
 /** API 160 introduces Engine Release Schema 7 single-ISA Userspace modules (SL-009) and lazy RoRootfsIndex mount (SL-008). */
 /** API 161 adds OXCR 26 (`NativeHostMode` proxy-backed `NoAddons` native Node, host signals, and proxy `worker_threads`). */
-export const USERSPACE_API_VERSION = 161;
+/** API 162 bumps OXJR to version 6, adds bounded compound file operations (OXJR 65560..=65563), OXJT 26, and `oxidevm_userspace_js_submit_immediate`. */
+/** API 163 adds `HostNativeEntry::Test` (`sourceTag = 3`) for fast-path `node --test` CLI launches. */
+export const USERSPACE_API_VERSION = 163;
 /** Default encoder version, including every x86 trace. */
 export const USERSPACE_SYSCALL_TRACE_VERSION = 53;
 /** An OXLT record with an Android runtime-probe wait needs this version. */

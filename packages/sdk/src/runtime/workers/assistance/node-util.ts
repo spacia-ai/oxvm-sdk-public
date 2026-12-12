@@ -30,7 +30,7 @@ import { createStyleText } from "./node-util-style.js";
 import { invalidArgType } from "./node-arg-type.ts";
 import { parseDotenv } from "./node-dotenv.ts";
 import type { NodeProcess } from "./node-process.ts";
-import { unavailableNodeApi } from "./node-capability.js";
+import { createUtilAborted, type AbortListenerRegistrar } from "./node-util-aborted.ts";
 import { createSystemErrors } from "./node-util-system.ts";
 import { MIMEParams, MIMEType } from "./node-util-mime.ts";
 import { diff } from "./node-util-diff.ts";
@@ -135,7 +135,7 @@ function debugSelected(env: Readonly<Record<string, string | undefined>>, sectio
 }
 
 export function createNodeUtil(process: Pick<NodeProcess, "noDeprecation" | "emitWarning"> & { readonly env?: Readonly<Record<string, string | undefined>>; readonly pid?: number; readonly stdout?: unknown },
-  writeDebug: (line: string) => void = () => undefined, exactPromiseQueries = false) {
+  writeDebug: (line: string) => void = () => undefined, exactPromiseQueries = false, addAbortListener?: AbortListenerRegistrar) {
   const codes = new Set<string>();
   function debuglog(section: unknown, callback?: unknown) {
     if (typeof section !== "string") throw Object.assign(new TypeError("The \"section\" argument must be of type string"), { code: "ERR_INVALID_ARG_TYPE" });
@@ -203,7 +203,7 @@ export function createNodeUtil(process: Pick<NodeProcess, "noDeprecation" | "emi
     return deprecated;
   }
   return { ...nodeUtil, types: exactPromiseQueries ? exactPromiseUtilTypes : nodeUtilTypes, deprecate, debuglog, debug: debuglog, callbackify,
-    aborted: () => unavailableNodeApi("util.aborted"),
+    aborted: createUtilAborted(addAbortListener),
     ...createSystemErrors(), MIMEType, MIMEParams, diff, getCallSites, convertProcessSignalToExitCode, transferableAbortController, transferableAbortSignal, setTraceSigInt,
     _extend: deprecate(extend, "The `util._extend` API is deprecated. Please use Object.assign() instead.", "DEP0060"),
     isArray: deprecate(Array.isArray, "The `util.isArray` API is deprecated. Please use `Array.isArray()` instead.", "DEP0044"),

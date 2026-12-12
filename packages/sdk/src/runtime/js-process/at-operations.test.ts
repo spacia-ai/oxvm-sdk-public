@@ -236,6 +236,6 @@ describe("the relay's operation ceiling", () => {
     const numbers = [at.utimensAt(fd, "", "now", "omit").number, at.poll([{ fd, events: 1 }], 0).number];
     expect(numbers).toEqual([65551, 65552]);
     expect(JS_FILE_MAX_OPERATION).toBe(65556);
-    expect(JS_MAX_OPERATION).toBe(65559);
+    expect(JS_MAX_OPERATION).toBe(65563);
   });
 });

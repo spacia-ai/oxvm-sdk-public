@@ -17,7 +17,7 @@ import { createNativeError, NativeErrorCodeFailure, NapiFailure, requiresClearEx
 import { allPropertyNames } from "./property-names.js";
 import { nativeObjectWithProperties, nativeSetPrototype } from "./experimental.js";
 import { nativeSetOneOperation } from "./versions.js";
-import { createNativeDataView, createNativeTypedArray, detachNativeArrayBuffer, nativeArrayBuffer, nativeDataView, nativeSetTwoOperation } from "./arraybuffers.js";
+import { createNativeBufferFromArrayBuffer, createNativeDataView, createNativeTypedArray, detachNativeArrayBuffer, nativeArrayBuffer, nativeDataView, nativeSetThreeOperation, nativeSetTwoOperation } from "./arraybuffers.js";
 import { nativeIsProxy } from "../../proxy-brand.js";
 
 const Number = globalThis.Number, BigInt = globalThis.BigInt, Uint8Array = globalThis.Uint8Array, DataView = globalThis.DataView;
@@ -174,9 +174,10 @@ export class NativeValues {
     this.#async?.dispose(); this.#references.dispose(); applyCollection(clearCollection, this.#deferred, []); this.#handles.dispose(); applyCollection(clearCollection, this.#environments, []); applyCollection(clearCollection, this.#escaped, []);
   }
   dispatch(operation: string, args: readonly bigint[], bytes: Uint8Array): NativeResult {
-    if (this.#runtime === "bun" && (nativeSetOneOperation(operation) || nativeSetTwoOperation(operation))) throw new VMError("FEATURE_NOT_AVAILABLE", `${operation} has no pinned Bun behavior`, { lateFailure: "unsupported-node-api", subject: operation });
+    if (this.#runtime === "bun" && (nativeSetOneOperation(operation) || nativeSetTwoOperation(operation) || nativeSetThreeOperation(operation))) throw new VMError("FEATURE_NOT_AVAILABLE", `${operation} has no pinned Bun behavior`, { lateFailure: "unsupported-node-api", subject: operation });
     // A host of an earlier set forwards these names only to have them refused (its unserved list).
     if (this.#operationSet < 2 && nativeSetTwoOperation(operation)) throw new VMError("FEATURE_NOT_AVAILABLE", `Unsupported Node-API operation: ${operation}`, { lateFailure: "unsupported-node-api", subject: operation });
+    if (this.#operationSet < 3 && nativeSetThreeOperation(operation)) throw new VMError("FEATURE_NOT_AVAILABLE", `Unsupported Node-API operation: ${operation}`, { lateFailure: "unsupported-node-api", subject: operation });
     const ok = (...values: bigint[]): NativeResult => ({ status: 0, args: values.length === 0 ? [0n] : values, bytes: empty });
     const result = (value: unknown): NativeResult => ok(this.add(value));
     const at = (index: number): unknown => { const handle = args[index]; if (handle === undefined) protocol("Missing Node-API argument"); return this.get(handle); };
@@ -490,6 +491,7 @@ export class NativeValues {
         case "napi_detach_arraybuffer": shape(1); detachNativeArrayBuffer(at(0)); return ok();
         case "napi_create_typedarray": shape(4); return result(createNativeTypedArray(args[0], args[1], at(2), args[3], this.#runtime));
         case "napi_create_dataview": shape(3); return result(createNativeDataView(args[0], at(1), args[2], this.#runtime));
+        case "node_api_create_buffer_from_arraybuffer": shape(3); return result(createNativeBufferFromArrayBuffer(at(0), args[1], args[2], this.#runtime));
         case "napi_get_value_bool": shape(1); if (typeof at(0) !== "boolean") throw new NapiFailure(7); return ok(at(0) === true ? 1n : 0n);
         case "napi_create_promise": {
           shape(0); if (nativeMapSize(this.#deferred) >= NATIVE_ASYNC_LIMIT || this.#nextDeferred === 0xffff_ffff) protocol("Native promise limit"); const id = this.#prefix | BigInt(++this.#nextDeferred);

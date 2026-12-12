@@ -93,7 +93,7 @@ describe("Node 24 strip-only loading from immutable image roots", () => {
     }));
   });
 
-  it("retains typed limitations for unqualified builds, mutable code, aliases and Bun", () => {
+  it("strips workspace TypeScript and symlinks outside node_modules while retaining limitations for unqualified builds, disabled strip-types, node_modules, and Bun", () => {
     const failure = (files: ReturnType<typeof fixture>, path = "/opt/tool/index.ts") => {
       try { files.read(path); } catch (error) { return lateFailureOf(error); }
       throw new Error("Unexpected TypeScript admission");
@@ -102,7 +102,53 @@ describe("Node 24 strip-only loading from immutable image roots", () => {
     for (const files of [fixture("22.0.0"), fixture(undefined, false), fixture(undefined, "true"), fixture(undefined, true, "transform")]) {
       expect(failure(files)).toEqual(unavailable);
     }
-    for (const path of ["/workspace/live.ts", "/opt/tool/link.ts", "/workspace/node_modules/pkg/test.ts"]) expect(failure(fixture(), path)).toEqual(unavailable);
+    expect(fixture().read("/workspace/live.ts")).toEqual({
+      format: "module",
+      source: " ".repeat(25) + "\nexport function read(value   )    { return value; }\n",
+    });
+    expect(fixture().read("/opt/tool/link.ts")).toEqual({
+      format: "module",
+      source: " ".repeat(25) + "\nexport function read(value   )    { return value; }\n",
+    });
+    expect(() => fixture().read("/workspace/node_modules/pkg/test.ts")).toThrow(expect.objectContaining({
+      code: "ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING",
+    }));
     expect(failure(fixture(undefined, true, "strip", "bun"))).toEqual({ ...unavailable, detail: "TypeScript transpilation" });
+  });
+
+  it("respects explicit --no-experimental-strip-types override and strips shebang workspace scripts", async () => {
+    const localSources = new Map([
+      ["/workspace/cli.ts", "#!/usr/bin/env node\nexport const answer: number = 42;\n"],
+      ["/workspace/enum.ts", "export enum Color { Red = 1 }\n"],
+    ]);
+    const files = {
+      realpathSync: (path: string) => {
+        if (!localSources.has(path)) throw Object.assign(new Error("missing"), { code: "ENOENT" });
+        return path;
+      },
+      readFileSync: (path: string) => {
+        const value = localSources.get(path);
+        if (value === undefined) throw Object.assign(new Error("missing"), { code: "ENOENT" });
+        return value;
+      },
+      statSync: (path: string) => localSources.has(path) ? { isFile: () => true, isDirectory: () => false } : undefined,
+    };
+    const identity = { generation: 1n, profile: "node24-bun1-v1", runtime: "node", moduleSearchPaths: [], roots: [] } as const;
+    const property = (value: object) => ({ value, writable: false, configurable: false });
+    const build = {
+      nodeVersion: "24.18.1",
+      processBuild: { config: property({ variables: { node_use_amaro: true } }), features: property({ typescript: "strip" }) },
+    };
+    const enabled = createGuestModules(files, identity, undefined, undefined, [], build, true);
+    const disabled = createGuestModules(files, identity, undefined, undefined, [], build, false);
+
+    expect(() => disabled.read("/workspace/cli.ts")).toThrow(expect.objectContaining({ code: "FEATURE_NOT_AVAILABLE" }));
+    expect(() => enabled.read("/workspace/enum.ts")).toThrow(expect.objectContaining({ code: "ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX" }));
+
+    const require = createRequire(import.meta.url), root = dirname(require.resolve("@swc/wasm-web"));
+    const compiler = initializeCompiler(compilerNamespace, await WebAssembly.compile(await readFile(join(root, "wasm_bg.wasm"))));
+    const loader = createLocalModuleLoader(compiler, await readFile(require.resolve("systemjs/dist/s.js"), "utf8"), enabled);
+    const loaded = await loader.import("/workspace/cli.ts");
+    expect(loaded["answer"]).toBe(42);
   });
 });

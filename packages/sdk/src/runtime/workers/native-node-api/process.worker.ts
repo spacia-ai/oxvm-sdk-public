@@ -74,10 +74,27 @@ self.addEventListener("error", event => { event.preventDefault(); const error: u
 post({ version: 1, type: "worker-ready" });
 
 async function run(input: unknown): Promise<void> {
-  const start = record(input, "native process bootstrap"); exactKeys(start, ["version", "type", "port", "mailbox", "signals", "generation", "id", "program", "compilerModule", "httpParserModule", "threadControl", "threadData", "systemCa"], ["transforms", "detachedSpawnVersion", "timerServicesVersion"]);
+  const start = record(input, "native process bootstrap"); exactKeys(start, ["version", "type", "port", "signalPort", "attention", "mailbox", "signals", "generation", "id", "program", "compilerModule", "httpParserModule", "threadControl", "threadData", "systemCa"], ["transforms", "detachedSpawnVersion", "timerServicesVersion", "brotliModule", "sqliteModule", "zstdModule"]);
   const detached = decodeDetachedSpawnVersion(start["detachedSpawnVersion"]);
   const timerVersion = decodeTimerServicesVersion(start["timerServicesVersion"]);
-  if (start["version"] !== NATIVE_PROCESS_BOOTSTRAP_VERSION || start["type"] !== "start" || !(start["port"] instanceof MessagePort) || !(start["mailbox"] instanceof SharedArrayBuffer) || !(start["compilerModule"] instanceof WebAssembly.Module) || !(start["httpParserModule"] instanceof WebAssembly.Module) || !(start["threadControl"] instanceof MessagePort)) protocol("Invalid native process bootstrap");
+  const attention = start["attention"];
+  const brotliModule = start["brotliModule"];
+  const sqliteModule = start["sqliteModule"];
+  const zstdModule = start["zstdModule"];
+  if (
+    start["version"] !== NATIVE_PROCESS_BOOTSTRAP_VERSION
+    || start["type"] !== "start"
+    || !(start["port"] instanceof MessagePort)
+    || !(start["signalPort"] instanceof MessagePort)
+    || (attention !== null && !(attention instanceof MessagePort))
+    || !(start["mailbox"] instanceof SharedArrayBuffer)
+    || !(start["compilerModule"] instanceof WebAssembly.Module)
+    || !(start["httpParserModule"] instanceof WebAssembly.Module)
+    || (brotliModule !== undefined && !(brotliModule instanceof WebAssembly.Module))
+    || (sqliteModule !== undefined && !(sqliteModule instanceof WebAssembly.Module))
+    || (zstdModule !== undefined && !(zstdModule instanceof WebAssembly.Module))
+    || !(start["threadControl"] instanceof MessagePort)
+  ) protocol("Invalid native process bootstrap");
   const identity = decodeJSIdentity(start["generation"], start["id"]), program = decodeNativeProcessProgram(start["program"]);
   const signalShared = start["signals"];
   if (program.hostMode.kind === "proxy") {
@@ -91,7 +108,7 @@ async function run(input: unknown): Promise<void> {
   restrictProcessControls(self);
   const processBuild = nativeProcessBuild(program.profile);
   const thread = program.context.kind === "thread" ? program.context : null;
-  const client = new LinuxClient(start["port"], start["mailbox"], signalShared ?? undefined), files = syncFiles(client), info = await linuxProcess(client).info();
+  const client = new LinuxClient(start["port"], start["mailbox"], signalShared ?? undefined, { signalPort: start["signalPort"], attention }), files = syncFiles(client), info = await linuxProcess(client).info();
   diagnosticIdentity = { generation: `${identity.generation}`, process: `${identity.id}`, pid: info.pid, tid: thread?.tid ?? info.pid, entry: program.entry };
   if (program.profile.nodeCa !== undefined) checkNodeCaEnvironment(program.profile.nodeCa, info.environment, thread !== null);
   const environment = Object.fromEntries(info.environment.map(entry => { const split = entry.indexOf("="); if (split <= 0) protocol("Invalid native environment"); return [entry.slice(0, split), entry.slice(split + 1)]; }));
@@ -155,6 +172,8 @@ async function run(input: unknown): Promise<void> {
             return { kind: "eval" as const, code: program.source.code, print: launch.print, filename: program.entry };
           })()
         : program.source)
+      : program.source.kind === "test"
+      ? { kind: "test" as const, patterns: launch.args }
       : { kind: program.source.kind === "probe" ? "probe" as const : "file" as const, path: program.entry };
     const argvEntry = thread === null && program.source.kind === "file"
       ? (() => {
@@ -180,6 +199,9 @@ async function run(input: unknown): Promise<void> {
         return workers = new NativeWorkers({ client, bridge, identity, control: threadControl, thread, metadata: thread === null ? null : threadData, ...(autoSelectFamily === undefined ? {} : { autoSelectFamily }) }, context, scheduler, process);
       },
       compiler, ...(transforms === undefined ? {} : { transforms }), systemSource: ASSISTANCE_SYSTEM_SOURCE, httpParser: start["httpParserModule"],
+      ...(brotliModule === undefined ? {} : { brotli: brotliModule }),
+      ...(sqliteModule === undefined ? {} : { sqlite: { module: sqliteModule, files } }),
+      ...(zstdModule === undefined ? {} : { zstd: zstdModule }),
       metadata: { nodeVersion, execPath: program.profile.executable, argv0: program.profile.runtime === "bun" ? "node" : info.args[0] ?? program.profile.executable, versions, processBuild, isMainThread: thread === null,
         ...(program.profile.runtimeBuild?.target === undefined ? {} : { target: program.profile.runtimeBuild.target }) },
       trialFailure: failure => { post({ version: JS_PROCESS_PROTOCOL_VERSION, type: "trial-failure", failure }); },

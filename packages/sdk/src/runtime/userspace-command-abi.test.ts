@@ -48,6 +48,20 @@ it("binds captured eval source to a worker context and rejects forged origins", 
   expect(decodeUserspaceCommandRequest(cliEvalBytes).program).toMatchObject({
     kind: "native-node", entry: "[eval]", source: { kind: "eval", code: "1+2" }, hostMode: { kind: "proxy" }, context: { kind: "main" },
   });
+  // Main-process `node --test` uses sourceTag 3, entry `[test]`, and rejects non-main or forged entries.
+  const cliTestBytes = new Writer().raw(new TextEncoder().encode("OXCR")).u32(26).u64(7n).u64(19n)
+    .u32(23).u8(0).path("/workspace").u8(2).u8(3)
+    .u8(0).path("/usr/bin/node").path("af89883ff1f2dbe825aa7fd55004276e752da3c84391f2709692759bbb61a7ab").path("node24-bun1-v1").u32(0).u8(1).u64(11n)
+    .u32(0).strings([]).u32(0).u32(0).u32(134217728).u8(0).u8(0).u8(0)
+    .strings(["node", "--test", "a.test.js"]).strings([]).finish();
+  const testProgram = decodeUserspaceCommandRequest(cliTestBytes).program;
+  expect(testProgram).toMatchObject({
+    kind: "native-node", entry: "[test]", source: { kind: "test" }, hostMode: { kind: "proxy" }, context: { kind: "main" },
+  });
+  if (testProgram.kind !== "native-node") throw new Error("Expected native test program");
+  expect(decodeNativeProcessProgram(testProgram)).toMatchObject({ entry: "[test]", source: { kind: "test" } });
+  expect(() => decodeNativeProcessProgram({ ...testProgram, entry: "/workspace/fake.js" })).toThrow();
+  expect(() => decodeNativeProcessProgram({ ...testProgram, context: { kind: "fork", parent: 17n } })).toThrow(/main native process/u);
   // Proxy mode supports worker threads with 3 distinct stdio FDs and no bridge FDs.
   const proxyThreadBytes = new Writer().raw(new TextEncoder().encode("OXCR")).u32(26).u64(7n).u64(19n)
     .u32(23).u8(0).path("/workspace").u8(2).u8(0).path("/workspace/worker.cjs")

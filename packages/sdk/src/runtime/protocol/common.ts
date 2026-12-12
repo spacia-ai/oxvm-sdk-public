@@ -140,7 +140,8 @@
 /** 191 pairs Userspace API 158 and OXJR 5 with bounded file-operation batching (op 65559) and OXJT 25. */
 /** 192 pairs Userspace API 159 with decoupled module OPFS volumes (SL-007) over the Userspace storage channel. */
 /** 193 adds direct Userspace worker control and the direct-ready cold-start fast path for clean workspaces. */
-export const PROTOCOL_VERSION = 193;
+/** 194 pairs Userspace API 163 (`HostNativeEntry::Test`) with fast-path `node --test` CLI launches. */
+export const PROTOCOL_VERSION = 194;
 /** Combined architecture, background compilation and code-profile trace layout. */
 export const SYSTEM_TRACE_SCHEMA_VERSION = 58;
 

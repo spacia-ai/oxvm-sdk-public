@@ -23,6 +23,7 @@ const serviceOperations = [
   [65552, "poll-timed"],
   [65553, "openat-mode"], [65554, "getdents-at"],
   [65555, "pread-vectors"], [65556, "read-vectors"], [65557, "spawn-detached"], [65558, "sleep-until"], [65559, "file-batch"],
+  [65560, "compound-read-file"], [65561, "compound-write-file"], [65562, "compound-read-dir"], [65563, "compound-remove-tree"],
 ] as const;
 type ServiceOperation = typeof serviceOperations[number][1];
 const serviceOperationKinds: ReadonlyMap<number, ServiceOperation> = new Map(serviceOperations);
@@ -64,7 +65,7 @@ const rejectionReasons: ReadonlyMap<number, AccelerationRejectionReason> = new M
  * (empty when none is named). */
 export interface AccelerationAddonObservation { readonly path: string; readonly detail: string }
 /** The newest reason code of each trace version that has placements. */
-const lastReason: ReadonlyMap<number, number> = new Map([[15, 38], [16, 40], [17, 42], [18, 42], [19, 54], [20, 54], [21, 54], [22, 54], [23, 54], [24, 54], [25, 54]]);
+const lastReason: ReadonlyMap<number, number> = new Map([[15, 38], [16, 40], [17, 42], [18, 42], [19, 54], [20, 54], [21, 54], [22, 54], [23, 54], [24, 54], [25, 54], [26, 54]]);
 /** A module command runs in Linux for its own reasons (41, 42), a full command table (36) or the command context gate (1-10). */
 const moduleCommandReasons: ReadonlySet<number> = new Set([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 36, 41, 42]);
 type LinuxPlacement = { readonly placement: "linux"; readonly reason: AccelerationRejectionReason; readonly environment: AccelerationEnvironmentRejection | null; readonly addon: AccelerationAddonObservation | null };
@@ -141,7 +142,7 @@ export function decodeJSProcessTrace(bytes: Uint8Array): JSProcessTrace {
   const r = new Reader(bytes);
   if (new TextDecoder().decode(r.raw(4)) !== "OXJT") protocol("JS trace magic mismatch");
   const version = r.u32();
-  if (version < 15 || version > 25) protocol("JS trace version mismatch");
+  if (version < 15 || version > 26) protocol("JS trace version mismatch");
   const dropped = r.u64(), droppedDecisions = version < 20 ? null : r.u64(), count = r.u32(), placementCount = r.u32(), failureCount = r.u32(), refusalCount = version < 18 ? 0 : r.u32(), events: JSProcessTraceEvent[] = [], placements: JSProcessPlacementEvent[] = [];
   // Trace 20 bounds the service events and the decisions apart; earlier traces bound them together.
   const decisionCount = placementCount + failureCount + refusalCount;
@@ -169,7 +170,8 @@ export function decodeJSProcessTrace(bytes: Uint8Array): JSProcessTrace {
 function serviceOperation(number: number, version: number): JSProcessTraceEvent["operation"] {
   if (number < 65536) return { kind: "syscall", number };
   const supported = (version >= 17 || number !== 65550) && (version >= 21 || number < 65553)
-    && (version >= 23 || number < 65557) && (version >= 24 || number < 65558) && (version >= 25 || number < 65559);
+    && (version >= 23 || number < 65557) && (version >= 24 || number < 65558) && (version >= 25 || number < 65559)
+    && (version >= 26 || number < 65560);
   const kind = supported ? serviceOperationKinds.get(number) : undefined;
   return kind === undefined ? protocol("Invalid JS service operation") : { kind };
 }

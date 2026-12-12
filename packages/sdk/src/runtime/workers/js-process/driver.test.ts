@@ -40,9 +40,9 @@ const NOTICE = Uint8Array.from([...new TextEncoder().encode("OXAF"), 1, 0, 0, 0,
 
 /** A fake engine. Operation 6 answers the queued signal notices, operation 7 records a signal exit, and
  * `oxidevm_userspace_js_next` answers the queued completions after calling `onNext`. */
-function runtime({ detachedVersion, timerVersion, deferExit = false, notices = [], completions = [], onNext }: { readonly detachedVersion?: number; readonly timerVersion?: number; readonly deferExit?: boolean; readonly notices?: Uint8Array[]; readonly completions?: Uint8Array[]; readonly onNext?: () => void } = {}) {
+function runtime({ detachedVersion, timerVersion, deferExit = false, notices = [], completions = [], onNext, inlineReply }: { readonly detachedVersion?: number; readonly timerVersion?: number; readonly deferExit?: boolean; readonly notices?: Uint8Array[]; readonly completions?: Uint8Array[]; readonly onNext?: () => void; readonly inlineReply?: (operation: number, sequence: number) => Uint8Array | undefined } = {}) {
   const memory = new WebAssembly.Memory({ initial: 1 });
-  let active = true, exits = 0, length = 0, resultLength = 1;
+  let active = true, exits = 0, length = 0, resultLength = 1, commandCalls = 0, nextCalls = 0;
   const submitted: number[] = [], written: string[] = [], reports: { readonly kind: number; readonly detail: string }[] = [], signalExits: { readonly id: bigint; readonly signal: number; readonly length: number }[] = [];
   const answer = (queue: Uint8Array[]) => { const next = queue.shift(); resultLength = next?.byteLength ?? 0; if (next !== undefined) new Uint8Array(memory.buffer).set(next); return 0; };
   /** Trial operations 8 to 10 by operation and payload; `trials` is what operation 10 answers. */
@@ -50,6 +50,7 @@ function runtime({ detachedVersion, timerVersion, deferExit = false, notices = [
   const callbacks = [
     (size: number) => { length = size; return 0; }, () => 0,
     () => {
+      commandCalls++;
       const bytes = new Uint8Array(memory.buffer), operation = bytes[4] ?? 0;
       if (operation === 5) {
         reports.push({ kind: bytes[21] ?? 0, detail: new TextDecoder().decode(bytes.subarray(23, 23 + (bytes[22] ?? 0))) });
@@ -69,10 +70,31 @@ function runtime({ detachedVersion, timerVersion, deferExit = false, notices = [
       else bytes[0] = Number(active);
       return 0;
     },
-    () => resultLength, () => { exits++; if (!deferExit) active = false; return 0; }, () => { onNext?.(); return answer(completions); },
+    () => resultLength, () => { exits++; if (!deferExit) active = false; return 0; }, () => { nextCalls++; onNext?.(); return answer(completions); },
     () => { submitted.push(new DataView(memory.buffer).getUint32(32, true)); written.push(new TextDecoder().decode(new Uint8Array(memory.buffer, 0, length))); resultLength = 4; new Uint8Array(memory.buffer, 0, 4).fill(0); return 0; },
+    () => {
+      const view = new DataView(memory.buffer);
+      const operation = view.getUint32(32, true);
+      const sequence = Number(view.getBigUint64(24, true));
+      submitted.push(operation);
+      written.push(new TextDecoder().decode(new Uint8Array(memory.buffer, 0, length)));
+      const inlined = active ? inlineReply?.(operation, sequence) : undefined;
+      if (inlined !== undefined) {
+        const flags = 1 | 8 | (completions.length !== 0 || notices.length !== 0 ? 2 : 0);
+        view.setUint32(0, 0, true);
+        view.setUint32(4, flags, true);
+        new Uint8Array(memory.buffer).set(inlined, 8);
+        resultLength = 8 + inlined.byteLength;
+        return 0;
+      }
+      const flags = 2 | 4 | (active ? 8 : 0);
+      view.setUint32(0, active ? 0 : 3, true);
+      view.setUint32(4, flags, true);
+      resultLength = 8;
+      return 0;
+    },
   ];
-  const exports = ["oxidevm_userspace_staging_resize", "oxidevm_userspace_staging_ptr", "oxidevm_userspace_command", "oxidevm_userspace_file_record_len", "oxidevm_userspace_host_complete", "oxidevm_userspace_js_next", "oxidevm_userspace_js_submit"];
+  const exports = ["oxidevm_userspace_staging_resize", "oxidevm_userspace_staging_ptr", "oxidevm_userspace_command", "oxidevm_userspace_file_record_len", "oxidevm_userspace_host_complete", "oxidevm_userspace_js_next", "oxidevm_userspace_js_submit", "oxidevm_userspace_js_submit_immediate"];
   if (detachedVersion !== undefined) {
     callbacks.push(() => detachedVersion);
     exports.push("oxidevm_userspace_js_detached_spawn_version");
@@ -93,7 +115,7 @@ function runtime({ detachedVersion, timerVersion, deferExit = false, notices = [
   const values: WebAssembly.ModuleImports = { memory };
   for (const [index, callback] of callbacks.entries()) values[String(index)] = callback;
   const instance = new WebAssembly.Instance(module, { test: values });
-  return { instance, memory, submitted, written, reports, trialOperations, trials, signalExits, notices, completions, retire: () => { active = false; }, exits: () => exits };
+  return { instance, memory, submitted, written, reports, trialOperations, trials, signalExits, notices, completions, retire: () => { active = false; }, exits: () => exits, commandCalls: () => commandCalls, nextCalls: () => nextCalls };
 }
 const request: UserspaceCommandHostRequest = {
   kind: "command", ...decodeJSIdentity(1n, 1n), pid: 3, tty: false, cwd: "/workspace", program: { kind: "typescript", entry: "/workspace/node_modules/.bun/typescript@6.0.2/node_modules/typescript/bin/tsc", executable: "/usr/bin/node" }, args: ["--noEmit"], environment: [],
@@ -777,20 +799,35 @@ it("forwards OXCS signal notices and accepts signaled exits for proxy native lau
   const running = driver.run({ ...request, cwd: "/workspace/swc", program: PROXY_NATIVE_PROGRAM }, new AbortController().signal);
   const connection = await spawn;
   const start = await new Promise<Readonly<Record<string, unknown>>>(accept => { connection.onmessage = (event: MessageEvent<unknown>) => { accept(record(event.data, "start")); }; connection.start(); });
-  const service = start["port"];
-  if (!(service instanceof MessagePort)) throw new Error("Missing proxy native service port");
-  const received: unknown[] = [];
-  service.onmessage = (event: MessageEvent<unknown>) => { received.push(event.data); }; service.start();
+  const service = start["port"], syncPort = start["syncPort"];
+  if (!(service instanceof MessagePort) || !(syncPort instanceof MessagePort)) throw new Error("Missing proxy native service or sync port");
+  const serviceReceived: unknown[] = [], syncReceived: unknown[] = [];
+  service.onmessage = (event: MessageEvent<unknown>) => { serviceReceived.push(event.data); }; service.start();
+  syncPort.onmessage = (event: MessageEvent<unknown>) => { syncReceived.push(event.data); }; syncPort.start();
   try {
     notices.push(signalNotice(2, 0b01));
     driver.reconcile();
-    await vi.waitFor(() => expect(received).toEqual([
+    await vi.waitFor(() => expect(syncReceived).toEqual([
       { version: JS_PROCESS_PROTOCOL_VERSION, type: "signal-notice", signal: 2, interrupt: false, code: 0, sender: 2, uid: 1000, value: 0n },
+    ]));
+    // Sync reply and signal-fenced / EINTR async reply both travel FIFO on syncPort, while normal async replies go directly on servicePort.
+    native.completions.push(completion(1, 0, Uint8Array.of(7)));
+    service.postMessage({ version: JS_PROCESS_PROTOCOL_VERSION, type: "request", sequence: 1, sync: true, operation: 79, payload: new Uint8Array() });
+    await vi.waitFor(() => expect(syncReceived).toHaveLength(2));
+    expect(syncReceived[1]).toEqual({ version: JS_PROCESS_PROTOCOL_VERSION, type: "reply", sequence: 1, errno: 0, value: 1n, payload: Uint8Array.of(7) });
+    native.completions.push(completion(2, 4));
+    service.postMessage({ version: JS_PROCESS_PROTOCOL_VERSION, type: "request", sequence: 2, sync: false, operation: 0, payload: new Writer().u64(0).u64(4).finish() });
+    await vi.waitFor(() => expect(syncReceived).toHaveLength(3));
+    expect(syncReceived[2]).toEqual({ version: JS_PROCESS_PROTOCOL_VERSION, type: "relayed-reply", sequence: 2, errno: 4, value: 0n, payload: new Uint8Array() });
+    native.completions.push(completion(3, 0, Uint8Array.of(9)));
+    service.postMessage({ version: JS_PROCESS_PROTOCOL_VERSION, type: "request", sequence: 3, sync: false, operation: 79, payload: new Uint8Array() });
+    await vi.waitFor(() => expect(serviceReceived).toEqual([
+      { version: JS_PROCESS_PROTOCOL_VERSION, type: "reply", sequence: 3, errno: 0, value: 1n, payload: Uint8Array.of(9) },
     ]));
     service.postMessage({ version: JS_PROCESS_PROTOCOL_VERSION, type: "signaled", signal: 15 });
     await running;
     expect(native.signalExits).toEqual([{ id: 1n, signal: 15, length: 22 }]);
-  } finally { native.retire(); driver.reconcile(); await running; service.close(); connection.close(); broker.port2.close(); }
+  } finally { native.retire(); driver.reconcile(); await running; service.close(); syncPort.close(); connection.close(); broker.port2.close(); }
   driver.dispose();
 
   // Bridge native launches still refuse signaled exits.
@@ -809,4 +846,39 @@ it("forwards OXCS signal notices and accepts signaled exits for proxy native lau
     expect(bridgeNative.exits()).toBe(1);
   } finally { bridgeNative.retire(); bridgeDriver.reconcile(); await bridgeRun; bridgeService.close(); bridgeConn.close(); bridgeBroker.port2.close(); }
   bridgeDriver.dispose();
+});
+
+it("delivers inline submit completions for compound ops without extra command/next crossings or spurious wakes", async () => {
+  vi.stubGlobal("Worker", TestWorker);
+  let wakes = 0;
+  const native = runtime({
+    inlineReply: (_operation, sequence) => new Writer()
+      .raw(new TextEncoder().encode("OXJP"))
+      .u32(1)
+      .u64(1n)
+      .u64(1n)
+      .u64(BigInt(sequence))
+      .u32(3)
+      .u32(0)
+      .u64(2n)
+      .blob(Uint8Array.of(0, 79, 75))
+      .finish(),
+  });
+  const driver = new JsProcessWorkers({ runtime: native, interceptor: "https://example.test/tsc.js", active: () => true, wake: () => { wakes++; } });
+  const running = driver.run(request, new AbortController().signal);
+  const port = TestWorker.latest?.port;
+  if (port === undefined) throw new Error("Missing worker service port");
+  const replies: unknown[] = [];
+  port.onmessage = event => { replies.push(event.data); };
+  port.start();
+  try {
+    for (const [index, op] of ([65560, 65561, 65562, 65563] as const).entries()) {
+      port.postMessage({ version: JS_PROCESS_PROTOCOL_VERSION, type: "request", sequence: index + 1, sync: false, operation: op, payload: new Uint8Array([1]) });
+    }
+    await vi.waitFor(() => expect(replies).toHaveLength(4));
+    expect(native.submitted).toEqual([65560, 65561, 65562, 65563]);
+    expect(native.commandCalls()).toBe(0);
+    expect(native.nextCalls()).toBe(0);
+    expect(wakes).toBe(0);
+  } finally { native.retire(); driver.reconcile(); await running; }
 });

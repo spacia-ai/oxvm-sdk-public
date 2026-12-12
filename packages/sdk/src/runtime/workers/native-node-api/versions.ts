@@ -1,9 +1,10 @@
 /** The highest Node-API operation set this value owner serves (ADR 0026, 2.8). Set 0 is the
  * earlier hosts' 145 functions; set 1 adds the six of nativeSetOneOperation (2.11 to
  * 2.13); set 2 syncs buffers in both directions at every handover (buffer-push frames) and
- * serves the typed-array, DataView and ArrayBuffer operations of arraybuffers.ts. A
- * host names its set in its ELF. */
-export const NATIVE_OPERATION_SET = 2;
+ * serves the typed-array, DataView and ArrayBuffer operations of arraybuffers.ts; set 3 adds
+ * node_api_create_buffer_from_arraybuffer (154/154 stable Node-API 1-10). A host names its set
+ * in its ELF. */
+export const NATIVE_OPERATION_SET = 3;
 
 /** Whether `operation` is one of the functions operation set 1 adds. Their answers are pinned
  * Node's; with no Bun oracle recorded, a Bun process that calls one fails explicitly. */

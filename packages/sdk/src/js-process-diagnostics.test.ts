@@ -283,7 +283,7 @@ it("refuses trace 18 refusals Rust cannot record", () => {
   expect(() => decodeJSProcessTrace(trace18([refusal({ ordinal: 1n })], 1))).toThrow();
   expect(() => decodeJSProcessTrace(trace18([refusal(), refusal()]))).toThrow();
   expect(() => decodeJSProcessTrace(trace18([refusal()]).subarray(0, -1))).toThrow();
-  expect(() => decodeJSProcessTrace(new Writer().raw(new TextEncoder().encode("OXJT")).u32(26).u64(0n).u32(0).u32(0).u32(0).u32(0).finish())).toThrow("version mismatch");
+  expect(() => decodeJSProcessTrace(new Writer().raw(new TextEncoder().encode("OXJT")).u32(27).u64(0n).u32(0).u32(0).u32(0).u32(0).finish())).toThrow("version mismatch");
 });
 
 /** A trace 19 placement of a node launch: no roots, then the deciding add-on and what it lacks. */
@@ -368,4 +368,9 @@ it("admits detached spawn from OXJT 23 and guest timer waits from OXJT 24", () =
   expect(() => decodeJSProcessTrace(service(22, 65557))).toThrow("Invalid JS service operation");
   expect(() => decodeJSProcessTrace(service(23, 65558))).toThrow("Invalid JS service operation");
   expect(decodeJSProcessTrace(service(24, 65558)).events[0]?.operation).toEqual({ kind: "sleep-until" });
+  expect(() => decodeJSProcessTrace(service(25, 65560))).toThrow("Invalid JS service operation");
+  expect(decodeJSProcessTrace(service(26, 65560)).events[0]?.operation).toEqual({ kind: "compound-read-file" });
+  expect(decodeJSProcessTrace(service(26, 65561)).events[0]?.operation).toEqual({ kind: "compound-write-file" });
+  expect(decodeJSProcessTrace(service(26, 65562)).events[0]?.operation).toEqual({ kind: "compound-read-dir" });
+  expect(decodeJSProcessTrace(service(26, 65563)).events[0]?.operation).toEqual({ kind: "compound-remove-tree" });
 });

@@ -6,17 +6,27 @@ import type { AsyncContext } from "./async-context.js";
 import type { ProcessIO } from "./process-io.js";
 import type { ProcessScheduler } from "./process-scheduler.js";
 import { nodeResult } from "./node-file-operations.js";
-import { unavailableNodeApi } from "./node-capability.js";
 import { createNodePath } from "./node-path.js";
 import { EventEmitter } from "./node-streams.js";
+import {
+  createRecursiveWatch,
+  type FileKind,
+  type RecursiveDirEntry,
+  type RecursiveWatchController,
+  type WatchSubscriptionRecipient,
+} from "./node-watch-recursive.ts";
 
 export type FilesystemWatcher = EventEmitter & { close(): void; ref(): FilesystemWatcher; unref(): FilesystemWatcher };
+
+const MODE_TYPE_MASK = 0o170000;
+const MODE_DIR = 0o040000;
+const MODE_LINK = 0o120000;
 
 export function createNodeWatchers(
   io: Pick<ProcessIO, "call" | "callSync" | "retain" | "fail">,
   context: AsyncContext, scheduler: Pick<ProcessScheduler, "enqueue">,
 ): { readonly watch: (path: unknown, options?: unknown, listener?: unknown) => FilesystemWatcher; dispose(): void } {
-  const groups = new Map<number, Set<Watcher>>();
+  const groups = new Map<number, Set<WatchSubscriptionRecipient>>();
   const watchers = new Set<Watcher>();
   /** Closed watches whose last notes are still to come. Linux ends every removed or dropped watch with one
    * retirement note; it arrives in the read under way or, in a burst of changes, in a later one. */
@@ -62,13 +72,60 @@ export function createNodeWatchers(
     const recipients = [...group];
     if (event.change === "retired") {
       groups.delete(event.watch);
-      for (const watcher of recipients) watcher.native = false;
+      for (const recipient of recipients) recipient.onRetired(event.watch);
     }
-    for (const watcher of recipients) watcher.receive(event);
+    for (const recipient of recipients) recipient.receive(event);
   }
 
-  class Watcher extends EventEmitter implements FilesystemWatcher {
+  function addWatchHandle(path: string): number {
+    const result = nodeResult(io.callSync({ kind: "watch-add", path }));
+    if (result.kind !== "watch-opened") throw new VMError("PROTOCOL_ERROR", "Invalid watcher creation reply");
+    return result.watch;
+  }
+
+  function removeWatchHandle(handle: number, ignoreMissing = true): void {
+    const reply = io.callSync({ kind: "watch-remove", watch: handle });
+    // EINVAL: Linux dropped the watch already (its file was removed or replaced) and the note of that has not
+    // arrived yet. Node's FSWatcher.close() succeeds then, and Vite's watcher relies on it.
+    if (ignoreMissing && reply.kind === "error" && reply.code === "EINVAL") return;
+    const result = nodeResult(reply);
+    if (result.kind !== "unit") throw new VMError("PROTOCOL_ERROR", "Invalid watcher close reply");
+  }
+
+  function subscribeHandle(handle: number, recipient: WatchSubscriptionRecipient): void {
+    const group = groups.get(handle) ?? new Set<WatchSubscriptionRecipient>();
+    group.add(recipient);
+    groups.set(handle, group);
+  }
+
+  function unsubscribeHandle(handle: number, recipient: WatchSubscriptionRecipient, retired: boolean): void {
+    const group = groups.get(handle);
+    group?.delete(recipient);
+    if (group?.size === 0) {
+      groups.delete(handle);
+      if (!retired) closing.add(handle);
+    }
+  }
+
+  function lstatKind(path: string): FileKind {
+    const reply = io.callSync({ kind: "lstat", path });
+    if (reply.kind === "error") return "missing";
+    if (reply.kind !== "stat") return "missing";
+    const typeBits = reply.stat.mode & MODE_TYPE_MASK;
+    if (typeBits === MODE_DIR) return "directory";
+    if (typeBits === MODE_LINK) return "symlink";
+    return "file";
+  }
+
+  function readDirEntries(path: string): readonly RecursiveDirEntry[] | undefined {
+    const reply = io.callSync({ kind: "readdir-entries", path });
+    if (reply.kind !== "entries") return undefined;
+    return reply.entries;
+  }
+
+  class Watcher extends EventEmitter implements FilesystemWatcher, WatchSubscriptionRecipient {
     native = true;
+    recursiveController: RecursiveWatchController | undefined;
     private closed = false;
     private release: (() => void) | undefined;
     private readonly run = context.capture();
@@ -83,14 +140,11 @@ export function createNodeWatchers(
     unref(): this { this.release?.(); this.release = undefined; return this; }
     close(): void {
       if (this.closed) return;
-      if (this.native) {
-        const reply = io.callSync({ kind: "watch-remove", watch: this.handle });
-        // EINVAL: Linux dropped the watch already (its file was removed or replaced) and the note of that has not
-        // arrived yet. Node's FSWatcher.close() succeeds then, and Vite's watcher relies on it.
-        if (!(reply.kind === "error" && reply.code === "EINVAL")) {
-          const result = nodeResult(reply);
-          if (result.kind !== "unit") throw new VMError("PROTOCOL_ERROR", "Invalid watcher close reply");
-        }
+      if (this.recursiveController !== undefined) {
+        this.recursiveController.close(true);
+        this.recursiveController = undefined;
+      } else if (this.native) {
+        removeWatchHandle(this.handle, true);
       }
       this.finish(true);
     }
@@ -98,20 +152,25 @@ export function createNodeWatchers(
       if (this.closed) return;
       this.closed = true; this.unref(); watchers.delete(this);
       this.signal?.removeEventListener("abort", this.abort);
-      const group = groups.get(this.handle);
-      group?.delete(this);
-      if (group?.size === 0) {
-        groups.delete(this.handle);
-        // `native` is cleared once the retirement was read; until then it is still to come.
-        if (this.native) closing.add(this.handle);
+      if (this.recursiveController !== undefined) {
+        this.recursiveController.close(false);
+        this.recursiveController = undefined;
+      } else {
+        unsubscribeHandle(this.handle, this, !this.native);
       }
       if (notify) scheduler.enqueue(() => this.run(() => { this.emit("close"); }));
     }
-    receive(event: AssistanceWatchEvent): void {
+    onRetired(): void {
+      this.native = false;
+    }
+    emitEncoded(eventType: "change" | "rename", rawName: string | Uint8Array | null): void {
       if (this.closed) return;
-      const bytes = event.name === null ? Buffer.from(basename(this.path)) : Buffer.from(event.name);
+      const bytes = rawName === null ? Buffer.from(basename(this.path)) : typeof rawName === "string" ? Buffer.from(rawName) : Buffer.from(rawName);
       const name = this.encoding === "buffer" ? bytes : this.encoding === "base64url" ? bytes.toString("base64").replace(/=/gu, "").replace(/\+/gu, "-").replace(/\//gu, "_") : bytes.toString(this.encoding);
-      this.run(() => { this.emit("change", event.change === "change" ? "change" : "rename", name); });
+      this.run(() => { this.emit("change", eventType, name); });
+    }
+    receive(event: AssistanceWatchEvent): void {
+      this.emitEncoded(event.change === "change" ? "change" : "rename", event.name);
     }
   }
 
@@ -125,21 +184,34 @@ export function createNodeWatchers(
     const encoding = watchEncoding(options["encoding"] ?? "utf8");
     const persistent = options["persistent"] ?? true; const recursive = options["recursive"] ?? false;
     if (typeof persistent !== "boolean" || typeof recursive !== "boolean") throw new TypeError("Invalid watcher boolean option");
-    if (recursive) unavailableNodeApi("fs.watch recursive");
     const signal = options["signal"];
     if (signal !== undefined && !(signal instanceof AbortSignal)) throw new TypeError("Invalid watcher AbortSignal");
     if (watchers.size >= 8192) throw new VMError("QUOTA_EXCEEDED", "Filesystem watcher count exhausted");
     let handle = 0;
     if (signal?.aborted !== true) {
       if (path === "") throw Object.assign(new Error("ENOENT: watch"), { code: "ENOENT", errno: -2, syscall: "watch", path });
-      const result = nodeResult(io.callSync({ kind: "watch-add", path }));
-      if (result.kind !== "watch-opened") throw new VMError("PROTOCOL_ERROR", "Invalid watcher creation reply");
-      handle = result.watch;
+      handle = addWatchHandle(path);
     }
     const watcher = new Watcher(handle, path, encoding, persistent, signal);
     if (typeof callback === "function") watcher.on("change", (...args: unknown[]) => { Reflect.apply(callback, watcher, args); });
     if (signal?.aborted === true) { watcher.native = false; watcher.close(); return watcher; }
-    const group = groups.get(handle) ?? new Set<Watcher>(); group.add(watcher); groups.set(handle, group);
+    if (recursive && lstatKind(path) === "directory") {
+      try {
+        watcher.recursiveController = createRecursiveWatch(path, handle, {
+          addWatch: addWatchHandle,
+          removeWatch: removeWatchHandle,
+          readDirEntries,
+          lstatKind,
+          subscribe: subscribeHandle,
+          unsubscribe: unsubscribeHandle,
+        }, (eventType, relativeName) => { watcher.emitEncoded(eventType, relativeName); });
+      } catch (error) {
+        watcher.finish(false);
+        throw error;
+      }
+    } else {
+      subscribeHandle(handle, watcher);
+    }
     pump(); return watcher;
   }
   return { watch, dispose };

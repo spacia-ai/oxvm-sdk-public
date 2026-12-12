@@ -2,11 +2,11 @@
 export const starterRelease: unknown = {
   "schemaVersion": 2,
   "sdkVersion": "0.0.46",
-  "engineRelease": "fdfb92103d1f1a44f9be47235b2f95472be9b21b383bbec2170fc84d8a226ead",
+  "engineRelease": "5860609cadf2fc45a66d73d7eb7888a23233f7ff5617d6057f8e9002ee095976",
   "engineCompliance": {
-    "url": "https://cdn.oxvm.dev/engine/fdfb92103d1f1a44f9be47235b2f95472be9b21b383bbec2170fc84d8a226ead/compliance/6372364c13b44444daf3c3e65eb59605f945c03f9ab158f03cf3feb1f200b6e6/compliance.json",
+    "url": "https://cdn.oxvm.dev/engine/5860609cadf2fc45a66d73d7eb7888a23233f7ff5617d6057f8e9002ee095976/compliance/3f2f194ccf685f72c3533fa6e70683192f847397237d7333ef3d0d81cb282889/compliance.json",
     "bytes": 746,
-    "sha256": "6372364c13b44444daf3c3e65eb59605f945c03f9ab158f03cf3feb1f200b6e6"
+    "sha256": "3f2f194ccf685f72c3533fa6e70683192f847397237d7333ef3d0d81cb282889"
   },
   "image": {
     "mode": "userspace",

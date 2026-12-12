@@ -16,6 +16,7 @@ function makeFakeHost(initialFiles: Record<string, Uint8Array> = {}) {
   let nextFd = 3;
   const counts = { pread: 0, pwrite: 0, seek: 0, read: 0, write: 0, fsync: 0, fdatasync: 0, batch: 0, lstat: 0, fstat: 0, open: 0, close: 0 };
   let failBatchErrno: number | undefined;
+  let shortBatchWriteBytes: number | undefined;
 
   const ensureFile = (path: string, flags: number): Uint8Array => {
     let data = files.get(path);
@@ -119,7 +120,13 @@ function makeFakeHost(initialFiles: Record<string, Uint8Array> = {}) {
           case "open": results.push({ kind: "open", fd: host.open(op.path, op.flags, op.mode) }); break;
           case "close": host.close(op.fd); results.push({ kind: "close" }); break;
           case "pread": results.push({ kind: "pread", bytes: pread(op.fd, op.count, op.offset) }); break;
-          case "pwrite": results.push({ kind: "pwrite", written: pwrite(op.fd, op.bytes, op.offset) }); break;
+          case "pwrite": {
+            const limit = shortBatchWriteBytes;
+            shortBatchWriteBytes = undefined;
+            const bytes = limit === undefined ? op.bytes : op.bytes.subarray(0, limit);
+            results.push({ kind: "pwrite", written: pwrite(op.fd, bytes, op.offset) });
+            break;
+          }
           case "fstat": results.push({ kind: "fstat", stat: host.fstat(op.fd) }); break;
           case "lstat": results.push({ kind: "lstat", stat: host.lstat(op.path) }); break;
           case "ftruncate": results.push({ kind: "ftruncate" }); break;
@@ -174,6 +181,7 @@ function makeFakeHost(initialFiles: Record<string, Uint8Array> = {}) {
     files,
     counts,
     failNextSyncWith(errno: number) { failBatchErrno = errno; },
+    shortNextBatchWrite(bytes: number) { shortBatchWriteBytes = bytes; },
   };
 }
 
@@ -257,6 +265,81 @@ describe("host.kit.posix.bufferedFs and emscriptenFs", () => {
     expect(fake.counts.batch).toBe(2);
     expect(fake.counts.fdatasync).toBe(1);
     expect(new TextDecoder().decode(fake.files.get("/data/wal")?.slice(0, 4))).toBe("TXN1");
+    fs.close(fd);
+  });
+
+  it("keeps a dirty page whose file record lost its last clean page to eviction", () => {
+    const fake = makeFakeHost({
+      "/data/a": new Uint8Array(8192).fill(0x61),
+      "/data/b": new Uint8Array(4096).fill(0x62),
+    });
+    const fs = bufferedFs(fake.host, { root: "/data", mode: "exclusive", pageBytes: 4096, maxCacheBytes: 8192 });
+    const fdA = fs.open("/a", 0o2);
+    const fdB = fs.open("/b", 0o2);
+    const page = new Uint8Array(4096);
+    expect(fs.read(fdA, page, 0, 4096, 0)).toBe(4096);
+    expect(fs.read(fdB, page, 0, 4096, 0)).toBe(4096);
+    // Inserting /a's second page evicts /a's first (clean, size unknown) page.
+    fs.write(fdA, new TextEncoder().encode("X"), 0, 1, 4097);
+
+    fs.flushSync();
+    expect(fake.files.get("/data/a")?.[4097]).toBe(0x58);
+    fs.close(fdA);
+    fs.close(fdB);
+  });
+
+  it("preserves untouched bytes between separated writes on a write-only descriptor", () => {
+    const fake = makeFakeHost({ "/data/w": new TextEncoder().encode("AAAAAAAAAAAAAAAA") });
+    const fs = bufferedFs(fake.host, { root: "/data", mode: "exclusive", pageBytes: 4096 });
+    const fd = fs.open("/w", 0o1);
+    expect(fs.write(fd, new TextEncoder().encode("B"), 0, 1, 1)).toBe(1);
+    expect(fs.write(fd, new TextEncoder().encode("C"), 0, 1, 4)).toBe(1);
+
+    fs.flushSync();
+    expect(new TextDecoder().decode(fake.files.get("/data/w"))).toBe("ABAACAAAAAAAAAAA");
+    fs.close(fd);
+    expect(new TextDecoder().decode(fake.files.get("/data/w"))).toBe("ABAACAAAAAAAAAAA");
+  });
+
+  it("retries the unwritten suffix of a short batched pwrite before marking it clean", () => {
+    const fake = makeFakeHost({ "/data/s": new Uint8Array(16) });
+    const fs = bufferedFs(fake.host, { root: "/data", mode: "exclusive", pageBytes: 4096 });
+    const fd = fs.open("/s", 0o2);
+    fs.write(fd, new TextEncoder().encode("xyz"), 0, 3, 0);
+    fake.shortNextBatchWrite(1);
+
+    fs.flushSync();
+    expect(new TextDecoder().decode(fake.files.get("/data/s")?.slice(0, 3))).toBe("xyz");
+    // The durability barrier must follow the retried suffix.
+    expect(fake.counts.fdatasync).toBe(2);
+    fs.close(fd);
+  });
+
+  it("retries the unwritten suffix of a short pwrite in the batched close", () => {
+    const fake = makeFakeHost({ "/data/c": new Uint8Array(16) });
+    const fs = bufferedFs(fake.host, { root: "/data", mode: "exclusive", pageBytes: 4096 });
+    const fd = fs.open("/c", 0o2);
+    fs.write(fd, new TextEncoder().encode("xyz"), 0, 3, 0);
+    fake.shortNextBatchWrite(1);
+
+    fs.close(fd);
+    expect(new TextDecoder().decode(fake.files.get("/data/c")?.slice(0, 3))).toBe("xyz");
+    expect(() => fs.fstat(fd)).toThrow(LinuxError);
+    fs.flushSync();
+    expect(fake.counts.pwrite).toBe(2);
+  });
+
+  it("reads the zero-filled tail after truncate grows a file with a cached partial page", () => {
+    const fake = makeFakeHost({ "/data/t": new Uint8Array(16).fill(0x41) });
+    const fs = bufferedFs(fake.host, { root: "/data", mode: "exclusive", pageBytes: 4096 });
+    const fd = fs.open("/t", 0o2);
+    const buffer = new Uint8Array(32).fill(0xff);
+    expect(fs.read(fd, buffer, 0, 16, 0)).toBe(16);
+
+    fs.truncate("/t", 32);
+    expect(fs.read(fd, buffer, 0, 32, 0)).toBe(32);
+    expect(buffer.subarray(0, 16)).toEqual(new Uint8Array(16).fill(0x41));
+    expect(buffer.subarray(16)).toEqual(new Uint8Array(16));
     fs.close(fd);
   });
 

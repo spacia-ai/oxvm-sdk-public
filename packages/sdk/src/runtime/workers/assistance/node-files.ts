@@ -1,7 +1,8 @@
 import type { Buffer } from "buffer";
+import { VMError } from "../../errors.js";
 import type { AssistanceOperation } from "../../protocol/assistance.js";
 import type { AssistanceResult } from "../../protocol/assistance-reply.js";
-import { Dirent, fileAccessConstants, createFileOperations, type FileOpenModes, type FileOperation } from "./node-file-operations.js";
+import { Dirent, fileAccessConstants, createFileOperations, isCompoundFileStep, type CompoundFilePort, type FileOpenModes, type FileOperation, type FileStepReply } from "./node-file-operations.js";
 import { mkdtemp } from "./node-file-mkdtemp.js";
 import type { Inspect } from "./node-arg-type.js";
 import { unavailableNodeApi } from "./node-capability.js";
@@ -11,13 +12,20 @@ export { createAsyncFiles } from "./node-files-async.js";
 
 /** `inspect` words argument errors as Node's util.inspect does; it is the caller's, so that a worker without Node's
  * util (esbuild's Go host) does not bundle it, and there mkdtemp is a typed refusal. */
-export function createSyncFiles(call: (operation: AssistanceOperation) => AssistanceResult, cwd: () => string, openModes?: FileOpenModes, inspect?: Inspect) {
-  const operations = createFileOperations(cwd, false, openModes);
+export function createSyncFiles(call: (operation: AssistanceOperation) => AssistanceResult, cwd: () => string, openModes?: FileOpenModes, inspect?: Inspect, compound?: CompoundFilePort) {
+  const operations = createFileOperations(cwd, false, openModes, compound !== undefined);
   function run<Result>(program: FileOperation<Result>): Result {
     let step = program.next();
     while (step.done !== true) {
-      let result: AssistanceResult;
-      try { result = call(step.value); }
+      let result: FileStepReply;
+      try {
+        if (isCompoundFileStep(step.value)) {
+          if (compound === undefined) throw new VMError("PROTOCOL_ERROR", "Compound file operation without compound port");
+          result = compound.callSync(step.value);
+        } else {
+          result = call(step.value);
+        }
+      }
       catch (error) { step = program.throw(error); continue; }
       step = program.next(result);
     }

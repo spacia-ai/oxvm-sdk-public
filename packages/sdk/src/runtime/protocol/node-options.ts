@@ -33,6 +33,20 @@ export interface NodeExecutionOptions {
   readonly stackTraceLimit: number | undefined;
   readonly title: string | undefined;
   readonly inputType: NodeInputType | undefined;
+  /** Explicit `--experimental-strip-types` (`true`) or `--no-experimental-strip-types` (`false`). */
+  readonly stripTypes: boolean | undefined;
+  /** `--test-only` CLI flag. */
+  readonly testOnly: boolean;
+  /** `--test-name-pattern` CLI patterns. */
+  readonly testNamePatterns: readonly string[];
+  /** `--test-skip-pattern` CLI patterns. */
+  readonly testSkipPatterns: readonly string[];
+  /** `--test-reporter` CLI value. */
+  readonly testReporter: string | undefined;
+  /** `--test-concurrency` CLI positive integer. */
+  readonly testConcurrency: number | undefined;
+  /** `--test-timeout` CLI positive integer (ms). */
+  readonly testTimeout: number | undefined;
   /** `--require` (`-r`): CommonJS modules preloaded from the working directory, in order. */
   readonly require: readonly string[];
   /** Command-line ESM preloads, keyed by their exact data URLs. Node awaits these after all requires. */
@@ -53,6 +67,8 @@ export interface NodeExecutionOptionsParse {
   readonly eval: string | undefined;
   /** Whether `-p` or `--print` was passed. */
   readonly print: boolean;
+  /** Whether `--test` CLI runner mode was passed. */
+  readonly test: boolean;
 }
 
 export const DEFAULT_NODE_EXECUTION_OPTIONS: NodeExecutionOptions = Object.freeze({
@@ -72,6 +88,13 @@ export const DEFAULT_NODE_EXECUTION_OPTIONS: NodeExecutionOptions = Object.freez
   stackTraceLimit: undefined,
   title: undefined,
   inputType: undefined,
+  stripTypes: undefined,
+  testOnly: false,
+  testNamePatterns: Object.freeze([]),
+  testSkipPatterns: Object.freeze([]),
+  testReporter: undefined,
+  testConcurrency: undefined,
+  testTimeout: undefined,
   require: Object.freeze([]),
   import: Object.freeze([]),
   conditions: Object.freeze([]),
@@ -155,11 +178,14 @@ export function readNodeExecutionOptions(
     sourceMaps, warnings, deprecation, throwDeprecation, traceDeprecation, traceWarnings,
     pendingDeprecation, extraInfoOnFatalException, zeroFillBuffers,
     networkFamilyAutoselection, networkFamilyAutoselectionAttemptTimeout,
-    dnsResultOrder, unhandledRejections, stackTraceLimit, title, inputType,
+    dnsResultOrder, unhandledRejections, stackTraceLimit, title, inputType, stripTypes,
+    testOnly, testReporter, testConcurrency, testTimeout,
   } = base;
   const require = [...base.require], imports = [...base.import], conditions = [...base.conditions], disableWarning = [...base.disableWarning];
+  const testNamePatterns = [...base.testNamePatterns], testSkipPatterns = [...base.testSkipPatterns];
   let evalCode: string | undefined;
   let print = false;
+  let test = false;
   let index = 0;
   let execArgvEnd: number | undefined;
   for (let argument = values[index]; argument !== undefined && argument.length > 1 && argument.startsWith("-"); argument = values[index]) {
@@ -188,6 +214,7 @@ export function readNodeExecutionOptions(
     if (argument === "--extra-info-on-fatal-exception" || argument === "--no-extra-info-on-fatal-exception") { extraInfoOnFatalException = argument === "--extra-info-on-fatal-exception"; continue; }
     if (argument === "--zero-fill-buffers" || argument === "--no-zero-fill-buffers") { zeroFillBuffers = argument === "--zero-fill-buffers"; continue; }
     if (argument === "--network-family-autoselection" || argument === "--no-network-family-autoselection") { networkFamilyAutoselection = argument === "--network-family-autoselection"; continue; }
+    if (argument === "--experimental-strip-types" || argument === "--no-experimental-strip-types") { stripTypes = argument === "--experimental-strip-types"; continue; }
 
     if (source === "command-line") {
       const envFile = COMMAND_LINE_ENV_FILES.find(name => argument === name || argument.startsWith(`${name}=`));
@@ -215,6 +242,28 @@ export function readNodeExecutionOptions(
           evalCode = next;
         }
         continue;
+      }
+      if (argument === "--test") { test = true; continue; }
+      if (argument === "--test-only") { testOnly = true; continue; }
+      const testName = readLongOption(argument, values, index, "--test-name-pattern");
+      if (testName.matched) { if (testName.value === undefined) return undefined; index = testName.nextIndex; testNamePatterns.push(testName.value); continue; }
+      const testSkip = readLongOption(argument, values, index, "--test-skip-pattern");
+      if (testSkip.matched) { if (testSkip.value === undefined) return undefined; index = testSkip.nextIndex; testSkipPatterns.push(testSkip.value); continue; }
+      const testRep = readLongOption(argument, values, index, "--test-reporter");
+      if (testRep.matched) { if (testRep.value === undefined) return undefined; index = testRep.nextIndex; testReporter = testRep.value; continue; }
+      const testConc = readLongOption(argument, values, index, "--test-concurrency");
+      if (testConc.matched) {
+        if (testConc.value === undefined) return undefined;
+        const parsed = parseDecimalInt(testConc.value, 1, MAX_INT32);
+        if (parsed === undefined) return undefined;
+        index = testConc.nextIndex; testConcurrency = parsed; continue;
+      }
+      const testTime = readLongOption(argument, values, index, "--test-timeout");
+      if (testTime.matched) {
+        if (testTime.value === undefined) return undefined;
+        const parsed = parseDecimalInt(testTime.value, 1, MAX_INT32);
+        if (parsed === undefined) return undefined;
+        index = testTime.nextIndex; testTimeout = parsed; continue;
       }
     }
 
@@ -257,12 +306,14 @@ export function readNodeExecutionOptions(
       sourceMaps, warnings, deprecation, throwDeprecation, traceDeprecation, traceWarnings,
       pendingDeprecation, extraInfoOnFatalException, zeroFillBuffers,
       networkFamilyAutoselection, networkFamilyAutoselectionAttemptTimeout,
-      dnsResultOrder, unhandledRejections, stackTraceLimit, title, inputType,
+      dnsResultOrder, unhandledRejections, stackTraceLimit, title, inputType, stripTypes,
+      testOnly, testNamePatterns, testSkipPatterns, testReporter, testConcurrency, testTimeout,
       require, import: imports, conditions, disableWarning,
     },
     end: index,
     execArgvEnd: execArgvEnd ?? index,
     eval: evalCode,
     print,
+    test,
   };
 }

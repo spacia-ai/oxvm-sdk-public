@@ -1,11 +1,10 @@
 import { exactKeys, integer, record } from "../../decode.js";
 import { VMError } from "../../errors.js";
 import { decodeJSIdentity, decodeDetachedSpawnVersion, JS_PROCESS_PROTOCOL_VERSION, NATIVE_BROKER_PROCESS_VERSION, protocol } from "../../js-process/codec.js";
-import { createBrokerRelay } from "../../js-process/broker-relay.js";
-import { isTrappableSignal } from "../../js-process/signals.js";
 import { TaskSignals } from "../js-process/task-signals.js";
 import { decodeNativeProcessProgram } from "../../userspace-command-abi.js";
 import { systemCaStartup } from "./android-system-ca.js";
+import { createNativeSyncChannel } from "./native-sync-channel.js";
 import { NativeThreadRouter } from "./thread-router.js";
 import { NATIVE_PROCESS_BOOTSTRAP_VERSION } from "./thread-metadata.js";
 import { decodeTimerServicesVersion } from "../../js-process/timer-clock.js";
@@ -13,10 +12,14 @@ import { NATIVE_OPERATION_SET } from "./versions.js";
 
 const MAX_NATIVE_PROCESSES = 32;
 const STANDBY_POOL_TARGET = 3;
-// Keep the large compiler payload out of the bounded bootstrap handshake.
+// Keep the large compiler and optional codec payloads out of the bounded bootstrap handshake.
 const modules = import("./compiler-modules.js").then(module => module.modules);
+const optionalCodecs: Promise<readonly [WebAssembly.Module | null, WebAssembly.Module | null, WebAssembly.Module | null]> = import("./codec-modules.js")
+  .then(module => module.codecModules)
+  .catch(() => [null, null, null] as const);
 // Retain a prefetch failure for later spawns without an unhandled rejection.
 void modules.catch(() => undefined);
+void optionalCodecs.catch(() => undefined);
 let attached = false;
 
 interface StandbyWorker {
@@ -90,11 +93,11 @@ self.onmessage = (event: MessageEvent<unknown>) => {
       if (command["version"] !== NATIVE_BROKER_PROCESS_VERSION || command["type"] !== "spawn" || reserved >= MAX_NATIVE_PROCESSES) protocol("Invalid native process launch");
       const pid = integer(command["pid"], "native PID", 1, 0x7fff_ffff);
       reserved++;
-      void modules.then(([compiler, parser]) => {
+      void Promise.all([modules, optionalCodecs]).then(([[compiler, parser], [brotliModule, sqliteModule, zstdModule]]) => {
         if (!open) { reserved--; connection.close(); return; }
         modulesReady = true;
         const worker = claimWorker(pid);
-        serve(connection, pid, worker, workers, compiler, parser, threads, () => { reserved--; fillStandby(); });
+        serve(connection, pid, worker, workers, compiler, parser, brotliModule, sqliteModule, zstdModule, threads, () => { reserved--; fillStandby(); });
         fillStandby();
       }).catch((error: unknown) => { reserved--; connection.postMessage({ version: NATIVE_BROKER_PROCESS_VERSION, type: "error", message: error instanceof Error ? error.message : "Native runtime initialization failed" }); connection.close(); });
     } catch (error) { connection.postMessage({ version: NATIVE_BROKER_PROCESS_VERSION, type: "error", message: error instanceof Error ? error.message : "Native broker failed" }); connection.close(); }
@@ -116,40 +119,32 @@ function serve(
   workers: Set<Worker>,
   compilerModule: WebAssembly.Module,
   httpParserModule: WebAssembly.Module,
+  brotliModule: WebAssembly.Module | null,
+  sqliteModule: WebAssembly.Module | null,
+  zstdModule: WebAssembly.Module | null,
   threads: NativeThreadRouter,
   retired: () => void,
 ): void {
   workers.add(worker);
-  let stopped = false, started = false;
+  let stopped = false, started = false, postedToWorker = false;
   let routing: ReturnType<NativeThreadRouter["attach"]> | undefined;
-  let signals: TaskSignals | undefined;
+  let pendingServicePort: MessagePort | undefined;
+  let pendingAttentionPort: MessagePort | null = null;
   const stop = () => {
     if (stopped) return; stopped = true; routing?.dispose(); retired(); worker.terminate();
-    workers.delete(worker); relay.close(); connection.close();
+    workers.delete(worker);
+    if (!postedToWorker) {
+      pendingServicePort?.close();
+      pendingAttentionPort?.close();
+      syncChannel.signalPort.close();
+    }
+    syncChannel.close(); connection.close();
   };
   const fail = (error: unknown) => { connection.postMessage({ version: NATIVE_BROKER_PROCESS_VERSION, type: "error", message: error instanceof Error ? error.message : "Native transport failed" }); stop(); };
-  // Shared memory stays on this origin: the relay core forwards each Linux request asynchronously (broker-relay.ts).
-  // For proxy-backed `NoAddons` launches, host-caught signals arrive as `signal-notice` messages on the service port
-  // and signal exits travel upstream as `signaled` (matching the module frame broker).
-  const relay = createBrokerRelay({
-    fail,
-    control: message => {
-      if (signals === undefined || message["type"] !== "signal-notice") return false;
-      exactKeys(message, ["version", "type", "signal", "interrupt", "code", "sender", "uid", "value"]);
-      const signal = message["signal"], interrupt = message["interrupt"], value = message["value"];
-      if (message["version"] !== JS_PROCESS_PROTOCOL_VERSION || !isTrappableSignal(signal) || typeof interrupt !== "boolean" || typeof value !== "bigint" || value < 0n || value > 0xffff_ffff_ffff_ffffn) protocol("Malformed native signal notice");
-      const details = { code: integer(message["code"], "signal code", -0x8000_0000, 0x7fff_ffff), sender: integer(message["sender"], "signal sender", 0, 0x7fff_ffff), uid: integer(message["uid"], "signal uid", 0, 0xffff_ffff), value };
-      signals.deliver({ signal, interrupt, details });
-      relay.post({ version: JS_PROCESS_PROTOCOL_VERSION, type: "signal" });
-      return true;
-    },
-    local: message => {
-      if (signals === undefined || message["type"] !== "signaled") return false;
-      exactKeys(message, ["version", "type", "signal"]);
-      if (message["version"] !== JS_PROCESS_PROTOCOL_VERSION || !isTrappableSignal(message["signal"])) protocol("Malformed native signal exit");
-      return true;
-    },
-  });
+  // Shared memory stays on this origin: `process.worker` talks directly to the Userspace worker on `servicePort`
+  // (zero broker hop on requests and normal async replies), while sync replies and proxy signal notices arrive
+  // FIFO on `syncPort` to write `mailbox` / `TaskSignals` here (`native-sync-channel.ts`).
+  const syncChannel = createNativeSyncChannel(fail);
   worker.onmessage = (event: MessageEvent<unknown>) => {
     try {
       const input = record(event.data, "native process event");
@@ -170,19 +165,48 @@ function serve(
     try {
       const request = record(event.data, "native worker command");
       if (request["type"] === "stop") { exactKeys(request, ["version", "type"]); if (request["version"] !== NATIVE_BROKER_PROCESS_VERSION) protocol("Native stop version mismatch"); stop(); return; }
-      exactKeys(request, ["version", "type", "value", "port", "attention"]);
-      const notices = request["attention"];
-      if (request["version"] !== NATIVE_BROKER_PROCESS_VERSION || request["type"] !== "start" || !(request["port"] instanceof MessagePort) || notices !== null && !(notices instanceof MessagePort) || started) protocol("Invalid native startup");
-      started = true; relay.attach(request["port"], notices);
+      exactKeys(request, ["version", "type", "value", "port", "syncPort", "attention"]);
+      const servicePort = request["port"], syncPort = request["syncPort"], notices = request["attention"];
+      if (request["version"] !== NATIVE_BROKER_PROCESS_VERSION || request["type"] !== "start" || !(servicePort instanceof MessagePort) || !(syncPort instanceof MessagePort) || notices !== null && !(notices instanceof MessagePort) || started) protocol("Invalid native startup");
+      started = true;
+      pendingServicePort = servicePort;
+      pendingAttentionPort = notices;
       const bootstrap = record(request["value"], "native worker startup"); exactKeys(bootstrap, ["version", "type", "port", "generation", "id", "program"], ["transforms", "detachedSpawnVersion", "timerServicesVersion"]);
-      if (bootstrap["version"] !== JS_PROCESS_PROTOCOL_VERSION || bootstrap["type"] !== "start" || bootstrap["port"] !== request["port"]) protocol("Invalid native worker startup");
+      if (bootstrap["version"] !== JS_PROCESS_PROTOCOL_VERSION || bootstrap["type"] !== "start" || bootstrap["port"] !== servicePort) protocol("Invalid native worker startup");
       decodeDetachedSpawnVersion(bootstrap["detachedSpawnVersion"]);
       decodeTimerServicesVersion(bootstrap["timerServicesVersion"]);
       const identity = decodeJSIdentity(bootstrap["generation"], bootstrap["id"]), program = decodeNativeProcessProgram(bootstrap["program"]);
-      if (program.hostMode.kind === "proxy") signals = new TaskSignals();
+      const signals = program.hostMode.kind === "proxy" ? new TaskSignals() : undefined;
+      syncChannel.attach(syncPort, signals);
       routing = threads.attach(identity, program.context, (threadControl, threadData, systemCa) => {
         if (stopped) return;
-        worker.postMessage({ ...bootstrap, version: NATIVE_PROCESS_BOOTSTRAP_VERSION, port: relay.port, mailbox: relay.mailbox, signals: signals?.buffer ?? null, compilerModule, httpParserModule, threadControl, threadData, systemCa }, [relay.port, threadControl, ...(threadData === null ? [] : [threadData.port, ...threadData.transfers])]);
+        postedToWorker = true;
+        pendingServicePort = undefined;
+        pendingAttentionPort = null;
+        const transfer: Transferable[] = [
+          servicePort,
+          syncChannel.signalPort,
+          ...(notices === null ? [] : [notices]),
+          threadControl,
+          ...(threadData === null ? [] : [threadData.port, ...threadData.transfers]),
+        ];
+        worker.postMessage({
+          ...bootstrap,
+          version: NATIVE_PROCESS_BOOTSTRAP_VERSION,
+          port: servicePort,
+          signalPort: syncChannel.signalPort,
+          attention: notices,
+          mailbox: syncChannel.mailbox,
+          signals: signals?.buffer ?? null,
+          compilerModule,
+          httpParserModule,
+          ...(brotliModule === null ? {} : { brotliModule }),
+          ...(sqliteModule === null ? {} : { sqliteModule }),
+          ...(zstdModule === null ? {} : { zstdModule }),
+          threadControl,
+          threadData,
+          systemCa,
+        }, transfer);
       }, fail, systemCaStartup(program.profile));
     } catch (error) { fail(error); }
   };

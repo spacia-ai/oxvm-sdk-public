@@ -86,3 +86,16 @@ it("transfers a fresh positional write record while preserving caller bytes and 
     client.dispose(); channel.port2.close();
   }
 });
+
+it("Writer grows across buffer boundaries cleanly for u8, u32, u64, and strings", () => {
+  const writer = new Writer();
+  const strings = Array.from({ length: 40 }, (_, i) => `entry-${String(i).padStart(4, "0")}-${"x".repeat(i % 13)}`);
+  writer.strings(strings).u8(0xab).u32(0x1234_5678).u64(0x0123_4567_89ab_cdefn);
+  const encoded = writer.finish();
+  const reader = new Reader(encoded);
+  expect(reader.strings()).toEqual(strings);
+  expect(reader.u8()).toBe(0xab);
+  expect(reader.u32()).toBe(0x1234_5678);
+  expect(reader.u64()).toBe(0x0123_4567_89ab_cdefn);
+  reader.end();
+});

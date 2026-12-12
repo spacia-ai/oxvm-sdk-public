@@ -4,7 +4,7 @@ import { descriptor, JS_MAX_IO_BYTES, type LinuxOperation, type LinuxResult, noV
 import { fileBatchOperation } from "./file-batch.js";
 import { integer } from "../decode.js";
 
-const BigInt = globalThis.BigInt, DataView = globalThis.DataView;
+const BigInt = globalThis.BigInt, DataView = globalThis.DataView, utf8Decoder = new TextDecoder();
 export const files = {
   pollPipes: (entries: readonly { readonly fd: number; readonly events: 1 | 4 }[]) => {
     if (entries.length === 0 || entries.length > 16 || new Set(entries.map(entry => entry.fd)).size !== entries.length) protocol("Invalid ordered pipe descriptor count");
@@ -72,7 +72,7 @@ export const files = {
   pipe: () => operation(22, new Writer(), result => { if (result.value !== 0n || result.bytes.byteLength !== 8) protocol("Invalid Linux pipe result"); const r = new Reader(result.bytes); return [descriptor(r.u32()), descriptor(r.u32())] as const; }),
   stat: (path: LinuxPath, follow = true) => operation(follow ? 4 : 6, new Writer().path(path), decodeStat),
   fstat: (fd: number) => operation(5, new Writer().u64(fd), decodeStat),
-  realpath: (path: LinuxPath) => operation(65536, new Writer().path(path), result => new TextDecoder().decode(result.bytes)),
+  realpath: (path: LinuxPath) => operation(65536, new Writer().path(path), result => utf8Decoder.decode(result.bytes)),
   pathInfo: (path: LinuxPath) => operation(65545, new Writer().path(path), result => {
     if (result.value !== 0n) protocol("Invalid canonical metadata result");
     const reader = new Reader(result.bytes);
@@ -118,7 +118,7 @@ function fileLength(length: bigint | number): bigint {
 }
 function decodeLinkTarget(result: LinuxResult): string {
   if (result.bytes.byteLength === 0 || result.bytes.byteLength > 4095 || result.value !== BigInt(result.bytes.byteLength)) protocol("Invalid Linux readlink result");
-  return new TextDecoder().decode(result.bytes);
+  return utf8Decoder.decode(result.bytes);
 }
 export function decodeStat(result: LinuxResult): LinuxFileStat & { readonly rdev: bigint; readonly blockSize: bigint; readonly blocks: bigint } {
   if (result.value !== 0n || result.bytes.byteLength !== 144) protocol("Invalid Linux stat result");
@@ -146,5 +146,5 @@ export function decodeDirents(result: LinuxResult, maxBytes: number): readonly D
 }
 const GETDENTS_BYTES = 64 * 1024;
 function decodeEntries(result: LinuxResult): readonly LinuxDirectoryEntry[] {
-  return decodeDirents(result, GETDENTS_BYTES).map(record => ({ nameBytes: record.nameBytes, name: new TextDecoder().decode(record.nameBytes), type: record.type }));
+  return decodeDirents(result, GETDENTS_BYTES).map(record => ({ nameBytes: record.nameBytes, name: utf8Decoder.decode(record.nameBytes), type: record.type }));
 }

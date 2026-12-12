@@ -824,7 +824,11 @@ Behaviour that changed for a program already on the fast path:
 
 Still placed in full Linux on the launch after their first use: `cluster`, `node:test`,
 `node:sea`, inspector sessions, `process.setuid` and the other identity setters,
-`process.dlopen`, `process.execve` and `process.abort`.
+`process.dlopen`, `process.execve` and `process.abort`. Native broker protocol 5 (native bootstrap
+22) splits native process IPC into a direct `servicePort` plus a broker-only `syncPort` and adds
+fast-path `new Worker(code, { eval: true })`, in-process `node:zlib` Brotli (`brotli-wasm`), and
+in-process `node:sqlite` (`@sqlite.org/sqlite-wasm` over the VM's Linux VFS; `loadExtension` stays
+refused with `FEATURE_NOT_AVAILABLE`).
 
 ## Engine release schema 6: the shared Userspace engine
 
@@ -862,3 +866,12 @@ x86-64 vs `target: "android-arm64"`) and cross-origin isolation (`_shared.wasm` 
 isolated with `SharedArrayBuffer`). `oxvm assets install` stages all eight modules under
 `runtime/`. Serve `.wasm` modules with cacheable `Cache-Control` headers so browsers can
 populate V8's compiled Wasm code cache on warm reloads.
+
+## Userspace API 162: compound VFS operations (`OXJR 6`) and immediate submit
+
+Userspace API 162 pairs `OXJR 6` (bounded compound file operations `65560..=65563`:
+`compound-read-file`, `compound-write-file`, `compound-read-dir`, and `compound-remove-tree`),
+`OXJT 26`, and the `oxidevm_userspace_js_submit_immediate` Wasm export across the engine and SDK.
+Deploy matching engine and SDK builds; mismatched `OXJR` or `USERSPACE_API_VERSION` peers fail
+loudly at initialization or admission. `decodeJSProcessTrace` continues to read historical `OXJT`
+15–25 traces alongside `OXJT 26`.

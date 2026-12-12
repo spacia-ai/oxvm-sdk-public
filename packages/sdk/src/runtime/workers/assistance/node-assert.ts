@@ -1,7 +1,9 @@
 import assertions from "assert/";
+import { isPartialDeepStrictEqual, type PartialCompareOptions } from "./node-assert-partial.ts";
 import { unavailableNodeApi } from "./node-capability.ts";
 
 type Callable = (...args: unknown[]) => unknown;
+
 function callable(value: unknown): value is Callable { return typeof value === "function"; }
 if (!callable(assertions)) throw new TypeError("Invalid assertion compatibility package");
 const assertion = assertions;
@@ -11,23 +13,123 @@ function operation(name: string): Callable {
   return value;
 }
 
+const AssertionErrorCtor = operation("AssertionError");
+
+function describeUnknown(value: unknown): string {
+  if (typeof value === "string") return value;
+  if (typeof value === "number" || typeof value === "boolean" || typeof value === "bigint" || value === null || value === undefined) return String(value);
+  if (typeof value === "symbol") return value.toString();
+  return Object.prototype.toString.call(value);
+}
+
+function createAssertionError(actual: unknown, expected: unknown, message: unknown, operator: string, stackStartFn: Callable): Error {
+  if (message instanceof Error) return message;
+  const constructed: unknown = Reflect.construct(AssertionErrorCtor, [{
+    actual,
+    expected,
+    operator,
+    stackStartFn,
+    ...(message !== undefined ? { message: describeUnknown(message) } : {}),
+  }]);
+  if (constructed instanceof Error) return constructed;
+  return new Error(typeof message === "string" ? message : `Expected values to be ${operator}`);
+}
+
+function makePartialDeepStrictEqual(options: PartialCompareOptions = {}) {
+  return function partialDeepStrictEqual(actual: unknown, expected: unknown, message?: unknown): void {
+    if (!isPartialDeepStrictEqual(actual, expected, options)) {
+      throw createAssertionError(actual, expected, message, "partialDeepStrictEqual", partialDeepStrictEqual);
+    }
+  };
+}
+
+const defaultPartialDeepStrictEqual = makePartialDeepStrictEqual();
+
+const equalOp = operation("equal");
+const notEqualOp = operation("notEqual");
+const strictEqualOp = operation("strictEqual");
+const notStrictEqualOp = operation("notStrictEqual");
+const deepEqualOp = operation("deepEqual");
+const notDeepEqualOp = operation("notDeepEqual");
+const deepStrictEqualOp = operation("deepStrictEqual");
+const notDeepStrictEqualOp = operation("notDeepStrictEqual");
+const failOp = operation("fail");
+const throwsOp = operation("throws");
+const doesNotThrowOp = operation("doesNotThrow");
+const rejectsOp = operation("rejects");
+const doesNotRejectOp = operation("doesNotReject");
+const ifErrorOp = operation("ifError");
+const matchOp = operation("match");
+const doesNotMatchOp = operation("doesNotMatch");
+
+interface ParsedAssertOptions {
+  readonly strict: boolean;
+  readonly skipPrototype: boolean;
+}
+
+function parseAssertOptions(options: unknown): ParsedAssertOptions {
+  if (options === undefined) return { strict: true, skipPrototype: false };
+  if (typeof options !== "object" || options === null) {
+    throw Object.assign(new TypeError("The \"options\" argument must be of type object"), { code: "ERR_INVALID_ARG_TYPE" });
+  }
+  const diff: unknown = Reflect.get(options, "diff");
+  if (diff !== undefined && diff !== "simple" && diff !== "full") {
+    throw Object.assign(new TypeError(`The property 'options.diff' must be one of: 'simple', 'full'. Received ${describeUnknown(diff)}`), { code: "ERR_INVALID_ARG_VALUE" });
+  }
+  const strictValue: unknown = Reflect.get(options, "strict");
+  const skipProtoValue: unknown = Reflect.get(options, "skipPrototype");
+  return {
+    strict: strictValue === undefined ? true : Boolean(strictValue),
+    skipPrototype: Boolean(skipProtoValue),
+  };
+}
+
+export class Assert {
+  readonly #strict: boolean;
+  readonly #partial: (actual: unknown, expected: unknown, message?: unknown) => void;
+
+  constructor(options?: unknown) {
+    const parsed = parseAssertOptions(options);
+    this.#strict = parsed.strict;
+    this.#partial = makePartialDeepStrictEqual({ skipPrototype: parsed.skipPrototype });
+  }
+
+  ok(...args: unknown[]): unknown { return assertion(...args); }
+  fail(...args: unknown[]): unknown { return failOp(...args); }
+  equal(...args: unknown[]): unknown { return this.#strict ? strictEqualOp(...args) : equalOp(...args); }
+  notEqual(...args: unknown[]): unknown { return this.#strict ? notStrictEqualOp(...args) : notEqualOp(...args); }
+  strictEqual(...args: unknown[]): unknown { return strictEqualOp(...args); }
+  notStrictEqual(...args: unknown[]): unknown { return notStrictEqualOp(...args); }
+  deepEqual(...args: unknown[]): unknown { return this.#strict ? deepStrictEqualOp(...args) : deepEqualOp(...args); }
+  notDeepEqual(...args: unknown[]): unknown { return this.#strict ? notDeepStrictEqualOp(...args) : notDeepEqualOp(...args); }
+  deepStrictEqual(...args: unknown[]): unknown { return deepStrictEqualOp(...args); }
+  notDeepStrictEqual(...args: unknown[]): unknown { return notDeepStrictEqualOp(...args); }
+  partialDeepStrictEqual(actual: unknown, expected: unknown, message?: unknown): void {
+    this.#partial(actual, expected, message);
+  }
+  throws(...args: unknown[]): unknown { return throwsOp(...args); }
+  doesNotThrow(...args: unknown[]): unknown { return doesNotThrowOp(...args); }
+  rejects(...args: unknown[]): unknown { return rejectsOp(...args); }
+  doesNotReject(...args: unknown[]): unknown { return doesNotRejectOp(...args); }
+  ifError(...args: unknown[]): unknown { return ifErrorOp(...args); }
+  match(...args: unknown[]): unknown { return matchOp(...args); }
+  doesNotMatch(...args: unknown[]): unknown { return doesNotMatchOp(...args); }
+}
+
 // Validate the pinned package boundary; retain its callable aliases, exception
 // identities and original values rather than serializing assertion operands.
 const members = {
-  Assert: function Assert(): never { return unavailableNodeApi("assert.Assert"); },
+  Assert,
   CallTracker: function CallTracker(): never { return unavailableNodeApi("assert.CallTracker"); },
-  partialDeepStrictEqual: (...args: unknown[]): never => {
-    void args;
-    return unavailableNodeApi("assert.partialDeepStrictEqual");
-  },
-  AssertionError: operation("AssertionError"), fail: operation("fail"),
-  equal: operation("equal"), notEqual: operation("notEqual"),
-  strictEqual: operation("strictEqual"), notStrictEqual: operation("notStrictEqual"),
-  deepEqual: operation("deepEqual"), notDeepEqual: operation("notDeepEqual"),
-  deepStrictEqual: operation("deepStrictEqual"), notDeepStrictEqual: operation("notDeepStrictEqual"),
-  throws: operation("throws"), doesNotThrow: operation("doesNotThrow"),
-  rejects: operation("rejects"), doesNotReject: operation("doesNotReject"),
-  ifError: operation("ifError"), match: operation("match"), doesNotMatch: operation("doesNotMatch"),
+  partialDeepStrictEqual: defaultPartialDeepStrictEqual,
+  AssertionError: AssertionErrorCtor, fail: failOp,
+  equal: equalOp, notEqual: notEqualOp,
+  strictEqual: strictEqualOp, notStrictEqual: notStrictEqualOp,
+  deepEqual: deepEqualOp, notDeepEqual: notDeepEqualOp,
+  deepStrictEqual: deepStrictEqualOp, notDeepStrictEqual: notDeepStrictEqualOp,
+  throws: throwsOp, doesNotThrow: doesNotThrowOp,
+  rejects: rejectsOp, doesNotReject: doesNotRejectOp,
+  ifError: ifErrorOp, match: matchOp, doesNotMatch: doesNotMatchOp,
 };
 const strict = Object.assign(operation("strict"), members, {
   ok: assertion, equal: members.strictEqual, notEqual: members.notStrictEqual,

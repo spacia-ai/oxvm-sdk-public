@@ -13,8 +13,9 @@ import { checkNodeCaEnvironment, decodeNodeCa, readNodeCa, readNodeCaBody, type 
 export const NATIVE_EVAL_MAX_UNITS = 256 * 1024;
 export const NATIVE_EVAL_ENTRY = "[worker eval]";
 export const NATIVE_CLI_EVAL_ENTRY = "[eval]";
+export const NATIVE_TEST_ENTRY = "[test]";
 /** `probe`: a sealed trial load of the add-on at the entry path; no application code runs (ADR 0026). */
-export type NativeProcessSource = { readonly kind: "file" } | { readonly kind: "eval"; readonly code: string } | { readonly kind: "probe" };
+export type NativeProcessSource = { readonly kind: "file" } | { readonly kind: "eval"; readonly code: string } | { readonly kind: "probe" } | { readonly kind: "test" };
 
 /** Eval source is a JavaScript string, whose unpaired UTF-16 units must survive transport. */
 export function encodeNativeEvalSource(value: unknown): Uint8Array {
@@ -40,6 +41,7 @@ function decodeNativeSource(input: unknown): NativeProcessSource {
   const source = record(input, "native program source");
   if (source["kind"] === "file") { exactKeys(source, ["kind"]); return { kind: "file" }; }
   if (source["kind"] === "probe") { exactKeys(source, ["kind"]); return { kind: "probe" }; }
+  if (source["kind"] === "test") { exactKeys(source, ["kind"]); return { kind: "test" }; }
   if (source["kind"] !== "eval") protocol("Unknown native program source");
   exactKeys(source, ["kind", "code"]);
   const code = string(source["code"], "native eval source");
@@ -169,9 +171,9 @@ export function decodeUserspaceCommandRequest(bytes: Uint8Array): UserspaceComma
   } else if (tag === 1) {
     const token = r.u64(); if (token === 0n || token > 0xffff_ffffn) protocol("Invalid JS worker token"); program = { kind: "worker", token };
   } else if (tag === 2) {
-    const sourceTag = r.u8(); if (sourceTag > 2) protocol("Unknown native entry kind");
-    const rawEntry = sourceTag === 1 ? NATIVE_EVAL_ENTRY : r.text(4095);
-    const source = sourceTag === 0 ? { kind: "file" } : sourceTag === 2 ? { kind: "probe" } : { kind: "eval", code: decodeNativeEvalSource(r.blob(NATIVE_EVAL_MAX_UNITS * 2)) };
+    const sourceTag = r.u8(); if (sourceTag > 3) protocol("Unknown native entry kind");
+    const rawEntry = sourceTag === 1 ? NATIVE_EVAL_ENTRY : sourceTag === 3 ? NATIVE_TEST_ENTRY : r.text(4095);
+    const source = sourceTag === 0 ? { kind: "file" } : sourceTag === 2 ? { kind: "probe" } : sourceTag === 3 ? { kind: "test" } : { kind: "eval", code: decodeNativeEvalSource(r.blob(NATIVE_EVAL_MAX_UNITS * 2)) };
     const bridgeFds = version === 26 ? null : { input: r.u32(), output: r.u32() };
     const runtime = r.u8(), executable = r.text(4095), runtimeSHA256 = r.text(64), identity = r.text(255);
     if (version !== 26 && ((version === 22) !== (identity === ANDROID_ADDON_PROFILE) || (version === 23) !== (identity === ANDROID_CA_PROFILE) || (version === 25) !== (identity === LINUX_CA_PROFILE))) protocol("JS launch record version mismatch");
@@ -390,9 +392,11 @@ export function decodeNativeProcessProgram(input: unknown): Extract<UserspaceCom
   } else protocol("Unknown native environment context");
   if (source.kind === "eval" && context.kind !== "thread" && context.kind !== "main") protocol("Eval source requires a native main or worker context");
   if (source.kind === "probe" && context.kind !== "main") protocol("A trial load runs as a main native process");
-  // A program's entry is workspace source or qualified image code; inline CLI eval uses `[eval]`, worker eval uses `[worker eval]`; a trial load's is its add-on.
+  if (source.kind === "test" && context.kind !== "main") protocol("A test runner launch runs as a main native process");
+  // A program's entry is workspace source or qualified image code; inline CLI eval uses `[eval]`, worker eval uses `[worker eval]`, `--test` uses `[test]`; a trial load's is its add-on.
   const entryValid = source.kind === "eval"
     ? entry === (context.kind === "main" ? NATIVE_CLI_EVAL_ENTRY : NATIVE_EVAL_ENTRY)
+    : source.kind === "test" ? entry === NATIVE_TEST_ENTRY
     : source.kind === "probe" ? addons[0]?.path === entry
     : workspacePath(entry) || canonicalPath(entry) && insideRoot(entry, roots.filter(root => root.kind === "image"));
   if (program["kind"] !== "native-node" || !entryValid || entry.length >= 4096

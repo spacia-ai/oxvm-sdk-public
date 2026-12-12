@@ -13,12 +13,13 @@ import { createNativeFileService, nodeError } from "./files.js";
 import { linuxErrnoCode } from "../../linux-errno.js";
 import { processOperations } from "../../js-process/process.js";
 import { networkInterfaces } from "./network-interfaces.js";
-import { nodeResult } from "../assistance/node-file-operations.js";
+import { nodeResult, type CompoundFilePort, type CompoundFileReply, type CompoundFileStep } from "../assistance/node-file-operations.js";
 import { createNativeUnixSockets } from "./unix-sockets.js";
 
 /** The Linux transport implements the shared runtime port without broker identities. */
 export class NativeProcessIO implements ProcessRuntimeIO {
   readonly openModes = { copy: 10, noFollow: true } as const;
+  readonly compoundFiles: CompoundFilePort;
   readonly unixSockets;
   readonly #files;
   readonly #children;
@@ -34,6 +35,16 @@ export class NativeProcessIO implements ProcessRuntimeIO {
   #exception: ((error: unknown, origin: ExceptionOrigin, promise?: Promise<unknown>) => boolean) | undefined;
   constructor(readonly client: LinuxClient, readonly events: { readonly detachedSpawnVersion?: typeof JS_DETACHED_SPAWN_VERSION; post(event: unknown): void; failed(error: unknown): void; externalPending(): boolean; exiting?(code: number): void; signalExit?(signal: number): void; watchSignal?(signal: number, watching: boolean): void; readonly fork?: { readonly control: MessagePort; readonly executable: string } }, readonly stdio: readonly [number, number, number] = [0, 1, 2]) {
     this.#files = createNativeFileService(client);
+    this.compoundFiles = {
+      callSync: (step: CompoundFileStep): CompoundFileReply => this.#files.compound.callSync(step),
+      call: async (step: CompoundFileStep): Promise<CompoundFileReply> => {
+        const release = this.retain();
+        try {
+          const result = await this.#files.compound.call(step);
+          return await new Promise<CompoundFileReply>(resolve => { this.#schedule(() => resolve(result)); });
+        } finally { release(); }
+      },
+    };
     this.unixSockets = createNativeUnixSockets(client);
     this.#children = new NativeChildrenIO(client, error => this.fail(error), callback => this.#schedule(callback), events.fork);
     if (events.detachedSpawnVersion === JS_DETACHED_SPAWN_VERSION) {
@@ -88,15 +99,21 @@ export class NativeProcessIO implements ProcessRuntimeIO {
       return nodeResult({ ...nodeError(error, args[0]), syscall: error.stage === "path-search" ? "spawn-path-search" : "spawn" });
     }
   }
-  async call(input: AssistanceOperation, referenced = true, signal?: AbortSignal): Promise<AssistanceResult> {
+  async callRaw(input: AssistanceOperation, referenced = true, signal?: AbortSignal): Promise<AssistanceResult> {
     if (signal !== undefined && input.kind !== "socket-connect-local") throw new VMError("FEATURE_NOT_AVAILABLE", "Per-operation cancellation is only qualified for socket connect");
     const release = referenced ? this.retain() : () => undefined;
     try {
-      const result = input.kind === "spawn" ? this.#children.spawn(input)
+      return input.kind === "spawn" ? this.#children.spawn(input)
         : input.kind === "stdin" || input.kind === "close-stdin" || input.kind === "signal" || input.kind === "ack" ? await this.#children.call(input) : await this.#files.call(input, signal);
-      return await new Promise<AssistanceResult>(resolve => { this.#schedule(() => resolve(result)); });
     } catch (error) { return nodeError(error, input); }
     finally { release(); }
+  }
+  async call(input: AssistanceOperation, referenced = true, signal?: AbortSignal): Promise<AssistanceResult> {
+    const result = await this.callRaw(input, referenced, signal);
+    const release = referenced ? this.retain() : () => undefined;
+    try {
+      return await new Promise<AssistanceResult>(resolve => { this.#schedule(() => resolve(result)); });
+    } finally { release(); }
   }
   output(stream: "stdout" | "stderr", bytes: Uint8Array): void {
     const release = this.retain();

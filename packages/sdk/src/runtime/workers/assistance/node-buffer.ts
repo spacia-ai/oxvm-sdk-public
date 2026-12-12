@@ -1,5 +1,6 @@
 import { VMError } from "../../errors.ts";
 import { createNodeBase64 } from "./node-base64.js";
+import { transcodeBuffer } from "./node-buffer-transcode.ts";
 
 /** The `buffer` builtin: the Buffer implementation plus Node's other exports,
  * the platform's Blob and File, base64 helpers and the encoding probes. */
@@ -40,7 +41,7 @@ export function createNodeBuffer(globals: unknown, buffer: object, runtime: "nod
       if (typeof url === "symbol") throw new TypeError("Cannot convert a Symbol value to a string");
       return undefined;
     },
-    transcode: (): never => { throw new VMError("FEATURE_NOT_AVAILABLE", "buffer.transcode is not supported", { builtin: "buffer", export: "transcode" }); },
+    transcode: transcodeBuffer,
   });
 }
 

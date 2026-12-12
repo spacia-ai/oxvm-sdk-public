@@ -35,12 +35,7 @@ function randomFillSync<T extends ArrayBufferView>(buffer: T, offset = 0, size?:
   return buffer;
 }
 
-const refuse = (name: string): ((...args: unknown[]) => never) => () => {
-  throw new VMError("FEATURE_NOT_AVAILABLE", `crypto.${name} is not supported in the assisted process`, { builtin: "crypto", export: name });
-};
-
-/** Real random integers and fills from platform entropy. Certificate parsing is not provided and refuses. */
+/** Real random integers and fills from platform entropy. */
 export const cryptoExtras = Object.freeze({
   randomInt, randomFillSync,
-  X509Certificate: refuse("X509Certificate"),
 });

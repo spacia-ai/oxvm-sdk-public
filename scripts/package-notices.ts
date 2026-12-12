@@ -55,6 +55,11 @@ export async function generatePackageNotices(root: string, name: "sdk" | "cli"):
         assert.equal(owner["version"], version, "Native esbuild and its source license differ");
         sections.push(await readFile(join(root, "packages/sdk/node_modules/esbuild/LICENSE.md"), "utf8"));
       }
+      if (sections.length === 0 && packageName === "@tootallnate/zstd-wasm" && selected === "MIT") {
+        const zstdLicense = await readFile(join(installed, "c/ZSTD-LICENSE"), "utf8");
+        assert(zstdLicense.length > 100 && zstdLicense.includes("BSD License"), `Missing Zstandard license text: ${key}`);
+        sections.push(`c/ZSTD-LICENSE\n${zstdLicense}`);
+      }
       assert(sections.some(section => section.length > 100), `Missing complete license text: ${key}`);
       notices.push(`${key}\nDeclared: ${declared}\nSelected: ${selected}\n${sections.join("\n")}\n`);
       components.push({ type: "library", name: packageName, version, "bom-ref": `npm:${key}`, licenses: [{ expression: selected }], properties: [{ name: "oxidevm:declared-license", value: declared }, { name: "oxidevm:use", value: "production install dependency closure; bundled code retains notices" }] });

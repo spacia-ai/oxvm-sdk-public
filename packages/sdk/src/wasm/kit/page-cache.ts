@@ -178,6 +178,12 @@ export class FilePageCache {
     return copied;
   }
 
+  /**
+   * Caches `length` bytes at `position` as dirty data. A page that the write covers only partly and whose
+   * existing bytes are neither cached nor known to lie past EOF is loaded with `fillPartialPage`; without
+   * one, the write stops before that page and returns the bytes cached so far, so the caller can write the
+   * rest through to the host instead of flushing zeros over bytes it never read.
+   */
   writeRange(
     path: string,
     position: number,
@@ -199,7 +205,9 @@ export class FilePageCache {
         const pageOffset = pageIndex * this.#pageBytes;
         const overwritesWhole = offsetInPage === 0 && chunk === this.#pageBytes;
         const pastKnownEof = file.size !== undefined && pageOffset >= file.size;
-        const initial = !overwritesWhole && !pastKnownEof && fillPartialPage !== undefined
+        const needsExisting = !overwritesWhole && !pastKnownEof;
+        if (needsExisting && fillPartialPage === undefined) break;
+        const initial = needsExisting && fillPartialPage !== undefined
           ? fillPartialPage(pageOffset, this.#pageBytes)
           : new Uint8Array(0);
         slot = this.#insertPage(path, file, pageIndex, initial);
@@ -219,6 +227,7 @@ export class FilePageCache {
       written += chunk;
       cursor += chunk;
     }
+    if (written === 0) return 0;
     if (cursor > file.writtenEnd) file.writtenEnd = cursor;
     if (file.size !== undefined && cursor > file.size) {
       file.size = cursor;
@@ -323,9 +332,13 @@ export class FilePageCache {
         file.pages.delete(pageIndex);
         this.#lru.delete(lruKey(path, pageIndex));
         this.#totalBytes -= slot.data.byteLength;
-      } else if (pageIndex === keepPages - 1) {
-        const tail = length - pageIndex * this.#pageBytes;
-        if (tail < slot.validLength) {
+      } else {
+        const tail = Math.min(this.#pageBytes, length - pageIndex * this.#pageBytes);
+        if (tail > slot.validLength) {
+          // Growth zero-fills from the old EOF, so a cached partial page gains a valid zero region.
+          slot.data.fill(0, slot.validLength, tail);
+          slot.validLength = tail;
+        } else if (tail < slot.validLength) {
           slot.data.fill(0, tail, slot.validLength);
           slot.validLength = tail;
         }
@@ -390,6 +403,8 @@ export class FilePageCache {
 
   #insertPage(path: string, file: CachedFile, pageIndex: number, initial: Uint8Array): PageSlot {
     this.#evictIfNeeded(path);
+    // Eviction drops a file record whose last clean page it removed; the page inserted here keeps it alive.
+    if (this.#files.get(path) !== file) this.#files.set(path, file);
     const data = new Uint8Array(this.#pageBytes);
     const validLength = Math.min(initial.byteLength, this.#pageBytes);
     if (validLength > 0) data.set(initial.subarray(0, validLength), 0);
