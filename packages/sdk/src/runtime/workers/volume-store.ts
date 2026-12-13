@@ -1,5 +1,6 @@
 import { VMError } from "../errors.js";
-import type { VolumeBackend, VolumeByteWrite, VolumeIndexEntry, VolumeIndexManifest } from "./volume-backend.js";
+import type { VolumeBackend, VolumeIndexEntry, VolumeIndexManifest } from "./volume-backend.js";
+import { applyBatch, normalizeRelative, type BatchContext } from "./volume-batch.js";
 
 /**
  * High-level durable module volume lifecycle owner (`SL-007`).
@@ -8,6 +9,10 @@ import type { VolumeBackend, VolumeByteWrite, VolumeIndexEntry, VolumeIndexManif
  * `/workspace/pgdata` files into an unseeded volume on first boot), incremental O(dirty pages)
  * mutation batch commits, orphan blob garbage collection after crashes, and full volume
  * snapshot export/import for ADR 0022 restore points.
+ *
+ * Commit order: data blobs are written and flushed, then the index is published crash-safely, and
+ * only then are blobs the new index no longer references removed. Operations on one store run one
+ * at a time; a failed operation restores the in-memory index to the last committed one.
  */
 
 export interface VolumeSeedEntry {
@@ -47,14 +52,6 @@ export interface VolumeSnapshot {
   readonly files: readonly VolumeSnapshotFile[];
 }
 
-function normalizeRelative(path: string): string {
-  const parts = path.split("/").filter(part => part !== "");
-  if (parts.some(part => part === "." || part === ".." || part.includes("\0"))) {
-    throw new VMError("INVALID_ARGUMENT", `Invalid relative volume path: ${path}`);
-  }
-  return parts.join("/");
-}
-
 export class ModuleVolumeStore {
   readonly #volumeId: string;
   readonly #backend: VolumeBackend;
@@ -63,6 +60,7 @@ export class ModuleVolumeStore {
   #nextBlobId = 1;
   #seeded = false;
   #opened = false;
+  #queue: Promise<unknown> = Promise.resolve();
 
   constructor(volumeId: string, backend: VolumeBackend) {
     this.#volumeId = volumeId;
@@ -77,338 +75,211 @@ export class ModuleVolumeStore {
    * Opens the volume in O(1) metadata time. When unseeded and `seed` is provided, populates the
    * volume once from the seed source and marks `seeded: true` so subsequent reloads skip seeding.
    */
-  async open(seed?: () => Promise<readonly VolumeSeedEntry[]>): Promise<VolumeIndexManifest> {
-    if (this.#opened) return this.#manifest();
-    const existing = await this.#backend.loadIndex();
-    if (existing !== undefined) {
-      this.#entries = new Map(existing.entries.map(entry => [entry.path, entry]));
-      this.#generation = existing.generation;
-      this.#nextBlobId = existing.nextBlobId;
-      this.#seeded = existing.seeded;
-      await this.#pruneOrphanBlobs();
-      this.#opened = true;
-      return existing;
-    }
-
-    // Fresh volume: run optional one-time seeding (e.g. starter /workspace/pgdata).
-    this.#entries.clear();
-    this.#generation = 0;
-    this.#nextBlobId = 1;
-    if (seed !== undefined) {
-      const items = await seed();
-      for (const item of items) {
-        const rel = normalizeRelative(item.path);
-        if (rel === "") continue;
-        if (item.kind === "file") {
-          const blobKey = this.#allocateBlobKey();
-          const bytes = item.bytes ?? new Uint8Array(0);
-          const size = bytes.byteLength > 0
-            ? await this.#backend.writeRanges(blobKey, [{ offset: 0, bytes }])
-            : 0;
-          if (bytes.byteLength === 0) await this.#backend.truncateBlob(blobKey, 0);
-          this.#entries.set(rel, {
-            path: rel,
-            kind: "file",
-            mode: item.mode,
-            uid: item.uid,
-            gid: item.gid,
-            size,
-            atimeNs: item.atimeNs.toString(),
-            mtimeNs: item.mtimeNs.toString(),
-            ctimeNs: item.ctimeNs.toString(),
-            blobKey,
-          });
-        } else if (item.kind === "directory") {
-          this.#entries.set(rel, {
-            path: rel,
-            kind: "directory",
-            mode: item.mode,
-            uid: item.uid,
-            gid: item.gid,
-            size: 0,
-            atimeNs: item.atimeNs.toString(),
-            mtimeNs: item.mtimeNs.toString(),
-            ctimeNs: item.ctimeNs.toString(),
-          });
-        } else {
-          this.#entries.set(rel, {
-            path: rel,
-            kind: "symlink",
-            mode: item.mode,
-            uid: item.uid,
-            gid: item.gid,
-            size: (item.target ?? "").length,
-            atimeNs: item.atimeNs.toString(),
-            mtimeNs: item.mtimeNs.toString(),
-            ctimeNs: item.ctimeNs.toString(),
-            target: item.target ?? "",
-          });
-        }
-      }
-      await this.#backend.flushDirty();
-    }
-    this.#seeded = true;
-    this.#generation = 1;
-    const manifest = this.#manifest();
-    await this.#backend.saveIndex(manifest);
-    this.#opened = true;
-    return manifest;
+  open(seed?: () => Promise<readonly VolumeSeedEntry[]>): Promise<VolumeIndexManifest> {
+    return this.#exclusive(() => this.#open(seed));
   }
 
-  async readRange(path: string, offset: number, length: number): Promise<Uint8Array<ArrayBuffer>> {
-    this.#requireOpen();
-    const rel = normalizeRelative(path);
-    const entry = this.#entries.get(rel);
-    if (entry === undefined || entry.kind !== "file" || entry.blobKey === undefined) {
-      throw new VMError("STORAGE_NOT_FOUND", `Volume file not found: ${rel}`);
-    }
-    return this.#backend.readRange(entry.blobKey, offset, length);
+  readRange(path: string, offset: number, length: number): Promise<Uint8Array<ArrayBuffer>> {
+    return this.#exclusive(() => {
+      this.#requireOpen();
+      const rel = normalizeRelative(path);
+      const entry = this.#entries.get(rel);
+      if (entry === undefined || entry.kind !== "file" || entry.blobKey === undefined) {
+        throw new VMError("STORAGE_NOT_FOUND", `Volume file not found: ${rel}`);
+      }
+      return this.#backend.readRange(entry.blobKey, offset, length);
+    });
   }
 
   /**
    * Applies a batch of dirty byte ranges and metadata mutations, flushes only touched handles
-   * (`O(dirty pages)`), and updates `index.json` only when metadata changed.
+   * (`O(dirty pages)`), and updates the index only when metadata changed. A batch that fails leaves
+   * the last committed index in force, on disk and in memory.
    */
-  async commitBatch(ops: readonly VolumeMutationOp[]): Promise<number> {
-    this.#requireOpen();
-    if (ops.length === 0) return this.#generation;
-
-    let metadataDirty = false;
-    const pendingWrites = new Map<string, VolumeByteWrite[]>();
-    const removedBlobs: string[] = [];
-
-    const flushQueuedWritesFor = async (path: string): Promise<void> => {
-      const queued = pendingWrites.get(path);
-      if (queued === undefined || queued.length === 0) return;
-      pendingWrites.delete(path);
-      const entry = this.#entries.get(path);
-      if (entry === undefined || entry.kind !== "file" || entry.blobKey === undefined) return;
-      const newSize = await this.#backend.writeRanges(entry.blobKey, queued);
-      if (newSize !== entry.size) {
-        this.#entries.set(path, { ...entry, size: newSize });
-        metadataDirty = true;
+  commitBatch(ops: readonly VolumeMutationOp[]): Promise<number> {
+    return this.#exclusive(async () => {
+      this.#requireOpen();
+      if (ops.length === 0) return this.#generation;
+      const committedEntries = new Map(this.#entries);
+      const committedGeneration = this.#generation;
+      try {
+        const { metadataDirty, removedBlobs } = await applyBatch(this.#batchContext(), ops);
+        await this.#backend.flushDirty();
+        this.#generation += 1;
+        if (metadataDirty) await this.#backend.saveIndex(this.#manifest());
+        await this.#removeBlobs(removedBlobs);
+        return this.#generation;
+      } catch (error: unknown) {
+        this.#entries = committedEntries;
+        this.#generation = committedGeneration;
+        throw error;
       }
-    };
+    });
+  }
 
-    for (const op of ops) {
-      switch (op.kind) {
-        case "mkdir": {
-          const rel = normalizeRelative(op.path);
-          this.#entries.set(rel, {
-            path: rel,
-            kind: "directory",
-            mode: op.mode,
-            uid: op.uid,
-            gid: op.gid,
-            size: 0,
-            atimeNs: op.nowNs.toString(),
-            mtimeNs: op.nowNs.toString(),
-            ctimeNs: op.nowNs.toString(),
-          });
-          metadataDirty = true;
-          break;
+  exportSnapshot(): Promise<VolumeSnapshot> {
+    return this.#exclusive(async () => {
+      this.#requireOpen();
+      await this.#backend.flushDirty();
+      const files: VolumeSnapshotFile[] = [];
+      for (const entry of this.#entries.values()) {
+        if (entry.kind === "file" && entry.blobKey !== undefined) {
+          const bytes = entry.size === 0
+            ? new Uint8Array(0)
+            : await this.#backend.readRange(entry.blobKey, 0, entry.size);
+          files.push({ entry, bytes });
+        } else {
+          files.push({ entry });
         }
-        case "create-file": {
-          const rel = normalizeRelative(op.path);
-          const previous = this.#entries.get(rel);
-          if (previous?.blobKey !== undefined) removedBlobs.push(previous.blobKey);
+      }
+      return { formatVersion: 1, volumeId: this.#volumeId, generation: this.#generation, files };
+    });
+  }
+
+  /**
+   * Replaces the volume's contents with `snapshot`. New blobs are written under fresh keys and the
+   * index is switched only once they are durable; the previous contents stay committed until then.
+   */
+  importSnapshot(snapshot: VolumeSnapshot): Promise<VolumeIndexManifest> {
+    return this.#exclusive(async () => {
+      if (!this.#opened) await this.#loadCommitted();
+      const previous = { entries: this.#entries, generation: this.#generation, seeded: this.#seeded, opened: this.#opened };
+      const written: string[] = [];
+      const entries = new Map<string, VolumeIndexEntry>();
+      try {
+        for (const item of snapshot.files) {
+          const rel = normalizeRelative(item.entry.path);
+          if (item.entry.kind === "file") {
+            const blobKey = this.#allocateBlobKey();
+            written.push(blobKey);
+            const bytes = item.bytes ?? new Uint8Array(0);
+            await this.#writeWholeBlob(blobKey, bytes);
+            entries.set(rel, { ...item.entry, path: rel, size: bytes.byteLength, blobKey });
+          } else {
+            entries.set(rel, { ...item.entry, path: rel });
+          }
+        }
+        await this.#backend.flushDirty();
+        this.#entries = entries;
+        this.#seeded = true;
+        this.#generation = Math.max(1, snapshot.generation, previous.generation + 1);
+        const manifest = this.#manifest();
+        await this.#backend.saveIndex(manifest);
+        this.#opened = true;
+        await this.#pruneOrphanBlobs();
+        return manifest;
+      } catch (error: unknown) {
+        this.#entries = previous.entries;
+        this.#generation = previous.generation;
+        this.#seeded = previous.seeded;
+        this.#opened = previous.opened;
+        await this.#removeBlobs(written);
+        throw error;
+      }
+    });
+  }
+
+  close(): Promise<void> {
+    return this.#exclusive(async () => {
+      this.#opened = false;
+      await this.#backend.close();
+    });
+  }
+
+  #exclusive<T>(operation: () => Promise<T>): Promise<T> {
+    const run = this.#queue.then(operation);
+    this.#queue = run.catch(() => undefined);
+    return run;
+  }
+
+  async #open(seed?: () => Promise<readonly VolumeSeedEntry[]>): Promise<VolumeIndexManifest> {
+    if (this.#opened) return this.#manifest();
+    if (await this.#loadCommitted()) {
+      await this.#pruneOrphanBlobs();
+      this.#opened = true;
+      return this.#manifest();
+    }
+
+    // Fresh volume: run optional one-time seeding (e.g. starter /workspace/pgdata).
+    const entries = new Map<string, VolumeIndexEntry>();
+    if (seed !== undefined) {
+      for (const item of await seed()) {
+        const rel = normalizeRelative(item.path);
+        if (rel === "") continue;
+        const common = {
+          path: rel,
+          mode: item.mode,
+          uid: item.uid,
+          gid: item.gid,
+          atimeNs: item.atimeNs.toString(),
+          mtimeNs: item.mtimeNs.toString(),
+          ctimeNs: item.ctimeNs.toString(),
+        };
+        if (item.kind === "file") {
           const blobKey = this.#allocateBlobKey();
-          await this.#backend.truncateBlob(blobKey, 0);
-          this.#entries.set(rel, {
-            path: rel,
-            kind: "file",
-            mode: op.mode,
-            uid: op.uid,
-            gid: op.gid,
-            size: 0,
-            atimeNs: op.nowNs.toString(),
-            mtimeNs: op.nowNs.toString(),
-            ctimeNs: op.nowNs.toString(),
-            blobKey,
-          });
-          metadataDirty = true;
-          break;
-        }
-        case "write": {
-          const rel = normalizeRelative(op.path);
-          const list = pendingWrites.get(rel) ?? [];
-          list.push({ offset: op.offset, bytes: op.bytes });
-          pendingWrites.set(rel, list);
-          break;
-        }
-        case "truncate": {
-          const rel = normalizeRelative(op.path);
-          await flushQueuedWritesFor(rel);
-          const entry = this.#entries.get(rel);
-          if (entry === undefined || entry.kind !== "file" || entry.blobKey === undefined) {
-            throw new VMError("STORAGE_NOT_FOUND", `Cannot truncate missing volume file: ${rel}`);
-          }
-          await this.#backend.truncateBlob(entry.blobKey, op.length);
-          this.#entries.set(rel, { ...entry, size: op.length, mtimeNs: op.nowNs.toString(), ctimeNs: op.nowNs.toString() });
-          metadataDirty = true;
-          break;
-        }
-        case "rename": {
-          const from = normalizeRelative(op.from), to = normalizeRelative(op.to);
-          await flushQueuedWritesFor(from);
-          await flushQueuedWritesFor(to);
-          const source = this.#entries.get(from);
-          if (source === undefined) throw new VMError("STORAGE_NOT_FOUND", `Cannot rename missing path: ${from}`);
-          const replaced = this.#entries.get(to);
-          if (replaced?.blobKey !== undefined) removedBlobs.push(replaced.blobKey);
-          this.#entries.delete(from);
-          this.#entries.set(to, { ...source, path: to, ctimeNs: op.nowNs.toString() });
-          if (source.kind === "directory") {
-            const prefix = `${from}/`;
-            for (const childPath of Array.from(this.#entries.keys())) {
-              if (childPath.startsWith(prefix)) {
-                await flushQueuedWritesFor(childPath);
-                // The flush replaces the child's entry with its written size, so the entry is read after it.
-                const child = this.#entries.get(childPath);
-                if (child === undefined) continue;
-                const movedPath = `${to}/${childPath.slice(prefix.length)}`;
-                this.#entries.delete(childPath);
-                this.#entries.set(movedPath, { ...child, path: movedPath });
-              }
-            }
-          }
-          metadataDirty = true;
-          break;
-        }
-        case "unlink": {
-          const rel = normalizeRelative(op.path);
-          pendingWrites.delete(rel);
-          const entry = this.#entries.get(rel);
-          if (entry !== undefined) {
-            if (entry.blobKey !== undefined) removedBlobs.push(entry.blobKey);
-            this.#entries.delete(rel);
-            metadataDirty = true;
-          }
-          break;
-        }
-        case "chmod": {
-          const rel = normalizeRelative(op.path);
-          const entry = this.#entries.get(rel);
-          if (entry !== undefined) {
-            this.#entries.set(rel, { ...entry, mode: op.mode, ctimeNs: op.nowNs.toString() });
-            metadataDirty = true;
-          }
-          break;
-        }
-        case "utimes": {
-          const rel = normalizeRelative(op.path);
-          const entry = this.#entries.get(rel);
-          if (entry !== undefined) {
-            this.#entries.set(rel, {
-              ...entry,
-              atimeNs: op.atimeNs.toString(),
-              mtimeNs: op.mtimeNs.toString(),
-              ctimeNs: op.ctimeNs.toString(),
-            });
-            metadataDirty = true;
-          }
-          break;
-        }
-        case "symlink": {
-          const rel = normalizeRelative(op.path);
-          this.#entries.set(rel, {
-            path: rel,
-            kind: "symlink",
-            mode: op.mode,
-            uid: op.uid,
-            gid: op.gid,
-            size: op.target.length,
-            atimeNs: op.nowNs.toString(),
-            mtimeNs: op.nowNs.toString(),
-            ctimeNs: op.nowNs.toString(),
-            target: op.target,
-          });
-          metadataDirty = true;
-          break;
-        }
-        case "seed-image-ref": {
-          const rel = normalizeRelative(op.path);
-          const previous = this.#entries.get(rel);
-          if (previous?.blobKey !== undefined) removedBlobs.push(previous.blobKey);
-          this.#entries.set(rel, {
-            path: rel,
-            kind: "image-ref",
-            mode: op.mode,
-            uid: op.uid,
-            gid: op.gid,
-            size: op.size,
-            atimeNs: op.atimeNs.toString(),
-            mtimeNs: op.mtimeNs.toString(),
-            ctimeNs: op.ctimeNs.toString(),
-            imagePath: op.imagePath,
-            imageSha256: op.imageSha256,
-          });
-          metadataDirty = true;
-          break;
+          const bytes = item.bytes ?? new Uint8Array(0);
+          await this.#writeWholeBlob(blobKey, bytes);
+          entries.set(rel, { ...common, kind: "file", size: bytes.byteLength, blobKey });
+        } else if (item.kind === "directory") {
+          entries.set(rel, { ...common, kind: "directory", size: 0 });
+        } else {
+          const target = item.target ?? "";
+          entries.set(rel, { ...common, kind: "symlink", size: target.length, target });
         }
       }
+      await this.#backend.flushDirty();
     }
-
-    for (const path of Array.from(pendingWrites.keys())) {
-      await flushQueuedWritesFor(path);
-    }
-
-    await this.#backend.flushDirty();
-    this.#generation += 1;
-    if (metadataDirty) {
-      await this.#backend.saveIndex(this.#manifest());
-    }
-    for (const blobKey of removedBlobs) {
-      await this.#backend.removeBlob(blobKey).catch(() => undefined);
-    }
-    return this.#generation;
-  }
-
-  async exportSnapshot(): Promise<VolumeSnapshot> {
-    this.#requireOpen();
-    await this.#backend.flushDirty();
-    const files: VolumeSnapshotFile[] = [];
-    for (const entry of this.#entries.values()) {
-      if (entry.kind === "file" && entry.blobKey !== undefined) {
-        const bytes = entry.size === 0
-          ? new Uint8Array(0)
-          : await this.#backend.readRange(entry.blobKey, 0, entry.size);
-        files.push({ entry, bytes });
-      } else {
-        files.push({ entry });
-      }
-    }
-    return { formatVersion: 1, volumeId: this.#volumeId, generation: this.#generation, files };
-  }
-
-  async importSnapshot(snapshot: VolumeSnapshot): Promise<VolumeIndexManifest> {
-    await this.#backend.deleteAll();
-    this.#entries.clear();
-    this.#nextBlobId = 1;
-    for (const item of snapshot.files) {
-      const rel = normalizeRelative(item.entry.path);
-      if (item.entry.kind === "file") {
-        const blobKey = this.#allocateBlobKey();
-        const bytes = item.bytes ?? new Uint8Array(0);
-        if (bytes.byteLength > 0) await this.#backend.writeRanges(blobKey, [{ offset: 0, bytes }]);
-        else await this.#backend.truncateBlob(blobKey, 0);
-        this.#entries.set(rel, { ...item.entry, path: rel, size: bytes.byteLength, blobKey });
-      } else {
-        this.#entries.set(rel, { ...item.entry, path: rel });
-      }
-    }
-    await this.#backend.flushDirty();
+    this.#entries = entries;
     this.#seeded = true;
-    this.#generation = Math.max(1, snapshot.generation);
+    this.#generation = 1;
     const manifest = this.#manifest();
-    await this.#backend.saveIndex(manifest);
+    try {
+      await this.#backend.saveIndex(manifest);
+    } catch (error: unknown) {
+      this.#entries = new Map();
+      this.#seeded = false;
+      this.#generation = 0;
+      throw error;
+    }
+    // Blobs an interrupted earlier seed left behind are not referenced by the new index.
+    await this.#pruneOrphanBlobs();
     this.#opened = true;
     return manifest;
   }
 
-  async close(): Promise<void> {
-    this.#opened = false;
-    await this.#backend.close();
+  /** Loads the committed index into memory; false when the volume has none yet. */
+  async #loadCommitted(): Promise<boolean> {
+    const existing = await this.#backend.loadIndex();
+    if (existing === undefined) {
+      this.#entries = new Map();
+      this.#generation = 0;
+      this.#nextBlobId = 1;
+      this.#seeded = false;
+      return false;
+    }
+    this.#entries = new Map(existing.entries.map(entry => [entry.path, entry]));
+    this.#generation = existing.generation;
+    this.#nextBlobId = existing.nextBlobId;
+    this.#seeded = existing.seeded;
+    return true;
+  }
+
+  async #writeWholeBlob(blobKey: string, bytes: Uint8Array): Promise<void> {
+    await this.#backend.truncateBlob(blobKey, 0);
+    if (bytes.byteLength > 0) await this.#backend.writeRanges(blobKey, [{ offset: 0, bytes }]);
+  }
+
+  async #removeBlobs(blobKeys: readonly string[]): Promise<void> {
+    // Best effort: a blob left behind is unreferenced and pruned the next time the volume opens.
+    for (const blobKey of blobKeys) await this.#backend.removeBlob(blobKey).catch(() => undefined);
+  }
+
+  #batchContext(): BatchContext {
+    return {
+      entries: this.#entries,
+      backend: this.#backend,
+      allocateBlobKey: () => this.#allocateBlobKey(),
+    };
   }
 
   #requireOpen(): void {
@@ -436,10 +307,6 @@ export class ModuleVolumeStore {
     for (const entry of this.#entries.values()) {
       if (entry.blobKey !== undefined) referenced.add(entry.blobKey);
     }
-    for (const blobKey of await this.#backend.listBlobKeys()) {
-      if (!referenced.has(blobKey)) {
-        await this.#backend.removeBlob(blobKey).catch(() => undefined);
-      }
-    }
+    await this.#removeBlobs((await this.#backend.listBlobKeys()).filter(blobKey => !referenced.has(blobKey)));
   }
 }

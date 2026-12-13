@@ -9,6 +9,8 @@ import type { VolumeMutationOp } from "./volume-store.js";
 
 export const VOLUME_HOST_PATH_PREFIX = "/__oxvm_volume__/";
 export const MAX_MODULE_VOLUMES = 16;
+/** OPFS volume directory names are at most 128 characters, four of which are the `vol-` prefix. */
+const MAX_VOLUME_NAME_BODY = 124;
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true });
@@ -27,7 +29,12 @@ export interface DecodedVolumeBatchHeader {
   readonly opCount: number;
 }
 
-/** Deterministic, OPFS-safe volume directory name derived from a canonical `/workspace/...` path. */
+/**
+ * Deterministic, OPFS-safe and collision-free volume directory name for a canonical
+ * `/workspace/...` mount path. The encoding is reversible: letters, digits and `-` stay as they
+ * are, `/` becomes `.`, and every other UTF-8 byte (including `.` and `_`) becomes `_XX` in
+ * upper-case hex, so two distinct mount paths never share a volume (and its backing files).
+ */
 export function volumeNameForMountPath(mountPath: string): string {
   if (!mountPath.startsWith("/workspace/") || mountPath.endsWith("/") || mountPath.includes("\0")) {
     throw new VMError("INVALID_ARGUMENT", `Invalid module volume mount path: ${mountPath}`);
@@ -37,10 +44,14 @@ export function volumeNameForMountPath(mountPath: string): string {
   if (segments.some(seg => seg.length === 0 || seg === "." || seg === "..")) {
     throw new VMError("INVALID_ARGUMENT", `Invalid module volume mount path: ${mountPath}`);
   }
-  const safe = segments
-    .map(seg => seg.replace(/[^A-Za-z0-9._-]/gu, ch => `_${ch.charCodeAt(0).toString(16)}_`))
-    .join("__");
-  if (safe.length === 0 || safe.length > 116) {
+  let safe = "";
+  for (const byte of encoder.encode(rel)) {
+    const char = String.fromCharCode(byte);
+    safe += /^[A-Za-z0-9-]$/u.test(char)
+      ? char
+      : char === "/" ? "." : `_${byte.toString(16).toUpperCase().padStart(2, "0")}`;
+  }
+  if (safe.length > MAX_VOLUME_NAME_BODY) {
     throw new VMError("INVALID_ARGUMENT", `Module volume mount path exceeds name bound: ${mountPath}`);
   }
   return `vol-${safe}`;

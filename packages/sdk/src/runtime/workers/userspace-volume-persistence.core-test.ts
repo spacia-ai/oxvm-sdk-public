@@ -5,6 +5,7 @@ import {
   encodeUserspaceFileRequest,
   type UserspaceFileRequest,
 } from "../userspace-files.js";
+import { MemoryDirectory } from "./opfs-double.test-support.js";
 import { StorageVolumes } from "./storage-volumes.js";
 import { UserspaceVolumePersistence } from "./userspace-volume-persistence.js";
 import { callUserspaceU32 as call, callUserspaceU64 as call64 } from "./userspace-exports.js";
@@ -59,7 +60,7 @@ async function openInstance(volumes: StorageVolumes) {
 
 describe("decoupled module OPFS volumes (SL-007 real Wasm API 159)", () => {
   it("adopts cold staging rename into volume 1, excludes it from workspace OXRF, and lazily reads it on warm remount", async () => {
-    const volumes = new StorageVolumes({ kind: "memory", workspaceId: "ws-core-vol" });
+    const volumes = new StorageVolumes({ kind: "opfs", oxidevm: new MemoryDirectory(), workspaceId: "ws-core-vol" });
     try {
       const cold = await openInstance(volumes);
       try {

@@ -10,7 +10,7 @@ import {
 describe("module volume wire codec (SL-007)", () => {
   it("derives deterministic OPFS-safe volume names and parses host paths", () => {
     expect(volumeNameForMountPath("/workspace/pgdata")).toBe("vol-pgdata");
-    expect(volumeNameForMountPath("/workspace/db/redis")).toBe("vol-db__redis");
+    expect(volumeNameForMountPath("/workspace/db/redis")).toBe("vol-db.redis");
     expect(() => volumeNameForMountPath("/etc/pgdata")).toThrow();
     expect(() => volumeNameForMountPath("/workspace/../escape")).toThrow();
 
@@ -21,6 +21,17 @@ describe("module volume wire codec (SL-007)", () => {
     expect(parseVolumeHostPath("/usr/bin/node")).toBeUndefined();
     expect(() => parseVolumeHostPath("/__oxvm_volume__/0/bad")).toThrow();
     expect(() => parseVolumeHostPath("/__oxvm_volume__/17/bad")).toThrow();
+  });
+
+  it("gives distinct mount paths distinct volume names", () => {
+    const paths = [
+      "/workspace/a/b", "/workspace/a__b", "/workspace/a.b", "/workspace/a_2e_b", "/workspace/a_2E_b",
+      "/workspace/a b", "/workspace/a_20_b", "/workspace/a_b", "/workspace/a_5F_b", "/workspace/a-b",
+      "/workspace/A/b", "/workspace/a/B", "/workspace/\u00e9", "/workspace/_C3__A9_", "/workspace/a/.b", "/workspace/a./b",
+    ];
+    const names = paths.map(volumeNameForMountPath);
+    expect(new Set(names).size).toBe(paths.length);
+    for (const name of names) expect(name).toMatch(/^[A-Za-z0-9._-]{1,128}$/u);
   });
 
   it("encodes OXVM v1 mount requests cleanly", () => {

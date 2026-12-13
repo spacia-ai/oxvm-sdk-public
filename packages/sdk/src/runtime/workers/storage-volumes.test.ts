@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
+import { MemoryDirectory, MemoryFile } from "./opfs-double.test-support.js";
 import { StorageVolumes } from "./storage-volumes.js";
+import { decodeUserspaceStorageIncoming, UserspaceStorageClient, userspaceStorageFailure, userspaceStorageSuccess } from "./userspace-storage-channel.js";
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true });
@@ -60,7 +62,7 @@ function buildBatch(
 
 describe("StorageVolumes (SL-007)", () => {
   it("registers, commits OXVB v1 batches, reads ranged bytes, and lists volumes", async () => {
-    const volumes = new StorageVolumes({ kind: "memory", workspaceId: "ws-1" });
+    const volumes = new StorageVolumes({ kind: "opfs", oxidevm: new MemoryDirectory(), workspaceId: "ws-1" });
     try {
       const initial: unknown = JSON.parse(decoder.decode(await volumes.listVolumesBytes()));
       expect(initial).toEqual({ formatVersion: 1, volumes: [] });
@@ -92,6 +94,91 @@ describe("StorageVolumes (SL-007)", () => {
       expect(view.getUint32(12, true)).toBe(2); // PG_VERSION + base/rel
     } finally {
       await volumes.closeAll();
+    }
+  });
+
+  it("opens the same volume concurrently through one store", async () => {
+    const volumes = new StorageVolumes({ kind: "opfs", oxidevm: new MemoryDirectory(), workspaceId: "ws-1" });
+    try {
+      const [first, second] = await Promise.all([
+        volumes.openVolumeMountRecord(1, "vol-pgdata", "/workspace/pgdata"),
+        volumes.openVolumeMountRecord(1, "vol-pgdata", "/workspace/pgdata"),
+      ]);
+      expect(first).toEqual(second);
+      const listed: unknown = JSON.parse(decoder.decode(await volumes.listVolumesBytes()));
+      expect(listed).toEqual({ formatVersion: 1, volumes: [{ volumeName: "vol-pgdata", mountPath: "/workspace/pgdata" }] });
+    } finally {
+      await volumes.closeAll();
+    }
+  });
+
+  it("keeps the committed registry when a later registry write fails", async () => {
+    const oxidevm = new MemoryDirectory();
+    const volumes = new StorageVolumes({ kind: "opfs", oxidevm, workspaceId: "ws-1" });
+    await volumes.openVolumeMountRecord(1, "vol-pgdata", "/workspace/pgdata");
+    const workspace = oxidevm.find("volumes/ws-1");
+    if (!(workspace instanceof MemoryDirectory)) throw new Error("workspace volume directory is missing");
+    workspace.failWrites(new DOMException("disk went away", "InvalidStateError"));
+    await expect(volumes.openVolumeMountRecord(2, "vol-redis", "/workspace/redis")).rejects.toMatchObject({ code: "STORAGE_ERROR" });
+    workspace.failWrites(undefined);
+    const listedAfterFailure: unknown = JSON.parse(decoder.decode(await volumes.listVolumesBytes()));
+    expect(listedAfterFailure).toEqual({ formatVersion: 1, volumes: [{ volumeName: "vol-pgdata", mountPath: "/workspace/pgdata" }] });
+    await volumes.closeAll();
+
+    const reloaded = new StorageVolumes({ kind: "opfs", oxidevm, workspaceId: "ws-1" });
+    const listed: unknown = JSON.parse(decoder.decode(await reloaded.listVolumesBytes()));
+    expect(listed).toEqual({ formatVersion: 1, volumes: [{ volumeName: "vol-pgdata", mountPath: "/workspace/pgdata" }] });
+    await reloaded.closeAll();
+  });
+
+  it("refuses a corrupt registry with a typed error instead of forgetting every volume", async () => {
+    const oxidevm = new MemoryDirectory();
+    const volumes = new StorageVolumes({ kind: "opfs", oxidevm, workspaceId: "ws-1" });
+    await volumes.openVolumeMountRecord(1, "vol-pgdata", "/workspace/pgdata");
+    await volumes.closeAll();
+    const workspace = oxidevm.find("volumes/ws-1");
+    if (!(workspace instanceof MemoryDirectory)) throw new Error("workspace volume directory is missing");
+    for (const name of workspace.names()) {
+      const entry = workspace.find(name);
+      if (entry instanceof MemoryFile) entry.setBytes(encoder.encode("{not json"));
+    }
+    const reloaded = new StorageVolumes({ kind: "opfs", oxidevm, workspaceId: "ws-1" });
+    await expect(reloaded.listVolumesBytes()).rejects.toMatchObject({ code: "STORAGE_ERROR" });
+  });
+
+  it("refuses a volume name that is not the identity of its mount path", async () => {
+    const volumes = new StorageVolumes({ kind: "opfs", oxidevm: new MemoryDirectory(), workspaceId: "ws-1" });
+    await expect(volumes.openVolumeMountRecord(1, "vol-pgdata", "/workspace/redis")).rejects.toMatchObject({ code: "INVALID_ARGUMENT" });
+    await volumes.closeAll();
+  });
+
+  it("refuses durable mounts with FEATURE_NOT_AVAILABLE when only the IndexedDB fallback exists", async () => {
+    const volumes = new StorageVolumes({ kind: "unavailable", reason: "indexeddb-fallback" });
+    const channel = new MessageChannel();
+    channel.port2.onmessage = (event: MessageEvent<unknown>) => {
+      const request = decodeUserspaceStorageIncoming(event.data);
+      if (request.type === "list-volumes") {
+        void volumes.listVolumesBytes().then(bytes => { channel.port2.postMessage(userspaceStorageSuccess(request.id, bytes)); });
+      } else if (request.type === "open-volume") {
+        volumes.openVolumeMountRecord(request.volumeId, request.volumeName, request.mountPath).then(
+          bytes => { channel.port2.postMessage(userspaceStorageSuccess(request.id, bytes)); },
+          (error: unknown) => { channel.port2.postMessage(userspaceStorageFailure(request.id, error)); },
+        );
+      }
+    };
+    const client = new UserspaceStorageClient(channel.port1);
+    try {
+      const listed: unknown = JSON.parse(decoder.decode(await client.listVolumes()));
+      expect(listed).toEqual({ formatVersion: 1, volumes: [] });
+      await expect(client.openVolume(1, "vol-pgdata", "/workspace/pgdata")).rejects.toMatchObject({
+        code: "FEATURE_NOT_AVAILABLE",
+        detail: { reason: "durable-volume-storage-unavailable", storage: "indexeddb-fallback" },
+      });
+      await expect(volumes.commitBatchBytes("vol-pgdata", buildBatch(1, 1n, []))).rejects.toMatchObject({ code: "FEATURE_NOT_AVAILABLE" });
+      await expect(volumes.readRange("vol-pgdata", "PG_VERSION", 0, 1)).rejects.toMatchObject({ code: "FEATURE_NOT_AVAILABLE" });
+    } finally {
+      client.close();
+      channel.port2.close();
     }
   });
 });

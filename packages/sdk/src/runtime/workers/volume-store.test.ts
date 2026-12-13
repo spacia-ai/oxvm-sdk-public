@@ -1,19 +1,9 @@
 import { describe, expect, it } from "vitest";
 import { MemoryDirectory, MemoryQuota } from "./opfs-double.test-support.js";
-import { BlockVolumeBackend, MAX_OPEN_VOLUME_HANDLES, OpfsVolumeBackend, type VolumeBlockKvPort } from "./volume-backend.js";
+import { MAX_OPEN_VOLUME_HANDLES, OpfsVolumeBackend } from "./volume-backend.js";
 import { ModuleVolumeStore } from "./volume-store.js";
 
-function memoryBlockKv(): VolumeBlockKvPort {
-  const store = new Map<string, Uint8Array<ArrayBuffer>>();
-  return {
-    get: key => Promise.resolve(store.get(key)?.slice()),
-    put: (key, value) => { store.set(key, value.slice()); return Promise.resolve(); },
-    delete: key => { store.delete(key); return Promise.resolve(); },
-    keys: prefix => Promise.resolve(Array.from(store.keys()).filter(key => key.startsWith(prefix))),
-  };
-}
-
-describe("ModuleVolumeStore (OPFS + Block backend parity)", () => {
+describe("ModuleVolumeStore (OPFS)", () => {
   it("seeds once, reopens in O(1) metadata time, commits O(dirty pages), and preserves snapshots on OPFS", async () => {
     const journal: string[] = [];
     const root = new MemoryDirectory("", journal);
@@ -99,25 +89,9 @@ describe("ModuleVolumeStore (OPFS + Block backend parity)", () => {
     await limitedStore.close();
   });
 
-  it("provides identical durability semantics on the 64 KiB block fallback backend", async () => {
-    const kv = memoryBlockKv();
-    const store1 = new ModuleVolumeStore("pgdata", new BlockVolumeBackend(kv, "ws-idb", "pgdata"));
-    await store1.open();
-    await store1.commitBatch([
-      { kind: "create-file", path: "wal", mode: 0o600, uid: 1000, gid: 1000, nowNs: 1n },
-      { kind: "write", path: "wal", offset: 65530, bytes: new TextEncoder().encode("CROSS_BLOCK_DATA") },
-    ]);
-    await store1.close();
-
-    const store2 = new ModuleVolumeStore("pgdata", new BlockVolumeBackend(kv, "ws-idb", "pgdata"));
-    await store2.open();
-    expect(new TextDecoder().decode(await store2.readRange("wal", 65530, 16))).toBe("CROSS_BLOCK_DATA");
-    await store2.close();
-  });
-
   it("keeps the size a batch wrote to a descendant file when the same batch renames its directory", async () => {
-    const kv = memoryBlockKv();
-    const store1 = new ModuleVolumeStore("pgdata", new BlockVolumeBackend(kv, "ws-idb", "pgdata"));
+    const root = new MemoryDirectory();
+    const store1 = new ModuleVolumeStore("pgdata", new OpfsVolumeBackend(root, "ws-1", "pgdata"));
     await store1.open();
     await store1.commitBatch([
       { kind: "mkdir", path: "d", mode: 0o700, uid: 1000, gid: 1000, nowNs: 1n },
@@ -134,7 +108,7 @@ describe("ModuleVolumeStore (OPFS + Block backend parity)", () => {
     expect(new TextDecoder().decode(moved?.bytes)).toBe("hello");
     await store1.close();
 
-    const store2 = new ModuleVolumeStore("pgdata", new BlockVolumeBackend(kv, "ws-idb", "pgdata"));
+    const store2 = new ModuleVolumeStore("pgdata", new OpfsVolumeBackend(root, "ws-1", "pgdata"));
     const reopened = await store2.open();
     expect(reopened.entries.find(entry => entry.path === "e/f")?.size).toBe(5);
     expect(new TextDecoder().decode(await store2.readRange("e/f", 0, 5))).toBe("hello");

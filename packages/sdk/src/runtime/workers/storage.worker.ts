@@ -566,7 +566,8 @@ async function initialize(request: Extract<StorageRequest, { readonly type: "ini
       const backend = workspaceSelections.backend;
       workspaceStore = new WorkspaceStore(backend);
       userspaceRootStorage = new UserspaceRootStorage(backend);
-      storageVolumes = new StorageVolumes({ kind: "memory", workspaceId });
+      // No durable module volumes without OPFS: mounts fail with FEATURE_NOT_AVAILABLE rather than living in memory.
+      storageVolumes = new StorageVolumes({ kind: "unavailable", reason: "indexeddb-fallback" });
       if (rootfsNetworkPort !== undefined) {
         rootfsStore = RootfsStore.indexedDb(new RootfsNetworkClient(rootfsNetworkPort), storageName(request.storage, "userspace-rootfs"));
       }
