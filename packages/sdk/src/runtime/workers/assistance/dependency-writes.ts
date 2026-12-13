@@ -1,6 +1,7 @@
 import type { AssistanceOperation } from "../../protocol/assistance.js";
 import type { AssistanceResult } from "../../protocol/assistance-reply.js";
 import { lateFailureDetail, type LateFailure } from "../../js-process/late-failure.js";
+import type { CompoundFilePort, CompoundFileReply, CompoundFileStep } from "./node-file-operations.js";
 
 /**
  * Rust mounts a launch's dependency folders as one read-only capture (ADR 0026), so Linux answers
@@ -12,6 +13,7 @@ import { lateFailureDetail, type LateFailure } from "../../js-process/late-failu
 export function keepingDependencyWrites(): {
   sync(call: (operation: AssistanceOperation) => AssistanceResult): (operation: AssistanceOperation) => AssistanceResult;
   asynchronous(call: (operation: AssistanceOperation) => Promise<AssistanceResult>): (operation: AssistanceOperation) => Promise<AssistanceResult>;
+  compound(port: CompoundFilePort): CompoundFilePort;
   /** A refusal Linux answered outside those calls, such as a change of owner. */
   path(code: string, path: string): void;
   refused(): LateFailure | undefined;
@@ -24,9 +26,17 @@ export function keepingDependencyWrites(): {
     if (result.kind === "error") keep(result.code, "path" in operation && typeof operation.path === "string" ? operation.path : result.path);
     return result;
   };
+  const noteCompound = (step: CompoundFileStep, reply: CompoundFileReply): CompoundFileReply => {
+    if (reply.kind === "error") keep(reply.code, reply.path ?? step.path);
+    return reply;
+  };
   return {
     sync: call => operation => note(operation, call(operation)),
     asynchronous: call => async operation => note(operation, await call(operation)),
+    compound: port => ({
+      callSync: step => noteCompound(step, port.callSync(step)),
+      call: async step => noteCompound(step, await port.call(step)),
+    }),
     path: keep,
     refused: () => refused,
   };

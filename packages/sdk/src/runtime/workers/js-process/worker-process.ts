@@ -27,6 +27,12 @@ export function isolatedWorkerProcess(broker: MessagePort, pid: number, attentio
   broker.postMessage({ version, type: "spawn", pid, port: channel.port2 }, [channel.port2]);
   return {
     send(value, transfer) {
+      if (version === NATIVE_BROKER_PROCESS_VERSION) {
+        const port = transfer[0], syncPort = transfer[1];
+        if (transfer.length !== 2 || !(port instanceof MessagePort) || !(syncPort instanceof MessagePort)) throw new VMError("PROTOCOL_ERROR", "Native startup requires service and sync ports");
+        channel.port1.postMessage({ version, type: "start", value, port, syncPort, attention }, attention === null ? [port, syncPort] : [port, syncPort, attention]);
+        return;
+      }
       const port = transfer[0]; if (transfer.length !== 1 || !(port instanceof MessagePort)) throw new VMError("PROTOCOL_ERROR", "Native startup requires one service port");
       channel.port1.postMessage({ version, type: "start", value, port, attention }, attention === null ? [port] : [port, attention]);
     },

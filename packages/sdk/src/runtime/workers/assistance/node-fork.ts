@@ -245,6 +245,8 @@ export function createForkedChildren(
     const options = value === undefined || value === null ? {} : record(value, "fork options");
     exactKeys(options, [], ["cwd", "env", "execArgv", "execPath", "silent", "stdio", "detached", "serialization", "windowsHide", "timeout", "killSignal", "signal", "uid", "gid"]);
     const unavailable = (api: string): never => { throw new VMError("FEATURE_NOT_AVAILABLE", `${api} is unsupported for forked children`, { api, backend: "assisted-node" }); };
+    if (options["detached"] !== undefined && typeof options["detached"] !== "boolean") throw new TypeError("Invalid detached option");
+    if (options["detached"] === true) unavailable("child_process.fork detached");
     if (options["serialization"] !== undefined && options["serialization"] !== "json") unavailable("child_process.fork serialization");
     if (options["execPath"] !== undefined && options["execPath"] !== execPath) unavailable("child_process.fork execPath");
     for (const name of ["uid", "gid", "timeout", "killSignal", "signal"]) if (options[name] !== undefined) unavailable(`child_process.fork ${name}`);
@@ -282,7 +284,8 @@ function readExecArgv(value: unknown): readonly string[] {
   const unsupported = () => new VMError("FEATURE_NOT_AVAILABLE", "child_process.fork execArgv is unsupported", { api: "child_process.fork execArgv", backend: "assisted-node" });
   if (!Array.isArray(value) || value.length > MAX_EXEC_ARGUMENTS) throw unsupported();
   const values = value.map((argument: unknown) => { if (typeof argument !== "string") throw unsupported(); return argument; });
-  if (readNodeExecutionOptions(values)?.end !== values.length) throw unsupported();
+  const parsed = readNodeExecutionOptions(values);
+  if (parsed === undefined || parsed.end !== values.length || parsed.execArgvEnd !== values.length || parsed.eval !== undefined || parsed.print) throw unsupported();
   return values;
 }
 

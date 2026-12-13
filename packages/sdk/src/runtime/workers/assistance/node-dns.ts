@@ -40,6 +40,8 @@ export interface NodeDnsOptions {
   readonly random?: DnsChannelRandom;
   /** The local address a socket connected to a destination reports, for `getaddrinfo`'s ordering; a VM's by default. */
   readonly addressSources?: AddressSources;
+  /** Delivers immediate numeric-IP `dns.lookup` callbacks on `process.nextTick`, matching Node 24. */
+  readonly nextTick?: (callback: () => void) => void;
 }
 const ORDERS: readonly unknown[] = ["verbatim", "ipv4first", "ipv6first"];
 const ORDER_RULE = "must be one of: 'verbatim', 'ipv4first', 'ipv6first'";
@@ -139,6 +141,16 @@ export function createNodeDns(children: Pick<ReturnType<typeof createNativeChild
     } else { validateFunction(third, "callback"); wanted = settings(second); }
     validateFunction(callback, "callback");
     const done = callback, known = immediate(name), host = typeof name === "string" ? name : "";
+    if (known !== undefined && options.nextTick !== undefined) {
+      const run = context.capture();
+      options.nextTick(() => {
+        run(() => {
+          if (wanted.all) Reflect.apply(done, undefined, [null, known]);
+          else Reflect.apply(done, undefined, [null, known[0]?.address ?? null, known[0]?.family ?? (wanted.family === 6 ? 6 : 4)]);
+        });
+      });
+      return {};
+    }
     const work = known !== undefined ? Promise.resolve(known) : addresses(hostname(host), wanted);
     resolvers.deliver(work, (error, found) => {
       if (found === undefined) Reflect.apply(done, undefined, [streamError(error)]);

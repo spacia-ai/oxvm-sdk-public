@@ -1,5 +1,5 @@
 import {afterEach,beforeEach,expect,it,vi} from "vitest";
-import {inspectRetainedStart} from "./retained-start.js";
+import {inspectRetainedStart,type RetainedStorageHandoff} from "./retained-start.js";
 import {embedderStorage,ORIGIN_STORAGE} from "./runtime/storage-scope.js";
 import {decodePublicVMOptions} from "./vm-options.js";
 import {defineImage} from "./image.js";
@@ -49,4 +49,23 @@ it("returns retained metadata without waiting for uncached optional update disco
   vi.mocked(verifyImage).mockResolvedValue({info:{...selected.image,id:"new-default",version:"new",manifestSHA256:ref.manifestSHA256},memoryMiB:256,manifest:new Uint8Array()});
   expect(await inspectRetainedStart(decodePublicVMOptions({mode:"userspace",workspaceId:"ws",restorePoint:"latest"}),ref,"https://page.test/",ORIGIN_STORAGE)).toEqual(selected);
   expect(verifyImage).not.toHaveBeenCalled();
+});
+it("retains the inspected storage worker for handoff on success and terminates it on refusal",async()=>{
+  vi.stubGlobal("Worker",ScriptedWorker);const ref=await image();
+  ScriptedWorker.answers.set("inspect-start-image",()=>null);
+  const handoff:RetainedStorageHandoff={};
+  expect(await inspectRetainedStart(decodePublicVMOptions({mode:"userspace",workspaceId:"ws",restorePoint:"none"}),ref,"https://page.test/",ORIGIN_STORAGE,handoff)).toBeNull();
+  const retained=ScriptedWorker.named("oxidevm-storage");
+  expect(retained.operations).toEqual(["inspect-start-image"]);
+  expect(retained.terminated).toBe(false);
+  expect(handoff.client).toBeDefined();
+  handoff.client?.terminate();
+  expect(retained.terminated).toBe(true);
+
+  ScriptedWorker.reset();
+  ScriptedWorker.answers.set("inspect-start-image",()=>({image:{id:"other",version:"1",mode:"system",manifestSHA256:"a".repeat(64),cpuProfile:"x86-64-v3",keyId:"test",signatureVerified:true},manifestUrl:"https://profiles.test/full.json",memoryMiB:256,vcpus:1}));
+  const failed:RetainedStorageHandoff={};
+  await expect(inspectRetainedStart(decodePublicVMOptions({mode:"userspace",workspaceId:"ws"}),ref,"https://page.test/",ORIGIN_STORAGE,failed)).rejects.toMatchObject({code:"PROTOCOL_ERROR"});
+  expect(failed.client).toBeUndefined();
+  expect(ScriptedWorker.named("oxidevm-storage").terminated).toBe(true);
 });

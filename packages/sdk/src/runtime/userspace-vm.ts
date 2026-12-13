@@ -1,4 +1,5 @@
-import type { PreviewSiteAccess } from "../contracts.js";
+import type { LicenseStatus, PreviewSiteAccess } from "../contracts.js";
+import type { AdmissionInput } from "../license-admission.js";
 import { watchHandleBlockedSites } from "../preview-blocked-sites.js";
 import { NetworkClient, vmRelayScope } from "./network-client.js";
 import { rejectingTimeout } from "./disposal.js";
@@ -60,6 +61,7 @@ interface ManagedUserspaceBoot {
 export interface BootedUserspaceRuntimeVM {
   readonly vm: RuntimeVM;
   readonly image: UserspaceManagedImageInfo;
+  readonly license?: LicenseStatus;
 }
 
 export async function createUserspaceRuntimeVM(
@@ -67,8 +69,9 @@ export async function createUserspaceRuntimeVM(
   profileOptions?: UserspaceProfileOptions,
   jitInstall?: SystemJitInstallMode,
   jitTier?: UserspaceJitTier,
+  existingStorage?: WorkerClient<StorageOperations>,
 ): Promise<RuntimeVM> {
-  const opening = openUserspaceRuntimeVM(options, profileOptions, jitInstall, jitTier);
+  const opening = openUserspaceRuntimeVM(options, profileOptions, jitInstall, jitTier, undefined, existingStorage);
   try {
     await opening.initialized;
     try { await opening.vm.connectRuntimeRelay(options); }
@@ -80,31 +83,34 @@ export async function createUserspaceRuntimeVM(
   }
 }
 
-/** The storage worker can authenticate and durably install the image while the execution worker loads its engine. */
+/** The storage worker can authenticate and prepare/install the image while the execution worker loads its engine. */
 export async function bootUserspaceRuntimeVM(
   options: UserspaceOptions,
   boot: ManagedUserspaceBoot,
   profileOptions?: UserspaceProfileOptions,
   jitInstall?: SystemJitInstallMode,
   jitTier?: UserspaceJitTier,
+  existingStorage?: WorkerClient<StorageOperations>,
+  licenseAdmission?: AdmissionInput,
 ): Promise<BootedUserspaceRuntimeVM> {
   const stop = new AbortController();
   const signal = boot.options.signal === undefined ? stop.signal : AbortSignal.any([stop.signal, boot.options.signal]);
-  const startup = openUserspaceRuntimeVM(options, profileOptions, jitInstall, jitTier, signal);
+  const startup = openUserspaceRuntimeVM(options, profileOptions, jitInstall, jitTier, signal, existingStorage, licenseAdmission);
   const { vm } = startup;
   const ready = startup.initialized.then(async () => {
     await vm.connectRuntimeRelay(options);
     boot.onCreated?.(vm);
   }).catch((failure: unknown) => { stop.abort(); throw failure; });
-  // Install can fail before the engine settles, or be cancelled by engine failure. In both cases preserve engine
-  // failure precedence and wait for the storage owner's settled installation reply before closing its ports.
+  // Install/prepare can fail before the engine settles, or be cancelled by engine failure. In both cases preserve engine
+  // failure precedence and wait for the storage owner's settled reply before closing its ports.
   void ready.catch(() => undefined);
   const selected = { ...boot.options, signal };
   try {
-    const image = options.network === "local" && selected.imagePreparation === "before-ready"
+    const image = options.network === "local"
       ? await startup.stored.then(() => vm.bootDuringInitialization(boot.manifestUrl, selected, ready))
       : await ready.then(() => vm.bootManagedImage(boot.manifestUrl, selected));
-    return { vm, image };
+    const license = await startup.license;
+    return { vm, image, ...(license === undefined ? {} : { license }) };
   } catch (error) {
     const failure = await ready.then(() => error, (cause: unknown) => cause);
     try { await startup.initialized; }
@@ -121,8 +127,10 @@ function openUserspaceRuntimeVM(
   jitInstall: SystemJitInstallMode | undefined,
   jitTier: UserspaceJitTier | undefined,
   signal?: AbortSignal,
-): { readonly vm: BrowserUserspaceVM; readonly stored: Promise<void>; readonly initialized: Promise<void>; terminate(): void } {
-  const storage = new WorkerClient<StorageOperations>(
+  existingStorage?: WorkerClient<StorageOperations>,
+  licenseAdmission?: AdmissionInput,
+): { readonly vm: BrowserUserspaceVM; readonly stored: Promise<void>; readonly initialized: Promise<void>; readonly license: Promise<LicenseStatus | undefined>; terminate(): void } {
+  const storage = existingStorage ?? new WorkerClient<StorageOperations>(
     new Worker(new URL("./workers/storage.worker.js", import.meta.url), {
       name: "oxidevm-storage",
       type: "module",
@@ -147,6 +155,7 @@ function openUserspaceRuntimeVM(
       version: PROTOCOL_VERSION,
       type: "connect-userspace",
       port: linuxNetwork.port1,
+      ...(options.target === "android-arm64" ? { target: options.target } : {}),
     },
     [linuxNetwork.port1],
   );
@@ -179,7 +188,10 @@ function openUserspaceRuntimeVM(
     const starting = UserspaceProcessBackend.start(
       {
         wasmUrl, memoryMiB: options.memoryMiB,
+        ...(options.target === undefined ? {} : { target: options.target }),
+        ...(options.cpus === undefined ? {} : { cpus: options.cpus }),
         ...(options.userspaceWasmModule === undefined ? {} : { wasmModule: options.userspaceWasmModule }),
+        ...(licenseAdmission === undefined ? {} : { licenseAdmission }),
         storagePort: linuxStorage.port2, networkPort: linuxNetwork.port2,
         ...(options.limits?.maxProcesses === undefined ? {} : { maxProcesses: options.limits.maxProcesses }),
         ...(profileOptions?.syscallTraceCapacity === undefined ? {} : { syscallTraceCapacity: profileOptions.syscallTraceCapacity }),
@@ -195,7 +207,8 @@ function openUserspaceRuntimeVM(
     );
     backend = starting.backend;
     void starting.initialized.catch(() => undefined);
-    return { vm: new BrowserUserspaceVM(options, storage, network, backend), stored, initialized: starting.initialized, terminate };
+    void starting.license.catch(() => undefined);
+    return { vm: new BrowserUserspaceVM(options, storage, network, backend), stored, initialized: starting.initialized, license: starting.license, terminate };
   } catch (error) {
     terminate();
     throw error;
@@ -250,9 +263,11 @@ class BrowserUserspaceVM implements RuntimeVM {
     const files = new UserspaceWorkspaceFiles(backend, () => this.#managed.rootfs, AbortSignal.any([this.#disposing.signal, storage.lifetime]));
     this.#managed = new UserspaceManagedSession({
       control: backend.control, storage, rootPersistence: options.rootPersistence ?? "ephemeral",
+      ...(options.target === undefined ? {} : { target: options.target }),
       observe: (listener, signal) => observer.listen(listener, signal),
       attachProcess: (key, terminal, tail, signal) => backend.attachProcess(key, terminal, tail, signal),
       restored: () => { files.restored(); return this.#closePreviews(); },
+      onConfigured: rootTreeSha256 => { files.markMounted(rootTreeSha256); backend.markMounted(rootTreeSha256); },
     });
     this.snapshots = new RuntimeSnapshots({ control: backend.control, storage, observer,
       restore: async (snapshot, onProgress, signal) => {
@@ -303,8 +318,11 @@ class BrowserUserspaceVM implements RuntimeVM {
     const networkLocal = ready.then(() => this.network.disconnect());
     void networkLocal.catch(() => undefined);
     this.#earlyBoot = this.#managed.boot(manifestUrl, { ...options, signal }, networkLocal);
-    try { return await this.#earlyBoot; }
-    finally { this.#earlyBoot = undefined; }
+    try {
+      const booted = await this.#earlyBoot;
+      await networkLocal;
+      return booted;
+    } finally { this.#earlyBoot = undefined; }
   }
 
   async spawn(spec: SpawnSpec): Promise<ProcessHandle> {
@@ -434,6 +452,7 @@ class BrowserUserspaceVM implements RuntimeVM {
       const closed = new AbortController(), ends = { closed: closed.signal, lifetime: this.#disposing.signal };
       return {
         url: session.url,
+        fetch: (path, request) => session.fetch(path, request),
         setSiteAccess: (access, request) => session.setSiteAccess(access, request),
         watchBlockedSites: (listener, request) => watchHandleBlockedSites(session.url.origin, ends, listener, request),
         close: () => { closed.abort(); if (this.#previews.get(port) === opening) this.#previews.delete(port); return session.close(); },

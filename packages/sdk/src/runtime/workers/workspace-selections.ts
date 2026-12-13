@@ -103,10 +103,26 @@ export class WorkspaceSelections {
         }
       }
       requireActive(signal);
-      await this.#writeHead(head.generation+1,selected,{resume:null,image,
-        ...(boot==="live"&&head.native?.replaced!==undefined?{replaced:head.native.replaced}:{})},journals);
+      const unchanged=boot==="live"&&head.generation>0&&head.native?.resume===null&&head.native.image===image
+        &&head.native.replaced===replaced
+        &&selected.size===head.selected.size
+        &&[...selected.entries()].every(([scope,ref])=>head.selected.get(scope)===ref);
+      if(!unchanged) {
+        await this.#writeHead(head.generation+1,selected,{resume:null,image,
+          ...(boot==="live"&&head.native?.replaced!==undefined?{replaced:head.native.replaced}:{})},journals);
+      }
       return replaced===undefined?{}:{replaced};
     });
+  }
+
+  /** Reports whether the current head selects any saved workspace or persistent-root files. */
+  async hasActiveFiles(rootIdentity: string): Promise<{ readonly hasWorkspace: boolean; readonly hasRoot: boolean }> {
+    const head = await this.#head();
+    const rootScope = scopes(rootIdentity)[1];
+    return {
+      hasWorkspace: (head.selected.get("") ?? null) !== null,
+      hasRoot: rootScope !== undefined && (head.selected.get(rootScope) ?? null) !== null,
+    };
   }
 
   async differences(original:string,selected:string,currentRoot:string|undefined,targetRoot:string|undefined,signal:AbortSignal):Promise<{readonly workspace:boolean;readonly root:boolean}> {

@@ -5,6 +5,7 @@ import type { AssistanceOperation } from "../../protocol/assistance.js";
 import type { AssistanceResult } from "../../protocol/assistance-reply.js";
 import { createAsyncContext } from "./async-context.js";
 import { createNodeSockets } from "./node-socket.js";
+import { streamError } from "./node-streams.js";
 
 const schedulers: ProcessScheduler[] = [];
 afterEach(() => { for (const scheduler of schedulers.splice(0)) scheduler.dispose(); });
@@ -17,6 +18,33 @@ function schedulerFor(context: ReturnType<typeof createAsyncContext>, enabled: b
 
 const connected = { kind: "socket", fd: 7, local: { address: "127.0.0.1", port: 1234 },
   peer: { address: "127.0.0.1", port: 3000 } } as const;
+
+it.each([false, true])("connects a Unix socket with an explicit undefined host (callback=%s)", async withCallback => {
+  const context = createAsyncContext();
+  const unix = { kind: "unix", fd: 7, connected: true } as const;
+  const connect = vi.fn(() => Promise.resolve(unix));
+  const read = Promise.withResolvers<AssistanceResult>();
+  const net = createNodeSockets({ callSync: () => connected, retain: () => () => {},
+    call(operation) { return operation.kind === "socket-read" ? read.promise : Promise.resolve({ kind: "unit" }); },
+    unixSockets: { address: () => unix, connect, listen: vi.fn(), accept: vi.fn(), close: vi.fn() },
+  }, context, schedulerFor(context, true));
+  const socket = new net.Socket();
+  const opened = new Promise<void>((resolve, reject) => {
+    socket.once("connect", () => { resolve(); });
+    socket.once("error", (error: unknown) => { reject(streamError(error)); });
+  });
+  const callback = vi.fn();
+  const path = "/tmp/.s.PGSQL.5432";
+  expect(withCallback ? socket.connect(path, undefined, callback) : socket.connect(path, undefined)).toBe(socket);
+  expect(socket.connecting).toBe(true);
+  await opened;
+  expect(connect).toHaveBeenCalledExactlyOnceWith(path, expect.any(AbortSignal));
+  expect(callback).toHaveBeenCalledTimes(withCallback ? 1 : 0);
+  const closed = new Promise<void>(resolve => socket.once("close", () => { resolve(); }));
+  socket.destroy();
+  read.resolve({ kind: "data", bytes: new Uint8Array() });
+  await closed;
+});
 
 it.each([false, true])("writes through a blocked read, handles partial writes and half-close, and preserves callback context (scheduler=%s)", async scheduled => {
   const context = createAsyncContext(); const store = new context.AsyncLocalStorage<string>();

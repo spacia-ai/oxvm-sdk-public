@@ -73,6 +73,26 @@ remain `oxidevm` so existing installations can update. New skill IDs use `oxvm`.
 Earlier release numbers in the historical sections below describe the
 `@oxidevm` packages. They do not imply that the same versions exist under `@oxvm`.
 
+## Early VM preloading (`preloadVM`)
+
+`@oxvm/sdk` now exports `preloadVM(options: PreloadVMOptions): Promise<void>` so
+applications can start fetching, verifying, and streaming-compiling the pinned
+engine module (and an optional signed `image` manifest, or mounting the hosted
+runtime frame) as soon as the page loads, before `createVM` runs. A matching
+`createVM` call adopts the in-flight or completed preload transparently without
+duplicating downloads or compilation.
+
+## Userspace multi-CPU execution (`cpus`)
+
+`createVM({ mode: "userspace", cpus })` accepts an optional integer `1..=8` for
+parallel Userspace guest CPUs on both x86-64 and Android ARM64 when the page is
+cross-origin isolated and shared WebAssembly memory is available (ADR 0032).
+When `cpus` is omitted, the SDK defaults to `clamp(floor(hardwareConcurrency) - 1, 1, 4)`
+on desktop (`1..=2` on mobile) with shared memory, or `1` without shared memory.
+Explicit `cpus > 1` without cross-origin isolation and shared WebAssembly memory
+fails loudly with `FEATURE_NOT_AVAILABLE` rather than falling back to 1 CPU.
+Pass `cpus: 1` explicitly if you want single-CPU execution on cross-origin isolated pages.
+
 ## Rust bridge: registry crate and import namespace
 
 Use the canonical crate for new programs:
@@ -804,7 +824,11 @@ Behaviour that changed for a program already on the fast path:
 
 Still placed in full Linux on the launch after their first use: `cluster`, `node:test`,
 `node:sea`, inspector sessions, `process.setuid` and the other identity setters,
-`process.dlopen`, `process.execve` and `process.abort`.
+`process.dlopen`, `process.execve` and `process.abort`. Native broker protocol 5 (native bootstrap
+22) splits native process IPC into a direct `servicePort` plus a broker-only `syncPort` and adds
+fast-path `new Worker(code, { eval: true })`, in-process `node:zlib` Brotli (`brotli-wasm`), and
+in-process `node:sqlite` (`@sqlite.org/sqlite-wasm` over the VM's Linux VFS; `loadExtension` stays
+refused with `FEATURE_NOT_AVAILABLE`).
 
 ## Engine release schema 6: the shared Userspace engine
 
@@ -826,3 +850,28 @@ one with it, is refused (`CORE_LOAD_FAILED`), and so is a private-channel
   it like the other modules (`application/wasm`, immutable).
 - With a schema 5 pin nothing changes: no shared Userspace module exists and
   none is requested.
+
+## Engine release schema 7: single-ISA Userspace modules
+
+The SDK accepts engine releases with `release.json` schema 7 (`USERSPACE_API_VERSION`
+160, runtime worker protocol 193), which splits the combined Userspace engine into
+single-ISA WebAssembly builds:
+
+- `oxidevm_userspace_x86_64.wasm` and `oxidevm_userspace_x86_64_shared.wasm`
+- `oxidevm_userspace_arm64.wasm` and `oxidevm_userspace_arm64_shared.wasm`
+
+Schemas 4, 5, and 6 remain supported. On a schema 7 release, `createVM` and `preloadVM`
+download and compile only the single Userspace module matching `options.target` (default
+x86-64 vs `target: "android-arm64"`) and cross-origin isolation (`_shared.wasm` when
+isolated with `SharedArrayBuffer`). `oxvm assets install` stages all eight modules under
+`runtime/`. Serve `.wasm` modules with cacheable `Cache-Control` headers so browsers can
+populate V8's compiled Wasm code cache on warm reloads.
+
+## Userspace API 162: compound VFS operations (`OXJR 6`) and immediate submit
+
+Userspace API 162 pairs `OXJR 6` (bounded compound file operations `65560..=65563`:
+`compound-read-file`, `compound-write-file`, `compound-read-dir`, and `compound-remove-tree`),
+`OXJT 26`, and the `oxidevm_userspace_js_submit_immediate` Wasm export across the engine and SDK.
+Deploy matching engine and SDK builds; mismatched `OXJR` or `USERSPACE_API_VERSION` peers fail
+loudly at initialization or admission. `decodeJSProcessTrace` continues to read historical `OXJT`
+15–25 traces alongside `OXJT 26`.

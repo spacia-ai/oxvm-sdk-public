@@ -1,4 +1,6 @@
 import { VMError } from "../../errors.js";
+import { isAndroidNodeProfile, LINUX_CA_PROFILE } from "../../native-profile-identity.js";
+import type { NodeCaEvidence } from "../assistance/node-tls-certificates.js";
 import type { NativeProcessProfile } from "../../userspace-command-abi.js";
 import type { ProcessRuntime } from "../assistance/process-runtime.js";
 import { BUN_BUILD_CONFIG, NODE_BUILD_CONFIG } from "./runtime-build-data.js";
@@ -42,7 +44,18 @@ export function nativeProcessVersions(profile: BuildProfile & Pick<NativeProcess
   const source = buildVersions(profile);
   // The legacy profile retains its NAPI declaration until its qualified replacement.
   return Object.freeze({ node: source.node, uv: source.uv,
-    ...(profile.identity === "node24-bun1-v1" ? { napi: source.napi } : {}),
+    ...(profile.identity === "node24-bun1-v1" || profile.identity === LINUX_CA_PROFILE || isAndroidNodeProfile(profile.identity) ? { napi: source.napi } : {}),
     ...(profile.runtime === "bun" ? { bun: source.bun } : {}),
   });
+}
+
+/** The original process selected extra roots at startup. Threads keep that native selection. */
+export function nativeNodeCaEvidence(profile: Pick<NativeProcessProfile, "nodeCa">): NodeCaEvidence | undefined {
+  const ca = profile.nodeCa;
+  if (ca === undefined) return undefined;
+  return { defaultPolicy: ca.defaultPolicy, defaultWithExtraSHA256: ca.defaultWithExtraSHA256,
+    source: list => list === "system" ? ca.system === "empty" ? { kind: "empty" }
+      : { kind: "pem", bytes: ca.systemBytes, fileSHA256: ca.systemFileSHA256, listSHA256: ca.systemListSHA256, system: ca.system }
+      : list === "extra" && !ca.extraAtStartup ? { kind: "empty" }
+      : { kind: "pem", bytes: ca.bytes, fileSHA256: ca.fileSHA256, listSHA256: list === "bundled" ? ca.bundledSHA256 : ca.extraSHA256 } };
 }

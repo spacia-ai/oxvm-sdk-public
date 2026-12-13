@@ -2,6 +2,7 @@ import { integer, record } from "../../decode.js";
 import type { AsyncContext } from "./async-context.js";
 import { EventEmitter, bindAsyncEvents, isEventListener } from "./node-streams.js";
 import { Http2Bridge, type Http2Children } from "./node-http2-bridge.js";
+import { requireTlsVerifier, type TlsCertificatePorts } from "./node-tls-certificates.ts";
 import { Http2Session } from "./node-http2-session.js";
 import { Http2ServerRequest, Http2ServerResponse } from "./node-http2-compat.js";
 import { http2Timeout } from "./node-http2-stream.js";
@@ -9,6 +10,8 @@ import { http2Failure, type Http2Event } from "./node-http2-wire.js";
 import type { ProcessScheduler } from "./process-scheduler.js";
 
 export class Http2Server extends EventEmitter {
+  readonly #secure: boolean;
+  readonly #certificateSource: TlsCertificatePorts["kind"];
   readonly #sessions = new Map<number, Http2Session>();
   #bridge: Http2Bridge | undefined;
   #address: { readonly address: string; readonly port: number; readonly family: string } | undefined;
@@ -17,11 +20,12 @@ export class Http2Server extends EventEmitter {
   #closing = false;
   #timeout = 0;
   constructor(readonly services: { readonly children: Http2Children; readonly context: AsyncContext; readonly retain: () => () => void; readonly scheduler?: ProcessScheduler },
-    readonly secure: boolean, readonly options: Readonly<Record<string, unknown>>, listener?: unknown,
+    secure: boolean, readonly options: Readonly<Record<string, unknown>>, listener?: unknown, certificateSource?: TlsCertificatePorts["kind"],
   ) {
-    super(); bindAsyncEvents(this, services.context);
+    super(); this.#secure = secure; this.#certificateSource = certificateSource; bindAsyncEvents(this, services.context);
     if (listener !== undefined) { if (!isEventListener(listener)) throw new TypeError("HTTP/2 server requires a request listener"); this.on("request", listener); }
   }
+  get secure(): boolean { return this.#secure; }
   get listening(): boolean { return this.#address !== undefined && !this.#closing; }
   get timeout(): number { return this.#timeout; }
   address() { return this.#address === undefined ? null : { ...this.#address }; }
@@ -29,7 +33,7 @@ export class Http2Server extends EventEmitter {
     if (this.#bridge !== undefined) throw http2Failure("ERR_SERVER_ALREADY_LISTEN", "HTTP/2 server is already started");
     this.#closing = false;
     const values = [...args], callback = typeof values.at(-1) === "function" ? values.pop() : undefined;
-    if (callback !== undefined) { if (!isEventListener(callback)) throw new TypeError("Invalid listen callback"); this.once("listening", callback); }
+    if (callback !== undefined && !isEventListener(callback)) throw new TypeError("Invalid listen callback");
     let port: unknown = values[0], host: unknown = "::", backlog: unknown = 511;
     if (port !== null && typeof port === "object") {
       const options = record(port, "HTTP/2 listen options");
@@ -43,9 +47,11 @@ export class Http2Server extends EventEmitter {
     }
     integer(port, "HTTP/2 port", 0, 65535); integer(backlog, "HTTP/2 backlog", 1, 4096);
     if (typeof host !== "string" || host.includes("\0") || host.length > 4096) throw new TypeError("Invalid HTTP/2 listen host");
+    if (this.#secure) requireTlsVerifier(this.#certificateSource, "http2.Http2SecureServer.listen");
+    if (callback !== undefined) this.once("listening", callback);
     if (this.#referenced) this.#release = this.services.retain();
     try {
-      this.#bridge = new Http2Bridge(this.services.children, { role: this.secure ? "secure-server" : "server", options: this.options, listen: { port, host, backlog } }, {
+      this.#bridge = new Http2Bridge(this.services.children, { role: this.#secure ? "secure-server" : "server", options: this.options, listen: { port, host, backlog } }, {
         event: event => this.#event(event),
         data: (session, stream, bytes) => { const target = this.#sessions.get(session); if (target === undefined) throw http2Failure("ERR_HTTP2_BRIDGE_PROTOCOL", "Unknown HTTP/2 session"); target.data(stream, bytes); },
         retired: error => {

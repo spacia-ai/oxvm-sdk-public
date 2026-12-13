@@ -11,6 +11,7 @@ window.addEventListener("message", (event: MessageEvent<unknown>) => {
   const port = input["port"], nonce = input["nonce"];
   if (!crossOriginIsolated) { port.postMessage({ version: 1, type: "failure", nonce, error: serializeUnknownError(new VMError("FEATURE_NOT_AVAILABLE", "Execution origin is not cross-origin isolated")) }); port.close(); return; }
   const broker = new Worker(new URL("../../src/runtime/workers/native-node-api/broker.worker.ts", import.meta.url), { type: "module", name: "oxidevm-native-broker" });
-  broker.postMessage({ version: 1, port, nonce }, [port]);
+  const target = new URL(location.href).searchParams.get("target");
+  broker.postMessage({ version: 1, port, nonce, ...(target === "android-arm64" ? { target } : {}) }, [port]);
   window.addEventListener("pagehide", () => { broker.terminate(); }, { once: true });
 });

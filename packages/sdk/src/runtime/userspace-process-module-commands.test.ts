@@ -3,28 +3,22 @@ import { UserspaceProcessBackend } from "./userspace-process.js";
 import { integer, record } from "./decode.js";
 import { PROTOCOL_VERSION } from "./protocol.js";
 
-/** A control worker whose Userspace side answers a module-commands request only once the page cancels it. */
+/** A Userspace worker that answers a module-commands request only once the page cancels it. */
 class AnsweringWorker extends EventTarget {
   static instance: AnsweringWorker | undefined;
   readonly received: Readonly<Record<string, unknown>>[] = [];
-  port: MessagePort | undefined;
+  #pending: number | undefined;
   constructor() { super(); AnsweringWorker.instance = this; }
   postMessage(input: unknown): void {
-    const request = record(input, "control request"), id = integer(request["id"], "id", 1), port = request["port"];
-    if (!(port instanceof MessagePort)) throw new Error("Missing runtime port");
-    this.port = port;
-    let pending: number | undefined;
-    port.onmessage = (event: MessageEvent<unknown>) => {
-      const message = record(event.data, "runtime request");
-      this.received.push(message);
-      if (message["type"] === "module-commands") { pending = integer(message["id"], "id", 1); return; }
-      // The owner had registered before the cancellation arrived, and answers the request with its registration.
-      if (message["type"] === "cancel") { port.postMessage({ id: pending, version: PROTOCOL_VERSION, ok: true, value: { operation: "enable", registration: 7, commands: ["alpha"], skipped: [] } }); return; }
-      port.postMessage({ id: integer(message["id"], "id", 1), version: PROTOCOL_VERSION, ok: true, value: undefined });
-    };
-    queueMicrotask(() => this.dispatchEvent(new MessageEvent("message", { data: { id, version: PROTOCOL_VERSION, ok: true, value: undefined } })));
+    const message = record(input, "runtime request");
+    this.received.push(message);
+    const reply = (id: number | undefined, value: unknown) => queueMicrotask(() => this.dispatchEvent(new MessageEvent("message", { data: { id, version: PROTOCOL_VERSION, ok: true, value } })));
+    if (message["type"] === "module-commands") { this.#pending = integer(message["id"], "id", 1); return; }
+    // The owner had registered before the cancellation arrived, and answers the request with its registration.
+    if (message["type"] === "cancel") { reply(this.#pending, { operation: "enable", registration: 7, commands: ["alpha"], skipped: [] }); return; }
+    reply(integer(message["id"], "id", 1), undefined);
   }
-  terminate(): void { this.port?.close(); }
+  terminate(): void {}
 }
 
 afterEach(() => { AnsweringWorker.instance?.terminate(); AnsweringWorker.instance = undefined; vi.unstubAllGlobals(); });

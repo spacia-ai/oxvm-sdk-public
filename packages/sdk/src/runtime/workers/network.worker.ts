@@ -19,6 +19,7 @@ import { RouterPreviewRuntime } from "./router-preview-runtime.js";
 import { SystemPreviewRouting } from "./system-preview-routing.js";
 
 let previewRuntime: PreviewRuntimeClient | undefined;
+let androidPreview = false;
 let linuxNetwork: UserspaceNetworkServer | undefined;
 let internet: RelayConnectionOwner | undefined;
 const previewSessions = new PreviewSessions();
@@ -67,10 +68,13 @@ self.addEventListener("message", (event: MessageEvent<unknown>) => {
     return;
   }
   if (message["type"] === "connect-userspace") {
-    exactKeys(message, ["version", "type", "port"]);
-    if (!(message["port"] instanceof MessagePort) || linuxNetwork !== undefined) throw new TypeError("invalid Userspace network port");
+    exactKeys(message, ["version", "type", "port"], ["target"]);
+    const target = message["target"];
+    if (!(message["port"] instanceof MessagePort) || linuxNetwork !== undefined
+      || (target !== undefined && target !== "android-arm64")) throw new TypeError("invalid Userspace network port");
     linuxNetwork = serveUserspaceNetwork(message["port"]);
     previewRuntime = linuxNetwork.preview;
+    androidPreview = target === "android-arm64";
     return;
   }
   if (message["type"] === "connect-network-control") {
@@ -95,7 +99,10 @@ self.addEventListener("message", (event: MessageEvent<unknown>) => {
     const transport = exposure.runtime === "userspace" ? previewRuntime
       : routerPreview.available || systemNetwork?.preview !== undefined ? systemPreview : undefined;
     if (transport === undefined) { exposure.sessionPort.close(); return; }
-    previewSessions.expose(exposure.session, exposure.port, exposure.sessionPort, transport, exposure.origin, () => previewHostPage);
+    previewSessions.expose(exposure.session, exposure.port, exposure.sessionPort, transport, exposure.origin, {
+      hostPage: () => previewHostPage,
+      guestHostname: exposure.runtime === "userspace" && androidPreview ? "127.0.0.1" : "localhost",
+    });
     return;
   }
   if (message["type"] === "close-preview-session") {

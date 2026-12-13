@@ -1,8 +1,8 @@
 import { NATIVE_TASK_CONTROL_VERSION } from "./thread-metadata.js";
 import type { FileDescriptor, NativeChildSpec } from "../../../js-process-types.js";
-import { LinuxError, noValue, operation, protocol, Reader, Writer } from "../../js-process/codec.js";
+import { JS_DETACHED_SPAWN, LinuxError, operation, protocol, Reader } from "../../js-process/codec.js";
 import { files } from "../../js-process/file-operations.js";
-import { decodeSpawn, process as linuxProcess, spawnPayload } from "../../js-process/process.js";
+import { decodeSpawn, process as linuxProcess, processOperations, spawnPayload } from "../../js-process/process.js";
 import type { LinuxClient } from "../../js-process/transport.js";
 import type { AssistanceOperation } from "../../protocol/assistance.js";
 import { ASSISTANCE_LIMITS } from "../../protocol/assistance.js";
@@ -34,8 +34,8 @@ export class NativeChildrenIO {
     if (this.#events !== undefined) protocol("Native child event owner is already set"); this.#events = events;
   }
   setForkEvents(events: ForkEvents): void { if (this.#forkEvents !== undefined) protocol("Native fork events are already connected"); this.#forkEvents = events; }
-  spawn(input: Extract<AssistanceOperation, { kind: "spawn" }>, stdio?: NativeChildSpec["stdio"]): AssistanceResult {
-    const child = this.#launch(input, undefined, stdio); return { kind: "spawned", child: child.pid, pid: child.pid };
+  spawn(input: Extract<AssistanceOperation, { kind: "spawn" }>, stdio?: NativeChildSpec["stdio"], detached = false): AssistanceResult {
+    const child = this.#launch(input, undefined, stdio, detached); return { kind: "spawned", child: child.pid, pid: child.pid };
   }
   captureSync(...args: Parameters<NonNullable<ProcessRuntimeIO["captureSync"]>>) {
     if (this.#children.size >= 128) protocol("Native child transport capacity exhausted");
@@ -51,10 +51,10 @@ export class NativeChildrenIO {
       return { kind: "spawned", process: child.pid, pid: child.pid };
     } catch (error) { const result = nodeError(error, operation); return { kind: "error", errno: result.errno, code: result.code }; }
   }
-  #launch(input: Extract<AssistanceOperation, { kind: "spawn" }>, fork?: ForkRequest, stdio?: NativeChildSpec["stdio"]) {
+  #launch(input: Extract<AssistanceOperation, { kind: "spawn" }>, fork?: ForkRequest, stdio?: NativeChildSpec["stdio"], detached = false) {
     if (this.#children.size >= 128) protocol("Native child transport capacity exhausted");
     const pipe = fork === undefined || fork.silent ? "pipe" : "inherit";
-    const child = this.client.sync(operation(65538, spawnPayload({ command: input.command, args: input.args, cwd: input.cwd, env: input.env, stdio: stdio ?? { stdin: pipe, stdout: pipe, stderr: pipe } }, fork !== undefined), result => {
+    const child = this.client.sync(operation(detached ? JS_DETACHED_SPAWN : 65538, spawnPayload({ command: input.command, args: input.args, cwd: input.cwd, env: input.env, stdio: stdio ?? { stdin: pipe, stdout: pipe, stderr: pipe } }, fork !== undefined), result => {
       if (fork === undefined) return { ...decodeSpawn(result), incarnation: null };
       if (result.bytes.length !== 20) protocol("Invalid native fork result");
       const reader = new Reader(result.bytes.subarray(12)), incarnation = reader.u64(); reader.end(); if (incarnation === 0n) protocol("Missing native fork incarnation");
@@ -99,7 +99,7 @@ export class NativeChildrenIO {
   signalSync(input: Extract<AssistanceOperation, { kind: "signal" }>): AssistanceResult {
     if (!this.#children.has(input.child)) throw new LinuxError(3);
     const signal = { TERM: 15, KILL: 9, INT: 2, HUP: 1 }[input.signal];
-    this.client.sync(operation(62, new Writer().u32(input.child).u8(signal), noValue));
+    this.client.sync(processOperations.signal(input.child, signal));
     return { kind: "unit" };
   }
   async call(input: AssistanceOperation): Promise<AssistanceResult> {

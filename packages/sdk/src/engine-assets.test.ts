@@ -218,11 +218,59 @@ describe("the Userspace engine build a context runs", () => {
     assets.dispose();
   });
 
+  it("stores cached wasm modules with application/wasm content-type and streams compilation when available", async () => {
+    sharedUserspace.listed.push(sharedUserspace.artifact); vi.stubGlobal("crossOriginIsolated", true);
+    const storage = cached();
+    const compileStreaming = vi.spyOn(WebAssembly, "compileStreaming");
+    vi.stubGlobal("fetch", () => Promise.resolve(new Response(sharedUserspace.bytes.slice(), { headers: { "Content-Type": "application/wasm" } })));
+    const assets = await loadEngineAssets("userspace", "https://assets.test/oxidevm/runtime/");
+    try {
+      const compiled = await assets.compile(shared);
+      expect(compiled).toBeInstanceOf(WebAssembly.Module);
+      expect(compileStreaming).toHaveBeenCalledOnce();
+      const storedEntry = [...storage.bodies.values()][0];
+      expect(storedEntry?.headers.get("content-type")).toBe("application/wasm");
+    } finally {
+      assets.dispose();
+    }
+  });
+
   it("leaves the System modules alone in a release with the shared Userspace build", async () => {
     sharedUserspace.listed.push(sharedUserspace.artifact); vi.stubGlobal("crossOriginIsolated", true);
     serveBoth();
     const assets = await loadEngineAssets("system", "https://assets.test/oxidevm/runtime/");
     expect([...assets.urls.keys()]).toEqual(["oxidevm_core.wasm", "oxidevm_core_shared.wasm", "oxidevm_netstack.wasm"]);
     assets.dispose();
+  });
+
+  it("downloads only the active single-ISA Userspace module on schema-7 releases", async () => {
+    const x86Plain = Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0, 0, 2, 1, 120);
+    const x86Shared = Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0, 0, 2, 1, 88);
+    const armPlain = Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0, 0, 2, 1, 97);
+    const armShared = Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0, 0, 2, 1, 65);
+    const extra = [
+      ["oxidevm_userspace_x86_64.wasm", x86Plain],
+      ["oxidevm_userspace_x86_64_shared.wasm", x86Shared],
+      ["oxidevm_userspace_arm64.wasm", armPlain],
+      ["oxidevm_userspace_arm64_shared.wasm", armShared],
+    ] as const;
+    for (const [name, bytes] of extra) {
+      sharedUserspace.listed.push({ name, mode: "userspace", bytes: bytes.length, sha256: await sha256Hex(bytes) });
+    }
+    vi.stubGlobal("crossOriginIsolated", true);
+    const requested = serve(new Map(extra));
+    expect(userspaceEngineName()).toBe("oxidevm_userspace_x86_64_shared.wasm");
+    expect(userspaceEngineName("android-arm64")).toBe("oxidevm_userspace_arm64_shared.wasm");
+    const armAssets = await loadEngineAssets("userspace", "https://assets.test/oxidevm/runtime/", undefined, undefined, "ordinary", "android-arm64");
+    expect([...armAssets.urls.keys()]).toEqual(["oxidevm_userspace_arm64_shared.wasm"]);
+    expect(requested()).toEqual(["oxidevm_userspace_arm64_shared.wasm"]);
+    armAssets.dispose();
+
+    vi.stubGlobal("crossOriginIsolated", false);
+    expect(userspaceEngineName()).toBe("oxidevm_userspace_x86_64.wasm");
+    expect(userspaceEngineName("android-arm64")).toBe("oxidevm_userspace_arm64.wasm");
+    const x86Assets = await loadEngineAssets("userspace", "https://assets.test/oxidevm/runtime/");
+    expect([...x86Assets.urls.keys()]).toEqual(["oxidevm_userspace_x86_64.wasm"]);
+    x86Assets.dispose();
   });
 });

@@ -51,3 +51,27 @@ it("retires a fork that lost its parent before IPC bootstrap", async () => {
   const fork = router.attach(child, { kind: "fork", parent: root.id }, () => { throw new Error("Unexpected fork bootstrap"); }, failure.resolve);
   parent.dispose(); expect(await failure.promise).toBeInstanceOf(Error); fork.dispose();
 });
+
+it("shares the system CA lookup with a thread and gives a fork a new lookup", async () => {
+  const router = new NativeThreadRouter(), id = (n: bigint) => decodeJSIdentity(1n, n);
+  const fail = (error: unknown): never => { throw error; };
+  const started = Promise.withResolvers<{ control: MessagePort; state: SharedArrayBuffer | null }>();
+  const root = router.attach(id(1n), { kind: "main" }, (control, _, state) => { started.resolve({ control, state }); }, fail, "pin");
+  const { control, state } = await started.promise;
+  expect(state).toBeInstanceOf(SharedArrayBuffer);
+  try {
+    expect(() => router.attach(id(2n), { kind: "thread", tid: 9, parent: 1n, stdio: [20, 21, 22] }, () => {}, fail, "other")).toThrow();
+    for (const kind of ["thread", "fork"] as const) {
+      const ready = Promise.withResolvers<SharedArrayBuffer | null>(), channel = new MessageChannel(), child = kind === "thread" ? 3n : 4n;
+      const route = router.attach(id(child), kind === "fork" ? { kind, parent: 1n } : { kind, tid: 9, parent: 1n, stdio: [20, 21, 22] },
+        (port, metadata, value) => { ready.resolve(value); port.close(); metadata?.port.close(); }, fail, "pin");
+      try {
+        control.postMessage({ version: NATIVE_TASK_CONTROL_VERSION, type: "prepare", child,
+          metadata: { port: channel.port1, data: null, execArgv: [], transfers: [], autoSelectFamily: null } }, [channel.port1]);
+        const shared = await ready.promise;
+        expect(shared).toBeInstanceOf(SharedArrayBuffer);
+        expect(shared === state).toBe(kind === "thread");
+      } finally { route.dispose(); channel.port2.close(); }
+    }
+  } finally { control.close(); root.dispose(); }
+});

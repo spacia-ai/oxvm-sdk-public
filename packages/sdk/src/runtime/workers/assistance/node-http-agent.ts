@@ -70,12 +70,12 @@ function isAgentLike(value: unknown): value is object { return typeof value === 
  * subclass (agent-base, @npmcli/agent) can override createSocket and createConnection and keep its own entries there.
  * http connections are assisted net sockets; https ones come from `connect`, the assisted tls.connect.
  */
-export function createHttpAgents(net: { readonly createConnection: Connect }, context: AsyncContext, protocol: "http:" | "https:" = "http:", base?: HttpAgentClass): { Agent: HttpAgentClass; globalAgent: HttpAgent } {
+export function createHttpAgents(net: { readonly createConnection: Connect; readonly unixSockets?: boolean }, context: AsyncContext, protocol: "http:" | "https:" = "http:", base?: HttpAgentClass): { Agent: HttpAgentClass; globalAgent: HttpAgent } {
   if (protocol === "https:") {
     const Agent = secureAgent(base ?? plainAgent(net.createConnection, context), net.createConnection);
     return { Agent, globalAgent: new Agent({ keepAlive: true, scheduling: "lifo", timeout: 5000 }) };
   }
-  const Agent = plainAgent(net.createConnection, context);
+  const Agent = plainAgent(net.createConnection, context, net.unixSockets === true);
   return { Agent, globalAgent: new Agent({ keepAlive: true, scheduling: "lifo", timeout: 5000 }) };
 }
 
@@ -95,7 +95,8 @@ function unsupportedAgentOptions(secure: boolean): SetTests {
 }
 const UNSUPPORTED_HTTP = unsupportedAgentOptions(false), UNSUPPORTED_HTTPS = unsupportedAgentOptions(true);
 
-function plainAgent(connect: Connect, context: AsyncContext): HttpAgentClass {
+function plainAgent(connect: Connect, context: AsyncContext, unixSockets = false): HttpAgentClass {
+  const unsupportedHttp: SetTests = unixSockets ? { ...UNSUPPORTED_HTTP, socketPath: () => false } : UNSUPPORTED_HTTP;
   class Agent extends EventEmitter implements HttpAgent {
     declare options: Options;
     declare defaultPort: unknown;
@@ -115,7 +116,8 @@ function plainAgent(connect: Connect, context: AsyncContext): HttpAgentClass {
       super();
       const options = copyOptions(value);
       const secure = Reflect.get(new.target, SECURE) === true;
-      refuseSetOptions(options, secure ? UNSUPPORTED_HTTPS : UNSUPPORTED_HTTP, "http.Agent", secure ? "https.Agent" : "http.Agent");
+      refuseSetOptions(options, secure ? UNSUPPORTED_HTTPS : unsupportedHttp, "http.Agent", secure ? "https.Agent" : "http.Agent");
+      if (truthy(options["socketPath"]) && typeof options["socketPath"] !== "string") throw new TypeError("Invalid HTTP agent socketPath");
       this.options = options;
       this.defaultPort = or(options["defaultPort"], 80);
       this.protocol = or(options["protocol"], "http:");

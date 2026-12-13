@@ -50,7 +50,12 @@ vi.mock("./preview-session.js", async (importOriginal) => {
 const userspace = (previewOrigin: string) => createRuntimeVM({ mode: "userspace", workspaceId: "userspace", memoryMiB: 256, network: "local", previewOrigin });
 
 /** A session handle that grants nothing and closes with `close`. */
-const sessionHandle = (url: string, close: () => Promise<void>): PreviewSessionHandle => ({ url: new URL(url), setSiteAccess: () => Promise.resolve(), close });
+const sessionHandle = (url: string, close: () => Promise<void>): PreviewSessionHandle => ({
+  url: new URL(url),
+  fetch: () => Promise.resolve({ status: 200, statusText: "OK", headers: [], body: new Uint8Array() }),
+  setSiteAccess: () => Promise.resolve(),
+  close,
+});
 
 describe("Userspace previews", () => {
   beforeEach(() => {
@@ -131,6 +136,7 @@ describe("Userspace previews", () => {
     preview.open = options => {
       opened.push(options);
       const handle: PreviewSessionHandle = { url: new URL(`http://${"a".repeat(32)}.localhost:4273/`), close: () => Promise.resolve(),
+        fetch: () => Promise.resolve({ status: 200, statusText: "OK", headers: [], body: new Uint8Array() }),
         setSiteAccess: (access, request) => { granted.push({ access, signal: request?.signal }); return Promise.resolve(); } };
       return Promise.resolve(handle);
     };

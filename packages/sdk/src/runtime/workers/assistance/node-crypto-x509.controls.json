@@ -1,0 +1,196 @@
+{
+  "nodeVersion": "v24.11.1",
+  "ca": {
+    "pem": "-----BEGIN CERTIFICATE-----\nMIIDRjCCAi6gAwIBAgIEAQIDBDANBgkqhkiG9w0BAQsFADBDMQswCQYDVQQGEwJV\nUzEYMBYGA1UECgwPT3hWTSBUZXN0LCBJbmMuMRowGAYDVQQDDBFPeFZNIFRlc3Qg\nUm9vdCBDQTAeFw0yNjEyMTIxODAyMjVaFw0zNjEyMDkxODAyMjVaMEMxCzAJBgNV\nBAYTAlVTMRgwFgYDVQQKDA9PeFZNIFRlc3QsIEluYy4xGjAYBgNVBAMMEU94Vk0g\nVGVzdCBSb290IENBMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA2wOh\n7wux51Cj5UFM0+7tZ2a1GBqMjDjx2EWu0OgBs/E7MiXOjFH9rFozo0QnRHRux2Jy\nFU4hwkx7QnFSopdqGFHK+cXwqAdnwSooO1/z5EoyTeviXEWNcqzq23tcMnhPxM/X\ntntNalBvbpvmNGGl5/SgckH/9uDGwG87B6xmr0cRCTIzmzXmnwCxUu8VXmVs/Ixu\ncNWsZzzTqXO1bYuTQvYAw/SJeGP1XniuzwhL29SlFR5qCT8NC7CY15S8yvoEPOtb\nQhw3U0SNgnpqJlMZtVOub4ZSVNyJo/gK9MVt9apUproExCVUOBI92g3RXux3BXgF\nOh3oSYSpG8NUtePivQIDAQABo0IwQDAPBgNVHRMBAf8EBTADAQH/MA4GA1UdDwEB\n/wQEAwIBBjAdBgNVHQ4EFgQU5Ut1mpmAZBz2R6cImXpcYDMeRNQwDQYJKoZIhvcN\nAQELBQADggEBAET/8rQFczwB+YTRNo1kk+R4vgxXbo6VuSBYcefM1dOGQzvQYRIy\nw3sB6y+iwqCOZMJHj07MWoAnQksbXMuZN8O2CACVxfSiJ3MAVvTlRYNSjH+0ZPSc\nctjxfz7aXO6olvcBC7WptLeSW7tk+2M1hDBbPDsCKvge6OlGHOELywfpojW25cT5\nlgrp6/soupWPxp8xepfJY0KL9ndEEpW7iwDfOoq7x2/nQONn5NacMwJGWXX0tSK/\n1d+8iqKOsI4fiqD4GdKHmh+tHCQ0WslbrXQIR5QdNJNFrKQkSu/P39I/xO5c84lu\n0yCL5/HWwOekzTixqwx3ztNlBgWM8Ku+18I=\n-----END CERTIFICATE-----\n",
+    "keyPem": "-----BEGIN PRIVATE KEY-----\nMIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQDbA6HvC7HnUKPl\nQUzT7u1nZrUYGoyMOPHYRa7Q6AGz8TsyJc6MUf2sWjOjRCdEdG7HYnIVTiHCTHtC\ncVKil2oYUcr5xfCoB2fBKig7X/PkSjJN6+JcRY1yrOrbe1wyeE/Ez9e2e01qUG9u\nm+Y0YaXn9KByQf/24MbAbzsHrGavRxEJMjObNeafALFS7xVeZWz8jG5w1axnPNOp\nc7Vti5NC9gDD9Il4Y/VeeK7PCEvb1KUVHmoJPw0LsJjXlLzK+gQ861tCHDdTRI2C\nemomUxm1U65vhlJU3Imj+Ar0xW31qlSmugTEJVQ4Ej3aDdFe7HcFeAU6HehJhKkb\nw1S14+K9AgMBAAECggEAP+82CP3tf7y7M5QV9PJVLG+/otsxN0fyVbO13jc0NA7S\nPIfr3Wub9YHZfCpLmkCxDBRxgEWwNjO0ccd6G4u/BX1vFu4RHEQZJjsDxp1yqax9\nNeEL0erd6WGQJ+VBm1wi0S3pZ1RkW4pClVP+ZkExON7hLamVqsCgVJHD9i/+Q+Ec\n+wQ9UXFwP2vnGZ0aWPZRfO9qL3e9H3pulELUv6EHrzSi7litvvjTAOgWiqFa1yY5\niEcx/oK2n7VL+C3KbsHM1XhwzydzOUE6p6J4Q/+aNNAKH/gyaQnziCDmQxXsYylq\nMtwP24OEmaujGZlMNz2OGKfw7WloevysajuQps74QwKBgQD+tymYeosG2FstB8Fl\nxYxeF+kZlJkuxsaiwPQcgOYMy6bxzSAk5YtlokBFZ6QEHVd35CgmWQXxSG5nmW3A\nT1bcpx4xebOMpWEDfWCJ+rIjx6JZhH9k4+P2FWHKSOgfjtgtApiR0X2tjkBK4U8w\nci42kOqmyW6TYTq4Vf8Wwbt6GwKBgQDcHmE2AR/2cE2cCcThEp0JvO5UrmTMzLm8\n6WqONOn99LSLnaSx3gvwPIe9+5M6ZzJY3fZ7RvwfViZ9vGtXjBYTpoK9mi/pm5Id\n1D6/oMnbb2KtuLCZ4v/qO1gcxSb4LEEt8lbsbwHB9U5nIS1K5bie2x4eF7I+Vby8\n8TOpO0NkBwKBgQDXe/bJkyoYcWK49q2rPnOgipPd2zO4OduDhr89eeKlAojKWSGP\ndU33fkrnLGW6QWRk/fTldDytwfv80vThU32FkC/f5Th7jNFE1YWdVSPtVw9Gsevg\nW1bYMYCYVBNj10GU2nReMB8le4lyj6ehsYbdDL4muZQ9RG0b00zJYL4M7wKBgQCY\nJF9opmpjOchK2+2669SjUHUjDs8ZRz/yNRuzYxuArszD25hkYGe8Cvp/9A0VRxLj\nnbeqCaxmNHOyYLOI9Yik2GhxiMspGqBqAbPFW+tpwplgHdHi66WbTp1edV60FlKO\n4Xv3O9rpJxaj7aiSpilvk2BDyHko4LXtmoHsrMutrQKBgEJVmKfjOOjLNZ1OBXN+\n4tDhOAr/1Uw6ponWmpzXu5BYy97LhEWPrW79E1+e8XZ5Wu2G3iIC5ymEhNlJ/Avo\nWXBr4iGac5CybeDtn1L6SaNwAGNH5DZS64JYNBbbmvkras4E0in++dcOWb2vTtPw\nOXOtt99G/iGsDDhNVodVBNVW\n-----END PRIVATE KEY-----\n",
+    "fields": {
+      "subject": "C=US\nO=OxVM Test\\, Inc.\nCN=OxVM Test Root CA",
+      "issuer": "C=US\nO=OxVM Test\\, Inc.\nCN=OxVM Test Root CA",
+      "serialNumber": "01020304",
+      "validFrom": "Dec 12 18:02:25 2026 GMT",
+      "validTo": "Dec  9 18:02:25 2036 GMT",
+      "validFromDate": "2026-12-12T18:02:25.000Z",
+      "validToDate": "2036-12-09T18:02:25.000Z",
+      "fingerprint": "2A:B5:8C:AE:B5:B1:8C:87:FA:CC:C1:83:EC:46:F5:1A:6E:6B:E2:1D",
+      "fingerprint256": "33:42:D9:9F:45:F1:4B:9F:29:04:0D:1E:5B:56:43:D5:60:A4:19:C2:76:6F:F1:02:EB:40:51:0D:28:6E:79:5D",
+      "fingerprint512": "B9:81:48:5E:4A:F4:16:AD:B8:01:EC:62:F2:E1:CB:F4:EA:D8:E5:90:44:B4:15:BC:47:14:12:D7:AF:12:57:58:AA:1A:E0:53:36:94:C6:92:7D:F8:00:B4:D1:0C:7C:E1:70:EC:7D:9A:EC:E0:34:C5:B7:FF:EB:E9:76:14:7B:FF",
+      "ca": true,
+      "keyUsage": null,
+      "subjectAltName": null,
+      "infoAccess": null,
+      "signatureAlgorithm": "sha256WithRSAEncryption",
+      "signatureAlgorithmOid": "1.2.840.113549.1.1.11",
+      "toString": "-----BEGIN CERTIFICATE-----\nMIIDRjCCAi6gAwIBAgIEAQIDBDANBgkqhkiG9w0BAQsFADBDMQswCQYDVQQGEwJV\nUzEYMBYGA1UECgwPT3hWTSBUZXN0LCBJbmMuMRowGAYDVQQDDBFPeFZNIFRlc3Qg\nUm9vdCBDQTAeFw0yNjEyMTIxODAyMjVaFw0zNjEyMDkxODAyMjVaMEMxCzAJBgNV\nBAYTAlVTMRgwFgYDVQQKDA9PeFZNIFRlc3QsIEluYy4xGjAYBgNVBAMMEU94Vk0g\nVGVzdCBSb290IENBMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA2wOh\n7wux51Cj5UFM0+7tZ2a1GBqMjDjx2EWu0OgBs/E7MiXOjFH9rFozo0QnRHRux2Jy\nFU4hwkx7QnFSopdqGFHK+cXwqAdnwSooO1/z5EoyTeviXEWNcqzq23tcMnhPxM/X\ntntNalBvbpvmNGGl5/SgckH/9uDGwG87B6xmr0cRCTIzmzXmnwCxUu8VXmVs/Ixu\ncNWsZzzTqXO1bYuTQvYAw/SJeGP1XniuzwhL29SlFR5qCT8NC7CY15S8yvoEPOtb\nQhw3U0SNgnpqJlMZtVOub4ZSVNyJo/gK9MVt9apUproExCVUOBI92g3RXux3BXgF\nOh3oSYSpG8NUtePivQIDAQABo0IwQDAPBgNVHRMBAf8EBTADAQH/MA4GA1UdDwEB\n/wQEAwIBBjAdBgNVHQ4EFgQU5Ut1mpmAZBz2R6cImXpcYDMeRNQwDQYJKoZIhvcN\nAQELBQADggEBAET/8rQFczwB+YTRNo1kk+R4vgxXbo6VuSBYcefM1dOGQzvQYRIy\nw3sB6y+iwqCOZMJHj07MWoAnQksbXMuZN8O2CACVxfSiJ3MAVvTlRYNSjH+0ZPSc\nctjxfz7aXO6olvcBC7WptLeSW7tk+2M1hDBbPDsCKvge6OlGHOELywfpojW25cT5\nlgrp6/soupWPxp8xepfJY0KL9ndEEpW7iwDfOoq7x2/nQONn5NacMwJGWXX0tSK/\n1d+8iqKOsI4fiqD4GdKHmh+tHCQ0WslbrXQIR5QdNJNFrKQkSu/P39I/xO5c84lu\n0yCL5/HWwOekzTixqwx3ztNlBgWM8Ku+18I=\n-----END CERTIFICATE-----\n",
+      "legacy": {
+        "subject": {
+          "C": "US",
+          "O": "OxVM Test, Inc.",
+          "CN": "OxVM Test Root CA"
+        },
+        "issuer": {
+          "C": "US",
+          "O": "OxVM Test, Inc.",
+          "CN": "OxVM Test Root CA"
+        },
+        "subjectaltname": null,
+        "infoAccess": null,
+        "ca": true,
+        "bits": 2048,
+        "valid_from": "Dec 12 18:02:25 2026 GMT",
+        "valid_to": "Dec  9 18:02:25 2036 GMT",
+        "fingerprint": "2A:B5:8C:AE:B5:B1:8C:87:FA:CC:C1:83:EC:46:F5:1A:6E:6B:E2:1D",
+        "fingerprint256": "33:42:D9:9F:45:F1:4B:9F:29:04:0D:1E:5B:56:43:D5:60:A4:19:C2:76:6F:F1:02:EB:40:51:0D:28:6E:79:5D",
+        "fingerprint512": "B9:81:48:5E:4A:F4:16:AD:B8:01:EC:62:F2:E1:CB:F4:EA:D8:E5:90:44:B4:15:BC:47:14:12:D7:AF:12:57:58:AA:1A:E0:53:36:94:C6:92:7D:F8:00:B4:D1:0C:7C:E1:70:EC:7D:9A:EC:E0:34:C5:B7:FF:EB:E9:76:14:7B:FF",
+        "ext_key_usage": null,
+        "serialNumber": "01020304",
+        "asn1Curve": null,
+        "nistCurve": null,
+        "modulus": "DB03A1EF0BB1E750A3E5414CD3EEED6766B5181A8C8C38F1D845AED0E801B3F13B3225CE8C51FDAC5A33A3442744746EC76272154E21C24C7B427152A2976A1851CAF9C5F0A80767C12A283B5FF3E44A324DEBE25C458D72ACEADB7B5C32784FC4CFD7B67B4D6A506F6E9BE63461A5E7F4A07241FFF6E0C6C06F3B07AC66AF47110932339B35E69F00B152EF155E656CFC8C6E70D5AC673CD3A973B56D8B9342F600C3F4897863F55E78AECF084BDBD4A5151E6A093F0D0BB098D794BCCAFA043CEB5B421C3753448D827A6A265319B553AE6F865254DC89A3F80AF4C56DF5AA54A6BA04C4255438123DDA0DD15EEC770578053A1DE84984A91BC354B5E3E2BD",
+        "exponent": "0x10001"
+      }
+    }
+  },
+  "leaf": {
+    "pem": "-----BEGIN CERTIFICATE-----\nMIID7TCCAtWgAwIBAgIFfxEiM0QwDQYJKoZIhvcNAQELBQAwQzELMAkGA1UEBhMC\nVVMxGDAWBgNVBAoMD094Vk0gVGVzdCwgSW5jLjEaMBgGA1UEAwwRT3hWTSBUZXN0\nIFJvb3QgQ0EwHhcNMjYxMjEyMTgwMjI1WhcNMjcxMjEyMTgwMjI1WjCBmzELMAkG\nA1UEBhMCVVMxEzARBgNVBAgMCkNhbGlmb3JuaWExFjAUBgNVBAcMDVNhbiBGcmFu\nY2lzY28xEzARBgNVBAoMCk94Vk0sIEx0ZC4xEDAOBgNVBAsMB1J1bnRpbWUxGDAW\nBgNVBAMMD2FwaS5leGFtcGxlLmNvbTEeMBwGCSqGSIb3DQEJARYPb3BzQGV4YW1w\nbGUuY29tMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEHdVxICfjEHmBeK8MKr21\njOfv745mM7KjbQu6lPZzOR0i9fdY8O1Xf+t7inn3FR3i+i7XbgbLxnoh7FoQloas\n6qOCAVgwggFUMAwGA1UdEwEB/wQCMAAwDgYDVR0PAQH/BAQDAgWgMB0GA1UdJQQW\nMBQGCCsGAQUFBwMBBggrBgEFBQcDAjB0BgNVHREEbTBrgg9hcGkuZXhhbXBsZS5j\nb22CESouc3ViLmV4YW1wbGUuY29thwR/AAABhxAgAQ24AAAAAAAAAAAAAAABgRFh\nZG1pbkBleGFtcGxlLmNvbYYaaHR0cHM6Ly9leGFtcGxlLmNvbS9zcGlmZmUwXwYI\nKwYBBQUHAQEEUzBRMCMGCCsGAQUFBzABhhdodHRwOi8vb2NzcC5leGFtcGxlLmNv\nbTAqBggrBgEFBQcwAoYeaHR0cDovL2NhLmV4YW1wbGUuY29tL3Jvb3QuY3J0MB0G\nA1UdDgQWBBT2l9a0eG7zAWmbNvq7hiraKGBkHDAfBgNVHSMEGDAWgBTlS3WamYBk\nHPZHpwiZelxgMx5E1DANBgkqhkiG9w0BAQsFAAOCAQEAbrQZxdDZV+bUrEKMbD7l\nVGAC85jmAVBoIxeot8DeZqEP+coDlghYJX8LGWeAUv+vZRywtvW4IxibqmBCXWhR\nYBykAaXWRhz0+nZQHs729e14Adh63XpXVwzMpPDZhPw5fNIA44XutR9cgrIXzKDp\nQifMTfn4xRRwEwHD0OPGH7duvoBbdQTJ7ZrMj2KDoQcrDAboXR/vZ2G9fssZFMLN\nYBjYXypBhVE0e4H7ZfS57CZro8tIeyXDmOORSL0S42YIiPI3ZFvcmA4uRA812G/b\nK9fTAvMWVCBrAiNDCwoSr+TU8cETluIZhgD6xklaLD1uf+sdt6YHhs2oHEQFsiow\nNA==\n-----END CERTIFICATE-----\n",
+    "keyPem": "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgDK67PuMKAKoXgwJK\nQw/509jsFNgLcbufzC3FzFRHUgehRANCAAQd1XEgJ+MQeYF4rwwqvbWM5+/vjmYz\nsqNtC7qU9nM5HSL191jw7Vd/63uKefcVHeL6LtduBsvGeiHsWhCWhqzq\n-----END PRIVATE KEY-----\n",
+    "fields": {
+      "subject": "C=US\nST=California\nL=San Francisco\nO=OxVM\\, Ltd.\nOU=Runtime\nCN=api.example.com\nemailAddress=ops@example.com",
+      "issuer": "C=US\nO=OxVM Test\\, Inc.\nCN=OxVM Test Root CA",
+      "serialNumber": "7F11223344",
+      "validFrom": "Dec 12 18:02:25 2026 GMT",
+      "validTo": "Dec 12 18:02:25 2027 GMT",
+      "validFromDate": "2026-12-12T18:02:25.000Z",
+      "validToDate": "2027-12-12T18:02:25.000Z",
+      "fingerprint": "E0:DD:5A:F4:1C:A3:E2:F6:68:A1:CD:22:21:1E:74:0A:B0:D3:64:9A",
+      "fingerprint256": "36:C4:85:51:00:32:AE:B1:74:90:90:45:CE:BE:8B:20:4E:DE:B0:A1:5D:20:81:FC:C3:AF:EC:D5:D5:97:D8:27",
+      "fingerprint512": "9F:8E:07:79:68:E0:3A:0E:8A:E1:FD:AA:48:6E:AD:19:9A:80:A0:0D:C2:16:88:8F:C7:24:06:6F:61:37:03:12:10:9A:CE:8B:44:EC:DF:42:D5:47:A3:05:93:7E:D3:9A:27:6F:38:3A:20:56:D5:41:CC:4F:78:B2:CF:F4:2D:16",
+      "ca": false,
+      "keyUsage": [
+        "1.3.6.1.5.5.7.3.1",
+        "1.3.6.1.5.5.7.3.2"
+      ],
+      "subjectAltName": "DNS:api.example.com, DNS:*.sub.example.com, IP Address:127.0.0.1, IP Address:2001:DB8:0:0:0:0:0:1, email:admin@example.com, URI:https://example.com/spiffe",
+      "infoAccess": "OCSP - URI:http://ocsp.example.com\nCA Issuers - URI:http://ca.example.com/root.crt",
+      "signatureAlgorithm": "sha256WithRSAEncryption",
+      "signatureAlgorithmOid": "1.2.840.113549.1.1.11",
+      "toString": "-----BEGIN CERTIFICATE-----\nMIID7TCCAtWgAwIBAgIFfxEiM0QwDQYJKoZIhvcNAQELBQAwQzELMAkGA1UEBhMC\nVVMxGDAWBgNVBAoMD094Vk0gVGVzdCwgSW5jLjEaMBgGA1UEAwwRT3hWTSBUZXN0\nIFJvb3QgQ0EwHhcNMjYxMjEyMTgwMjI1WhcNMjcxMjEyMTgwMjI1WjCBmzELMAkG\nA1UEBhMCVVMxEzARBgNVBAgMCkNhbGlmb3JuaWExFjAUBgNVBAcMDVNhbiBGcmFu\nY2lzY28xEzARBgNVBAoMCk94Vk0sIEx0ZC4xEDAOBgNVBAsMB1J1bnRpbWUxGDAW\nBgNVBAMMD2FwaS5leGFtcGxlLmNvbTEeMBwGCSqGSIb3DQEJARYPb3BzQGV4YW1w\nbGUuY29tMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEHdVxICfjEHmBeK8MKr21\njOfv745mM7KjbQu6lPZzOR0i9fdY8O1Xf+t7inn3FR3i+i7XbgbLxnoh7FoQloas\n6qOCAVgwggFUMAwGA1UdEwEB/wQCMAAwDgYDVR0PAQH/BAQDAgWgMB0GA1UdJQQW\nMBQGCCsGAQUFBwMBBggrBgEFBQcDAjB0BgNVHREEbTBrgg9hcGkuZXhhbXBsZS5j\nb22CESouc3ViLmV4YW1wbGUuY29thwR/AAABhxAgAQ24AAAAAAAAAAAAAAABgRFh\nZG1pbkBleGFtcGxlLmNvbYYaaHR0cHM6Ly9leGFtcGxlLmNvbS9zcGlmZmUwXwYI\nKwYBBQUHAQEEUzBRMCMGCCsGAQUFBzABhhdodHRwOi8vb2NzcC5leGFtcGxlLmNv\nbTAqBggrBgEFBQcwAoYeaHR0cDovL2NhLmV4YW1wbGUuY29tL3Jvb3QuY3J0MB0G\nA1UdDgQWBBT2l9a0eG7zAWmbNvq7hiraKGBkHDAfBgNVHSMEGDAWgBTlS3WamYBk\nHPZHpwiZelxgMx5E1DANBgkqhkiG9w0BAQsFAAOCAQEAbrQZxdDZV+bUrEKMbD7l\nVGAC85jmAVBoIxeot8DeZqEP+coDlghYJX8LGWeAUv+vZRywtvW4IxibqmBCXWhR\nYBykAaXWRhz0+nZQHs729e14Adh63XpXVwzMpPDZhPw5fNIA44XutR9cgrIXzKDp\nQifMTfn4xRRwEwHD0OPGH7duvoBbdQTJ7ZrMj2KDoQcrDAboXR/vZ2G9fssZFMLN\nYBjYXypBhVE0e4H7ZfS57CZro8tIeyXDmOORSL0S42YIiPI3ZFvcmA4uRA812G/b\nK9fTAvMWVCBrAiNDCwoSr+TU8cETluIZhgD6xklaLD1uf+sdt6YHhs2oHEQFsiow\nNA==\n-----END CERTIFICATE-----\n",
+      "legacy": {
+        "subject": {
+          "C": "US",
+          "ST": "California",
+          "L": "San Francisco",
+          "O": "OxVM, Ltd.",
+          "OU": "Runtime",
+          "CN": "api.example.com",
+          "emailAddress": "ops@example.com"
+        },
+        "issuer": {
+          "C": "US",
+          "O": "OxVM Test, Inc.",
+          "CN": "OxVM Test Root CA"
+        },
+        "subjectaltname": "DNS:api.example.com, DNS:*.sub.example.com, IP Address:127.0.0.1, IP Address:2001:DB8:0:0:0:0:0:1, email:admin@example.com, URI:https://example.com/spiffe",
+        "infoAccess": {
+          "OCSP - URI": [
+            "http://ocsp.example.com"
+          ],
+          "CA Issuers - URI": [
+            "http://ca.example.com/root.crt"
+          ]
+        },
+        "ca": false,
+        "bits": 256,
+        "valid_from": "Dec 12 18:02:25 2026 GMT",
+        "valid_to": "Dec 12 18:02:25 2027 GMT",
+        "fingerprint": "E0:DD:5A:F4:1C:A3:E2:F6:68:A1:CD:22:21:1E:74:0A:B0:D3:64:9A",
+        "fingerprint256": "36:C4:85:51:00:32:AE:B1:74:90:90:45:CE:BE:8B:20:4E:DE:B0:A1:5D:20:81:FC:C3:AF:EC:D5:D5:97:D8:27",
+        "fingerprint512": "9F:8E:07:79:68:E0:3A:0E:8A:E1:FD:AA:48:6E:AD:19:9A:80:A0:0D:C2:16:88:8F:C7:24:06:6F:61:37:03:12:10:9A:CE:8B:44:EC:DF:42:D5:47:A3:05:93:7E:D3:9A:27:6F:38:3A:20:56:D5:41:CC:4F:78:B2:CF:F4:2D:16",
+        "ext_key_usage": [
+          "1.3.6.1.5.5.7.3.1",
+          "1.3.6.1.5.5.7.3.2"
+        ],
+        "serialNumber": "7F11223344",
+        "asn1Curve": "prime256v1",
+        "nistCurve": "P-256",
+        "modulus": null,
+        "exponent": null
+      }
+    },
+    "checks": {
+      "hostExact": "api.example.com",
+      "hostCase": "api.example.com",
+      "hostWildcard": "*.sub.example.com",
+      "hostWildcardDeep": null,
+      "hostWildcardDisabled": null,
+      "hostPartialDisabled": "*.sub.example.com",
+      "hostMultiLabel": "*.sub.example.com",
+      "hostMiss": null,
+      "hostSubjectIgnore": "api.example.com",
+      "emailSan": "admin@example.com",
+      "emailMiss": null,
+      "emailCn": null,
+      "ip4Hit": "127.0.0.1",
+      "ip4Miss": null,
+      "ip6Hit": "2001:db8::1",
+      "ip6Full": "2001:0db8:0000:0000:0000:0000:0000:0001",
+      "ip6Miss": null,
+      "issuedByCa": true,
+      "issuedBySelf": false,
+      "verifyByCa": true,
+      "verifyByLeaf": false,
+      "privateKeyMatch": true,
+      "privateKeyMismatch": false
+    }
+  },
+  "ed": {
+    "pem": "-----BEGIN CERTIFICATE-----\nMIIBMTCB5KADAgECAgEJMAUGAytlcDAYMRYwFAYDVQQDDA1lZDI1NTE5LmxvY2Fs\nMB4XDTI2MTIxMjE4MDIyNVoXDTI3MTIxMjE4MDIyNVowGDEWMBQGA1UEAwwNZWQy\nNTUxOS5sb2NhbDAqMAUGAytlcAMhAM1VjrlEK6UcyXdoIyT5x6C0bbePHsbgfNm9\nmIeyaHico1MwUTAJBgNVHRMEAjAAMAsGA1UdDwQEAwIHgDAYBgNVHREEETAPgg1l\nZDI1NTE5LmxvY2FsMB0GA1UdDgQWBBRH2LtrAeoBt/PFsz6TroGyqD8ZJTAFBgMr\nZXADQQA63obtKiiN9Nd3Hh+MaUOE99ImrjAajIWrh5LvHqjarZLnFrOjxcmmnisY\njILXqJ0eAAUNoZgz4tKXEtkdv8wJ\n-----END CERTIFICATE-----\n",
+    "keyPem": "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIHL93avhX1zON70j8dilKlETEU0NLDz2Ov/McwS9DX0a\n-----END PRIVATE KEY-----\n",
+    "fields": {
+      "subject": "CN=ed25519.local",
+      "issuer": "CN=ed25519.local",
+      "serialNumber": "09",
+      "validFrom": "Dec 12 18:02:25 2026 GMT",
+      "validTo": "Dec 12 18:02:25 2027 GMT",
+      "validFromDate": "2026-12-12T18:02:25.000Z",
+      "validToDate": "2027-12-12T18:02:25.000Z",
+      "fingerprint": "F2:5C:F6:50:80:70:0E:67:DB:C8:4F:32:CD:84:B1:5D:60:1E:19:02",
+      "fingerprint256": "2C:70:8E:25:3D:A3:41:9C:CA:CF:B4:B6:EE:1C:68:06:59:D8:FC:27:76:9B:98:6E:4F:7A:23:24:BB:FF:46:06",
+      "fingerprint512": "3B:B1:69:E7:07:C6:76:57:F0:06:CA:2A:CD:C6:A5:08:54:9C:42:35:26:26:2D:EF:36:48:54:1F:94:21:E9:54:41:C1:8C:93:E2:B5:85:89:FF:3B:6C:BA:81:67:7B:24:37:2E:D7:5A:8D:7C:22:BD:08:09:C1:FB:F5:D3:05:AF",
+      "ca": false,
+      "keyUsage": null,
+      "subjectAltName": "DNS:ed25519.local",
+      "infoAccess": null,
+      "signatureAlgorithm": "ED25519",
+      "signatureAlgorithmOid": "1.3.101.112",
+      "toString": "-----BEGIN CERTIFICATE-----\nMIIBMTCB5KADAgECAgEJMAUGAytlcDAYMRYwFAYDVQQDDA1lZDI1NTE5LmxvY2Fs\nMB4XDTI2MTIxMjE4MDIyNVoXDTI3MTIxMjE4MDIyNVowGDEWMBQGA1UEAwwNZWQy\nNTUxOS5sb2NhbDAqMAUGAytlcAMhAM1VjrlEK6UcyXdoIyT5x6C0bbePHsbgfNm9\nmIeyaHico1MwUTAJBgNVHRMEAjAAMAsGA1UdDwQEAwIHgDAYBgNVHREEETAPgg1l\nZDI1NTE5LmxvY2FsMB0GA1UdDgQWBBRH2LtrAeoBt/PFsz6TroGyqD8ZJTAFBgMr\nZXADQQA63obtKiiN9Nd3Hh+MaUOE99ImrjAajIWrh5LvHqjarZLnFrOjxcmmnisY\njILXqJ0eAAUNoZgz4tKXEtkdv8wJ\n-----END CERTIFICATE-----\n",
+      "legacy": {
+        "subject": {
+          "CN": "ed25519.local"
+        },
+        "issuer": {
+          "CN": "ed25519.local"
+        },
+        "subjectaltname": "DNS:ed25519.local",
+        "infoAccess": null,
+        "ca": false,
+        "valid_from": "Dec 12 18:02:25 2026 GMT",
+        "valid_to": "Dec 12 18:02:25 2027 GMT",
+        "fingerprint": "F2:5C:F6:50:80:70:0E:67:DB:C8:4F:32:CD:84:B1:5D:60:1E:19:02",
+        "fingerprint256": "2C:70:8E:25:3D:A3:41:9C:CA:CF:B4:B6:EE:1C:68:06:59:D8:FC:27:76:9B:98:6E:4F:7A:23:24:BB:FF:46:06",
+        "fingerprint512": "3B:B1:69:E7:07:C6:76:57:F0:06:CA:2A:CD:C6:A5:08:54:9C:42:35:26:26:2D:EF:36:48:54:1F:94:21:E9:54:41:C1:8C:93:E2:B5:85:89:FF:3B:6C:BA:81:67:7B:24:37:2E:D7:5A:8D:7C:22:BD:08:09:C1:FB:F5:D3:05:AF",
+        "ext_key_usage": null,
+        "serialNumber": "09",
+        "asn1Curve": null,
+        "nistCurve": null,
+        "modulus": null,
+        "exponent": null
+      }
+    },
+    "checks": {
+      "verifySelf": true,
+      "verifyWrong": false,
+      "privateKeyMatch": true,
+      "hostHit": "ed25519.local"
+    }
+  }
+}

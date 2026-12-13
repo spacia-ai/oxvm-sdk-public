@@ -11,7 +11,7 @@ export default defineConfig(
     files: ["**/*.ts", "**/*.tsx"],
     languageOptions: {
       parserOptions: {
-        project: ["./tsconfig.config.json", "./tsconfig.examples-node.json", "./tsconfig.browser-tests.json", "./packages/sdk/tsconfig.browser.json", "./packages/sdk/tsconfig.worker.json", "./packages/sdk/tsconfig.test.json", "./packages/sdk/tsconfig.worker-test.json", "./packages/sdk/tsconfig.node.json", "./packages/sdk/tsconfig.browser-tools.json", "./packages/sdk/tsconfig.preview-browser.json", "./packages/sdk/tsconfig.preview-worker.json", "./packages/sdk/tsconfig.preview-node.json", "./packages/sdk/tsconfig.preview-test.json", "./packages/sdk/tsconfig.runtime-host.json", "./packages/sdk/tsconfig.runtime-host-worker.json", "./packages/cli/tsconfig.json", "./packages/cli/tsconfig.test.json", "./examples/starter/tsconfig.json", "./examples/starter/tsconfig.node.json"],
+        project: ["./tsconfig.config.json", "./tsconfig.examples-node.json", "./tsconfig.browser-tests.json"],
         tsconfigRootDir: import.meta.dirname,
       },
     },
@@ -41,6 +41,13 @@ export default defineConfig(
       "@typescript-eslint/use-unknown-in-catch-callback-variable": "error",
     },
   },
+  { files: ["types/browser/**/*.d.ts"], languageOptions: { parserOptions: { project: ["./packages/sdk/tsconfig.browser.json"] } } },
+  { files: ["types/worker/**/*.d.ts"], languageOptions: { parserOptions: { project: ["./packages/sdk/tsconfig.worker.json"] } } },
+  { files: ["packages/cli/**/*.ts"], languageOptions: { parserOptions: { project: ["./packages/cli/tsconfig.json", "./packages/cli/tsconfig.test.json"] } } },
+  { files: ["examples/**/*.ts", "examples/**/*.tsx"], languageOptions: { parserOptions: { project: ["./tsconfig.examples-node.json", "./examples/starter/tsconfig.json", "./examples/starter/tsconfig.node.json"] } } },
+  { files: ["packages/sdk/**/*.ts", "packages/sdk/**/*.tsx"], languageOptions: { parserOptions: { project: ["./packages/sdk/tsconfig.browser.json", "./packages/sdk/tsconfig.test.json", "./packages/sdk/tsconfig.node.json", "./packages/sdk/tsconfig.browser-tools.json", "./packages/sdk/tsconfig.preview-browser.json", "./packages/sdk/tsconfig.preview-worker.json", "./packages/sdk/tsconfig.preview-node.json", "./packages/sdk/tsconfig.preview-test.json", "./packages/sdk/tsconfig.runtime-host.json", "./packages/sdk/tsconfig.runtime-host-worker.json", "./tsconfig.config.json"] } } },
+  { files: ["packages/sdk/src/runtime/workers/**/*.ts"], ignores: ["**/*.test.ts", "**/*.core-test.ts", "**/*.test-support.ts"], languageOptions: { parserOptions: { project: ["./packages/sdk/tsconfig.worker.json"] } } },
+  { files: ["packages/sdk/src/runtime/workers/**/*.test.ts", "packages/sdk/src/runtime/workers/**/*.core-test.ts", "packages/sdk/src/runtime/workers/**/*.test-support.ts"], languageOptions: { parserOptions: { project: ["./packages/sdk/tsconfig.worker-test.json"] } } },
   { files: ["eslint.config.ts", "packages/sdk/*.ts", "**/*.test.ts", "scripts/**/*.ts", "tests/browser/**/*.ts", "tests/integration/**/*.ts", "playwright.config.ts", "examples/*/*.ts"], languageOptions: { globals: globals.node } },
   { files: ["packages/sdk/src/*.ts", "packages/sdk/src/runtime/*.ts"], languageOptions: { globals: globals.browser } },
   { files: ["packages/sdk/src/runtime/workers/**/*.ts"], languageOptions: { globals: { ...globals.worker, ...globals.serviceworker } } },

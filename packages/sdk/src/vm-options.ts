@@ -48,7 +48,7 @@ interface ValidatedCommon {
 }
 export type ValidatedVMOptions = ValidatedCommon & (
   | { readonly mode: "system"; readonly shipped?: string | ShippedSnapshotRef<"system">; readonly image?: Extract<CreateVMOptions, { mode: "system" }>["image"]; readonly vcpus: 1 | 2 | 3 | 4; readonly resume: ManagedResume }
-  | ({ readonly mode: "userspace"; readonly shipped?: string | ShippedSnapshotRef<"userspace">; readonly image?: Extract<CreateVMOptions, { mode: "userspace" }>["image"]; readonly limits: { readonly maxProcesses: number }; readonly acceleration: "auto" | "off"; readonly interceptors?: false | readonly CommandInterceptorRecord[]; readonly processLimitExplicit: boolean; readonly resume: ManagedResume } & Pick<Extract<CreateVMOptions, { mode: "userspace" }>, "initialUser" | "rootPersistence">)
+  | ({ readonly mode: "userspace"; readonly shipped?: string | ShippedSnapshotRef<"userspace">; readonly image?: Extract<CreateVMOptions, { mode: "userspace" }>["image"]; readonly limits: { readonly maxProcesses: number }; readonly acceleration: "auto" | "off"; readonly interceptors?: false | readonly CommandInterceptorRecord[]; readonly processLimitExplicit: boolean; readonly resume: ManagedResume } & Pick<Extract<CreateVMOptions, { mode: "userspace" }>, "initialUser" | "rootPersistence" | "target" | "jitTier" | "cpus">)
 );
 
 /**
@@ -78,7 +78,7 @@ function decodeOptions(input: unknown): ValidatedVMOptions {
   const value = record(input, "VM options");
   const mode = value["mode"];
   if (mode !== "system" && mode !== "userspace") invalid("mode must be system or userspace");
-  exactKeys(value, ["mode"], ["workspaceId", "workspaceInUse", "memoryMiB", "runtime", "network", "preview", "signal", "onProgress", "image", "shippedSnapshot", "imagePreparation", ...(mode === "system" ? ["vcpus", "restorePoint"] : ["limits", "initialUser", "rootPersistence", "restorePoint", "commandInterceptors"])]);
+  exactKeys(value, ["mode"], ["workspaceId", "workspaceInUse", "memoryMiB", "runtime", "network", "preview", "signal", "onProgress", "image", "shippedSnapshot", "imagePreparation", ...(mode === "system" ? ["vcpus", "restorePoint"] : ["limits", "initialUser", "rootPersistence", "restorePoint", "commandInterceptors", "target", "jitTier", "cpus"])]);
   const workspace = value["workspaceId"];
   const signal = value["signal"];
   if (signal !== undefined && !(signal instanceof AbortSignal)) invalid("signal must be an AbortSignal");
@@ -118,7 +118,20 @@ function decodeOptions(input: unknown): ValidatedVMOptions {
   if (image !== undefined && !isImageRef(image, mode)) invalid("image must be a userspace reference returned by defineImage");
   const limits = value["limits"] === undefined ? {} : record(value["limits"], "limits");
   exactKeys(limits, [], ["maxProcesses"]);
-  const commands = decodeCommandInterceptorOption(value["commandInterceptors"]);
+  const target = value["target"], jitTier = value["jitTier"];
+  if (target !== undefined && target !== "android-arm64") invalid("Unknown Userspace target");
+  if (jitTier !== undefined && (target !== "android-arm64" || (jitTier !== "tier1" && jitTier !== "tier2"))) {
+    invalid("jitTier requires the Android ARM64 target and must be tier1 or tier2");
+  }
+  const resume = decodeManagedResume(value["restorePoint"] ?? "none");
+  const commandOption = value["commandInterceptors"];
+  if (target === "android-arm64") {
+    if (image === undefined) invalid("The Android ARM64 target requires an explicit image");
+    if (value["initialUser"] === "root" || (commandOption !== undefined && commandOption !== "off" && commandOption !== "auto")) {
+      throw new VMError("FEATURE_NOT_AVAILABLE", "Android ARM64 requires ordinary credentials and supports the auto and off command settings");
+    }
+  }
+  const commands = decodeCommandInterceptorOption(target === "android-arm64" ? commandOption ?? "off" : commandOption);
   const interceptors = commands.interceptors;
   if (interceptors !== undefined && interceptors !== false && runtime.hosting !== "self-hosted") invalid("Custom command interceptor workers require a self-hosted runtime");
   const initialUser = value["initialUser"], rootPersistence = value["rootPersistence"];
@@ -127,7 +140,10 @@ function decodeOptions(input: unknown): ValidatedVMOptions {
   if (initialUser !== undefined && initialUser !== "user" && initialUser !== "root") invalid("initialUser must be user or root");
   if (rootPersistence !== undefined && rootPersistence !== "ephemeral" && rootPersistence !== "persistent") invalid("rootPersistence must be ephemeral or persistent");
   if (rootPersistence === "persistent" && common.ephemeral !== false) invalid("Persistent root storage requires workspaceId");
-  return { ...common, mode, acceleration, ...(interceptors === undefined ? {} : { interceptors }), resume: decodeManagedResume(value["restorePoint"] ?? "none"), processLimitExplicit: limits["maxProcesses"] !== undefined, limits: { maxProcesses: integer(limits["maxProcesses"] ?? 32, "maxProcesses", 1, 64) }, ...(image === undefined ? {} : { image }),
+  const cpus = value["cpus"] === undefined ? undefined : integer(value["cpus"], "cpus", 1, 8);
+  return { ...common, mode, acceleration, ...(interceptors === undefined ? {} : { interceptors }), resume, processLimitExplicit: limits["maxProcesses"] !== undefined, limits: { maxProcesses: integer(limits["maxProcesses"] ?? 32, "maxProcesses", 1, 64) }, ...(image === undefined ? {} : { image }),
+    ...(target === undefined ? {} : { target }), ...(jitTier === undefined ? {} : { jitTier }),
+    ...(cpus === undefined ? {} : { cpus }),
     ...(shipped === undefined ? {} : {shipped}),
     ...(initialUser === undefined ? {} : { initialUser }), ...(rootPersistence === undefined ? {} : { rootPersistence }) };
 }

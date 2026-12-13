@@ -9,7 +9,7 @@ import type { UserspaceRootfsManifest } from "../runtime/userspace-rootfs.js";
 import { decodeManagedImageManifest, managedImageIdentityBytes, verifyManagedImageManifest } from "../runtime/managed-image.js";
 import type { ManagedImageManifest } from "../runtime/managed-image.js";
 import { verifyShippedManifest } from "../runtime/workers/snapshot-archive/shipped.js";
-import { USERSPACE_SNAPSHOT_SCHEMA } from "../runtime/workers/snapshot-manifest.js";
+import { isUserspaceManifest } from "../runtime/workers/snapshot-manifest.js";
 import { VMError } from "../runtime/errors.js";
 import { hash } from "./files.js";
 import type { ImageInspection } from "./contracts.js";
@@ -52,7 +52,7 @@ export async function readImageBundle(bundleDir: string, trust?: TrustedImageKey
   if (hash(manifestBytes) !== image.manifestSHA256) throw new VMError("PROTOCOL_ERROR", "manifest digest mismatch");
   const base = new URL(image.manifestUrl, "https://image.invalid"); const manifestValue = decodeBundleJSON(manifestBytes);
   const manifest = mode === "userspace" ? decodeUserspaceRootfsManifest(manifestValue, base) : decodeManagedImageManifest(manifestValue, base);
-  if (manifest.id !== lock["id"] || manifest.version !== lock["version"] || ("entries" in manifest ? manifest.schemaVersion !== 5 && manifest.schemaVersion !== 6 && manifest.schemaVersion !== 7 && manifest.schemaVersion !== 8 && manifest.schemaVersion !== 9 : manifest.schemaVersion !== 9)) throw new VMError("PROTOCOL_ERROR", "image lock disagrees with its whole-image manifest");
+  if (manifest.id !== lock["id"] || manifest.version !== lock["version"] || ("entries" in manifest ? manifest.schemaVersion < 5 : manifest.schemaVersion !== 9)) throw new VMError("PROTOCOL_ERROR", "image lock disagrees with its whole-image manifest");
   if (lock["sourceDateEpoch"] !== undefined && lock["sourceDateEpoch"] !== manifest.sourceDateEpoch) throw new VMError("PROTOCOL_ERROR", "locked build epoch differs from its signed manifest");
   if (trust !== undefined) {
     const anchor = { keyId: trust.keyId, publicKey: imagePublicKeyBytes(trust) };
@@ -125,7 +125,7 @@ export async function inspectImageFiles(bundleDir: string, options: { readonly t
         const url = new URL(`chunks/${object.sha256}.gz`, snapshot.manifest.url);
         const encoded = await readBundleFile(bundle, artifactRelativePath(base, url), object.bytes + 65536, options.signal);
         const decoded=verifyDecodedGzip(encoded, object);
-        if(signed.snapshot.schema===USERSPACE_SNAPSHOT_SCHEMA&&object.sha256===signed.snapshot.rootfs.manifest.sha256) {
+        if(isUserspaceManifest(signed.snapshot)&&object.sha256===signed.snapshot.rootfs.manifest.sha256) {
           const source=decodeUserspaceRootfsManifest(decodeBundleJSON(decoded),base);
           await verifyUserspaceRootfsManifest(source,{keyId:options.trust.keyId,publicKey:imagePublicKeyBytes(options.trust)});
           const root=signed.snapshot.rootfs;

@@ -62,6 +62,11 @@ export class UserspaceWorkspaceFiles implements WorkspaceFileBackend {
     } }, lifetime);
   }
 
+  markMounted(rootTreeSha256: string): void {
+    this.#mountedRoot = rootTreeSha256;
+    this.#mounting = undefined;
+  }
+
   restored(): void {
     this.#generation += 1;
     this.#mountedRoot = this.rootfs()?.rootTreeSha256;
@@ -86,7 +91,10 @@ export class UserspaceWorkspaceFiles implements WorkspaceFileBackend {
   async #mount(): Promise<void> {
     if (this.lifetime.aborted) throw new VMError("ABORTED", "Userspace VM has stopped");
     const rootfs = this.rootfs(); if (rootfs === undefined) throw filesUnavailable("no-root-filesystem");
-    if (this.#mountedRoot !== undefined && this.#mountedRoot !== rootfs.rootTreeSha256) throw new VMError("INVALID_ARGUMENT", "replace the VM before changing its mounted rootfs");
+    if (this.#mountedRoot !== undefined) {
+      if (this.#mountedRoot !== rootfs.rootTreeSha256) throw new VMError("INVALID_ARGUMENT", "replace the VM before changing its mounted rootfs");
+      return;
+    }
     if (this.#mounting !== undefined) return this.#mounting;
     const request = { operation: "stat", path: "/" } as const;
     const mounting = retryWorkspaceBusy(async () => {

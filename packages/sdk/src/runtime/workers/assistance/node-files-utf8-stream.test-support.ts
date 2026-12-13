@@ -53,10 +53,10 @@ export function createStreamFs(directory: string) {
   const ports = createStreamPorts(), { base, uncaught } = ports;
   const linux = createMemoryLinux("/work");
   linux.seed({ [directory]: null });
-  const files = createSyncFiles(operation => linux.call(operation), () => "/work", 10, inspectValue);
+  const files = createSyncFiles(operation => linux.call(operation), () => "/work", { copy: 10 }, inspectValue);
   // Linux answers in a later turn of the event loop, as the file service does: after the ticks the caller queued.
   const asynchronous = createAsyncFiles(operation => immediate().then(() => linux.call(operation)), () => "/work", createAsyncContext(), ports.scheduling.retain,
-    callback => { queueMicrotask(ports.guarded(callback)); }, { copyOpenMode: 10, inspect: inspectValue });
+    callback => { queueMicrotask(ports.guarded(callback)); }, { openModes: { copy: 10 }, inspect: inspectValue });
   const module = { ...files, ...asynchronous };
   const fs = { ...module, ...createNodeUtf8Stream({ ...ports.scheduling, fs: module }) };
   const show = (value: unknown): unknown => base.Buffer.isBuffer(value) ? { hex: value.toString("hex") } : value instanceof Error ? base.err(value) : value;

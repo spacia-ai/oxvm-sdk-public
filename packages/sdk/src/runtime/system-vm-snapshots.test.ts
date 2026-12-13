@@ -63,8 +63,7 @@ describe("system VM restore points", () => {
     await vm.snapshots.capture({ label: "Backup", kind: "automatic" });
 
     const saves = control().inputs.filter((input) => input["type"] === "snapshot");
-    expect(saves).toMatchObject([{ label: "Backup" }]);
-    expect(saves[0]).not.toHaveProperty("kind");
+    expect(saves).toMatchObject([{ label: "Backup", kind: "automatic" }]);
     await vm.dispose();
   });
 

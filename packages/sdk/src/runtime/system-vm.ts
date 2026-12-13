@@ -654,6 +654,7 @@ class BrowserRuntimeVM implements RuntimeVM {
       const closed = new AbortController(), ends = { closed: closed.signal, lifetime: this.#disposing.signal };
       return {
         url: session.url,
+        fetch: (path, request) => session.fetch(path, request),
         setSiteAccess: (access, request) => session.setSiteAccess(access, request),
         watchBlockedSites: (listener, request) => watchHandleBlockedSites(session.url.origin, ends, listener, request),
         close: () => { closed.abort(); if (this.#previews.get(port) === opening) this.#previews.delete(port); return session.close(); },

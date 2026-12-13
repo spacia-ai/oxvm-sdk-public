@@ -49,6 +49,10 @@ export const streamSocket = {
   socket: (family: LinuxSocketAddress["family"]): LinuxOperation<FileDescriptor> => operation(41, new Writer().u32(family === "unix" ? 1 : family === "ipv4" ? 2 : 10), result => descriptor(value(result))),
   /** OXJR 42: connect(fd, address). */
   connect: (fd: number, address: LinuxSocketAddress): LinuxOperation<void> => operation(42, new Writer().u64(fd).blob(encodeAddress(address)), noValue),
+  bind: (fd: number, address: LinuxSocketAddress): LinuxOperation<void> => operation(49, new Writer().u64(fd).blob(encodeAddress(address)), noValue),
+  listen: (fd: number, backlog: number): LinuxOperation<void> => operation(50, new Writer().u64(fd).u32(backlog), noValue),
+  accept: (fd: number): LinuxOperation<FileDescriptor> => operation(43, new Writer().u64(fd), result => descriptor(value(result))),
+  address: socketName,
   /** OXJR 48: shutdown(fd, how). */
   shutdown: (fd: number, direction: "read" | "write" | "both"): LinuxOperation<void> => operation(48, new Writer().u64(fd).u8(direction === "read" ? 0 : direction === "write" ? 1 : 2), noValue),
 } as const;
@@ -66,10 +70,10 @@ export function sockets(client: LinuxClient, files: LinuxFiles): LinuxSockets {
   return {
     socket: family => client.call(streamSocket.socket(family)),
     connect: (fd, address, options) => client.call(streamSocket.connect(fd, address), options?.signal),
-    bind: (fd, address) => client.call(operation(49, new Writer().u64(fd).blob(encodeAddress(address)), noValue)),
-    listen: (fd, backlog = 128) => client.call(operation(50, new Writer().u64(fd).u32(backlog), noValue)),
-    accept: (fd, options) => client.call(operation(43, new Writer().u64(fd), result => descriptor(value(result))), options?.signal),
-    address: (fd, peer = false) => client.call(socketName(fd, peer)),
+    bind: (fd, address) => client.call(streamSocket.bind(fd, address)),
+    listen: (fd, backlog = 128) => client.call(streamSocket.listen(fd, backlog)),
+    accept: (fd, options) => client.call(streamSocket.accept(fd), options?.signal),
+    address: (fd, peer = false) => client.call(streamSocket.address(fd, peer)),
     shutdown: (fd, direction) => client.call(streamSocket.shutdown(fd, direction)),
     read: files.read.bind(files), write: files.write.bind(files), close: files.close.bind(files),
   };

@@ -4,7 +4,7 @@ import { descriptor, LinuxError, operation, protocol, Reader, Writer, type JSPro
 import { files } from "../../js-process/file-operations.js";
 import type { LinuxClient } from "../../js-process/transport.js";
 import { encodeNativeEvalSource, type NativeThreadIdentity } from "../../userspace-command-abi.js";
-import { decodeForkExecArgv } from "../../protocol/assistance-fork.js";
+import { decodeWorkerExecArgv } from "../../protocol/assistance-fork.js";
 import type { AsyncContext } from "../assistance/async-context.js";
 import { nodeEnvironment } from "../assistance/node-children.js";
 import { createNodePath } from "../assistance/node-path.js";
@@ -18,7 +18,7 @@ import { createPlatformPortReferences } from "./platform-port-references.js";
 import { NATIVE_TASK_CONTROL_VERSION, type NativeThreadMetadata } from "./thread-metadata.js";
 
 const PlatformChannel = globalThis.MessageChannel, PlatformPort = globalThis.MessagePort;
-interface Services { readonly client: LinuxClient; readonly bridge: NativeBridge; readonly identity: JSProcessIdentity; readonly control: MessagePort; readonly thread: NativeThreadIdentity | null; readonly metadata: NativeThreadMetadata | null; readonly autoSelectFamily?: SharedArrayBuffer }
+interface Services { readonly client: LinuxClient; readonly bridge: NativeBridge | null; readonly identity: JSProcessIdentity; readonly control: MessagePort; readonly thread: NativeThreadIdentity | null; readonly metadata: NativeThreadMetadata | null; readonly autoSelectFamily?: SharedArrayBuffer }
 interface Task {
   readonly id: bigint; readonly tid: number; readonly emitter: EventEmitter; readonly port: InstanceType<ReturnType<typeof createNodePorts>["MessagePort"]>;
   readonly stdout: Readable; readonly stderr: Readable; readonly stdin: Writable | null;
@@ -128,19 +128,32 @@ export class NativeWorkers implements WorkerThreadRuntime {
     const source = evaluated ? new Writer().blob(encodeNativeEvalSource(filename)) : new Writer().path(this.#entry(filename));
     const argv = field("argv") ?? [];
     if (!Array.isArray(argv) || argv.length > 4096) throw new TypeError("Invalid Worker argv");
-    const args = argv.map((value: unknown) => String(value)), execArgv = decodeForkExecArgv(field("execArgv") ?? this.process.execArgv);
+    const args = argv.map((value: unknown) => String(value)), execArgv = decodeWorkerExecArgv(field("execArgv") ?? this.process.execArgv);
     const env = nodeEnvironment(field("env"), this.process.env);
     const cloned = this.#ports.clone({ workerData: field("workerData"), environmentData: this.#environment }, field("transferList"));
+    const bridge = this.services.bridge;
     const prepared = this.#prepare(evaluated, () => this.services.client.sync(operation(evaluated ? 65546 : 65540, source.strings(args).strings(Object.entries(env).map(([key, value]) => `${key}=${value}`)), result => {
+      if (bridge === null) {
+        if (result.value <= 0n || result.bytes.length !== 28) protocol("Invalid prepared proxy worker channels");
+        const reader = new Reader(result.bytes), tid = integer(reader.u32(), "proxy worker TID", 1, 0x7fff_ffff), stdio = [reader.u32(), reader.u32(), reader.u32(), reader.u32(), reader.u32(), reader.u32()]; reader.end();
+        if (new Set(stdio).size !== 6 || stdio.some(fd => fd < 3 || fd > 0x7fff_ffff)) protocol("Invalid private proxy worker descriptors");
+        return { kind: "proxy" as const, id: result.value, tid, stdin: descriptor(stdio[1]), stdout: descriptor(stdio[2]), stderr: descriptor(stdio[4]) };
+      }
       if (result.value <= 0n || result.bytes.length !== 40) protocol("Invalid prepared worker channels");
       const reader = new Reader(result.bytes), control = [reader.u32(), reader.u32(), reader.u32(), reader.u32()], stdio = [reader.u32(), reader.u32(), reader.u32(), reader.u32(), reader.u32(), reader.u32()]; reader.end();
       if (new Set([...control, ...stdio]).size !== 10 || [...control, ...stdio].some(fd => fd < 3 || fd > 0x7fff_ffff)) protocol("Invalid private worker descriptors");
-      return { id: result.value, control, stdin: descriptor(stdio[1]), stdout: descriptor(stdio[2]), stderr: descriptor(stdio[4]) };
+      return { kind: "bridge" as const, id: result.value, control, stdin: descriptor(stdio[1]), stdout: descriptor(stdio[2]), stderr: descriptor(stdio[4]) };
     })));
     const channel = new PlatformChannel(), port = this.#ports.wrap(channel.port1);
     try {
-      const tid = this.services.bridge.createEnvironment(prepared.control);
-      this.services.client.sync(operation(65541, new Writer().u64(prepared.id).u32(tid), result => { if (result.value !== BigInt(tid) || result.bytes.length !== 0) protocol("Native worker TID mismatch"); }));
+      let tid: number;
+      if (prepared.kind === "proxy") {
+        tid = prepared.tid;
+      } else {
+        if (bridge === null) protocol("Native bridge is absent");
+        tid = bridge.createEnvironment(prepared.control);
+        this.services.client.sync(operation(65541, new Writer().u64(prepared.id).u32(tid), result => { if (result.value !== BigInt(tid) || result.bytes.length !== 0) protocol("Native worker TID mismatch"); }));
+      }
       const output = createInputStream(this.context), errors = createInputStream(this.context);
       const pump = async (fd: number, input: ReturnType<typeof createInputStream>) => { for (;;) { const bytes = await this.services.client.call(files.read(fd, 65536)); await input.receive(bytes.length === 0 ? null : bytes); if (bytes.length === 0) return; } };
       const stdin = field("stdin") === true ? createOutputStream(async bytes => {

@@ -1,7 +1,7 @@
 import { VMError } from "../errors.js";
-import { mergeUserspaceWorkspaceDelta, mergeUserspaceWorkspaceSnapshot } from "../userspace-rootfs.js";
+import { validateUserspaceWorkspaceReplay } from "../userspace-rootfs.js";
 import { IN_SYNC_WORKSPACE, workspaceStart, type UserspaceWorkspaceStart, type PreservedWorkspaceReason } from "../protocol/workspace-start.js";
-import { buildWorkspaceDelta, decodeDelta, decodeSnapshot, encodeDelta, type SnapshotEntry } from "./workspace-delta.js";
+import { buildWorkspaceDelta, decodeDelta, encodeDelta, type SnapshotEntry } from "./workspace-delta.js";
 import { rebaseWorkspaceDelta, type WorkspaceImage } from "./workspace-rebase.js";
 import type { WorkspaceStore } from "./workspace-store.js";
 
@@ -65,13 +65,10 @@ async function setAside(store: WorkspaceStore, image: BootingUserspaceImage, rea
   return workspaceStart(false, [], preserved === undefined ? undefined : { id: preserved, reason });
 }
 
-/** Whether the runtime's replay of the saved records onto `metadata` would succeed. */
+/** Whether the runtime's replay of the saved records onto `metadata` would succeed without re-encoding payloads. */
 function replays(metadata: Uint8Array, snapshot: Uint8Array<ArrayBuffer> | undefined, delta: Uint8Array<ArrayBuffer> | undefined): boolean {
   try {
-    if (snapshot !== undefined) decodeSnapshot(snapshot);
-    if (delta !== undefined) decodeDelta(delta);
-    const replayed = snapshot === undefined ? metadata : mergeUserspaceWorkspaceSnapshot(metadata, snapshot);
-    if (delta !== undefined) mergeUserspaceWorkspaceDelta(replayed, delta);
+    validateUserspaceWorkspaceReplay(metadata, snapshot, delta);
     return true;
   } catch (error) {
     if (isRecordFailure(error)) return false;

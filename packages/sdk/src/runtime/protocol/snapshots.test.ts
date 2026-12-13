@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { VMError } from "../errors.js";
-import { decodeStorageIncoming, PROTOCOL_VERSION, storageResponseDecoders } from "../protocol.js";
+import { decodeControlIncoming, decodeStorageIncoming, PROTOCOL_VERSION, storageResponseDecoders } from "../protocol.js";
 
 const SNAPSHOT = { id: "123e4567-e89b-42d3-a456-426614174001", createdAt: "2026-10-02T10:00:00.000Z" };
 
@@ -21,6 +21,17 @@ function request(type: string, fields: Record<string, unknown> = {}): Record<str
 }
 
 describe("restore point catalogue protocol", () => {
+  it("preserves the kind of labeled automatic captures and both older request forms", () => {
+    for (const fields of [{}, { label: "Legacy named" }, { label: "Suspend", kind: "automatic" }]) {
+      const row = request("snapshot", fields);
+      expect(decodeControlIncoming(row)).toEqual(row);
+    }
+    for (const fields of [{ kind: "automatic" }, { kind: "automatic", label: "" }, { kind: "imported", label: "Invalid" }]) {
+      expect(() => decodeControlIncoming(request("snapshot", fields))).toThrow(VMError);
+    }
+    expect(() => decodeControlIncoming({ ...request("snapshot", { label: "Suspend", kind: "automatic" }), version: PROTOCOL_VERSION - 1 })).toThrow(VMError);
+  });
+
   it("decodes each catalogue request exactly", () => {
     expect(decodeStorageIncoming(request("snapshot-list"))).toEqual(request("snapshot-list"));
     expect(decodeStorageIncoming(request("snapshot-usage"))).toEqual(request("snapshot-usage"));

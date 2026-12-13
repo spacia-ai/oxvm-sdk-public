@@ -8,7 +8,7 @@
 
 import { postCounted } from "../host-attention.js";
 import { decodeJitModuleExit, JIT_CONTEXT_LENGTH } from "../core-abi.js";
-import { JIT_DISPATCH_TABLE_ENTRIES, MAX_LINKED_JIT_MEMBERS } from "../jit-cache.js";
+import { JIT_DISPATCH_TABLE_INITIAL_ENTRIES, MAX_LINKED_JIT_MEMBERS } from "../jit-cache.js";
 import {
   JIT_TRANSLATOR_PROTOCOL_VERSION,
   type JitTranslatorAttach,
@@ -17,6 +17,7 @@ import {
   type JitTranslatorResponse,
   decodeJitTranslatorAttach,
 } from "./control/jit-translator-protocol.js";
+import { warmArm64ModuleEntries } from "./arm64-wasm-warm.js";
 import { initializeFurtherSharedInstance } from "./userspace-shared-engine.js";
 
 /** How long one engine call waits for a region; the loop never returns to the event loop. */
@@ -85,6 +86,28 @@ function translate(attach: JitTranslatorAttach, engine: TranslatorEngine, post: 
     // A compile needs bytes the engine cannot change, and shared memory is not accepted.
     const bytes = linkedLength === 0 ? own : copyOut(attach.memory, engine.linkedPointer(), linkedLength);
     if (linkedLength === 0 && members.length > 1) throw new Error("the engine finished unlinked members together");
+    if (bytes === undefined) {
+      if (engine.publish() !== 0) throw new Error("the engine refused to publish its translations");
+      for (const id of failed) {
+        post({
+          version: JIT_TRANSLATOR_PROTOCOL_VERSION, type: "untranslated", id, artifact: null,
+          errorName: "EmissionError", reason: "the engine emitted no module",
+        });
+      }
+      continue;
+    }
+    const started = performance.now();
+    let compiled: { readonly module: WebAssembly.Module; readonly compileMilliseconds: number } | undefined;
+    let compileError: unknown;
+    try {
+      const module = new WebAssembly.Module(bytes);
+      if (attach.warmEntries) warmModuleEntries(module, members.length);
+      compiled = { module, compileMilliseconds: performance.now() - started };
+    } catch (error) {
+      compileError = error;
+    }
+    // Publish engine results only after compilation and warm-up complete so the guest thread's
+    // `has_ready_results()` check does not exit the interpreter while this worker is still compiling.
     if (engine.publish() !== 0) throw new Error("the engine refused to publish its translations");
     for (const id of failed) {
       post({
@@ -92,23 +115,21 @@ function translate(attach: JitTranslatorAttach, engine: TranslatorEngine, post: 
         errorName: "EmissionError", reason: "the engine emitted no module",
       });
     }
-    if (bytes === undefined) continue;
-    const started = performance.now();
-    try {
-      const module = new WebAssembly.Module(bytes);
-      if (attach.warmEntries) warmModuleEntries(module, members.length);
+    if (compiled !== undefined) {
       post({
-        version: JIT_TRANSLATOR_PROTOCOL_VERSION, type: "translated", members, module,
+        version: JIT_TRANSLATOR_PROTOCOL_VERSION, type: "translated", members,
+        module: compiled.module,
         linkedBytes: linkedLength === 0 ? null : linkedLength,
-        compileMilliseconds: performance.now() - started,
+        compileMilliseconds: compiled.compileMilliseconds,
       });
-    } catch (error) {
+    } else {
       // The browser refused the module: every member of it is reported.
+      const errorName = compileError instanceof Error ? compileError.name.slice(0, 64) : "non-Error";
+      const reason = compileError instanceof Error ? compileError.message : "non-Error JIT translator failure";
       for (const member of members) {
         post({
           version: JIT_TRANSLATOR_PROTOCOL_VERSION, type: "untranslated", id: member.id, artifact: member.artifact,
-          errorName: error instanceof Error ? error.name.slice(0, 64) : "non-Error",
-          reason: error instanceof Error ? error.message : "non-Error JIT translator failure",
+          errorName, reason,
         });
       }
     }
@@ -170,16 +191,21 @@ let scratch: WebAssembly.ModuleImports | undefined;
  * the guest enters them. A module that cannot be warmed is still handed over. */
 function warmModuleEntries(module: WebAssembly.Module, members: number): void {
   try {
+    const moduleImports = WebAssembly.Module.imports(module);
+    if (moduleImports.some(entry => entry.module === "env")) {
+      warmArm64ModuleEntries(module, moduleImports);
+      return;
+    }
     if (scratch === undefined) {
       const pages = Math.ceil(JIT_CONTEXT_LENGTH / 65_536);
-      const table = new WebAssembly.Table({ element: "anyfunc", initial: JIT_DISPATCH_TABLE_ENTRIES });
+      const table = new WebAssembly.Table({ element: "anyfunc", initial: JIT_DISPATCH_TABLE_INITIAL_ENTRIES });
       scratch = {
         memory: new WebAssembly.Memory({ initial: pages, maximum: 65_536, shared: true }),
         dispatch_table: table,
         record_dispatch_table: table,
       };
     }
-    const functions = WebAssembly.Module.imports(module).filter(entry => entry.kind === "function");
+    const functions = moduleImports.filter(entry => entry.kind === "function");
     const imports = Object.fromEntries(functions.map(entry => [entry.name, warmupImport]));
     const instance = new WebAssembly.Instance(module, { oxidevm: { ...imports, ...scratch } });
     const table = instance.exports["member_table"];

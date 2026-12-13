@@ -199,6 +199,28 @@ it("keeps the guest reserve when a packed demand cache write fails", async () =>
   } finally { reserve.close(); }
 });
 
+it("serves a verified pack read when the optional cache write makes no progress", async () => {
+  const image = await evidenceImage(undefined, { packed: true });
+  const [packUrl] = image.packUrls;
+  const digest = packUrl?.split("/").at(-1);
+  if (digest === undefined) throw new Error("missing packed fixture");
+  const root = new MemoryDirectory(), rootfs = store(root);
+  await rootfs.prepare(ROOTFS_CHECKPOINT_URL, image.trusted);
+  const file = root.directory("userspace-rootfs", true).directory("packs", true).file(digest, true);
+  const open = file.createSyncAccessHandle.bind(file);
+  const write = vi.fn(() => 0);
+  vi.spyOn(file, "createSyncAccessHandle").mockImplementation(async () => {
+    const handle = await open();
+    handle.write = write;
+    return handle;
+  });
+
+  expect(await rootfs.read("/bin/app")).toEqual({ sha256: image.blob, bytes: image.content });
+  expect(write).toHaveBeenCalledOnce();
+  expect(image.requests.filter(url => url === packUrl)).toEqual([packUrl]);
+  expect((await file.getFile()).size).toBe(0);
+});
+
 it("checks handed manifest bytes against their pin and the trusted key as it checks fetched ones", async () => {
   const image = await evidenceImage(), other = await crypto.subtle.generateKey("Ed25519", true, ["sign", "verify"]);
   const untrusted = { keyId: "test", publicKey: new Uint8Array(await crypto.subtle.exportKey("raw", other.publicKey)) };

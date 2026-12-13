@@ -21,9 +21,11 @@ export class InitialStart {
     if(this.#state.kind!=="pending"||!sameShippedIdentity(this.#state.source,source))throw new VMError("INVALID_ARGUMENT","Initial publication does not match the pending source");
   }
   static async open(root:FileSystemDirectoryHandle,backend:WorkspaceStoreBackend):Promise<InitialStart> {
-    const disk=await directory(root,"managed-disks");
+    const [disk,files]=await Promise.all([
+      directory(root,"managed-disks"),
+      new WorkspaceSelections(backend).initialStartEvidence(),
+    ]);
     const head=disk===undefined?undefined:await readDiskHead(disk);
-    const files=await new WorkspaceSelections(backend).initialStartEvidence();
     const completed=head?.initialStart??files.initialStart;
     if(completed!==undefined) {
       // The durable head owns completion; an obsolete intent no longer admits a source.

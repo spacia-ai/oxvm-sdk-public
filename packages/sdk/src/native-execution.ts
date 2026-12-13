@@ -20,7 +20,7 @@ export interface NativeExecutionOpen {
 /** The runtime publishes no native-node-api.json (HTTP 404), so it offers no native execution. */
 export interface NativeExecutionAbsent {
   readonly status: "absent";
-  readonly reason: "descriptor-absent";
+  readonly reason: "descriptor-absent" | "target-unsupported";
 }
 
 export type NativeExecutionResult = NativeExecutionOpen | NativeExecutionAbsent;
@@ -55,25 +55,34 @@ export function nativeExecutionURL(input: unknown, runtimeOrigin: string): URL {
  * Opens the runtime's native execution. A 404 descriptor means the runtime offers none (`absent`). Every
  * other failure is a typed error with a stable `detail.reason`, and never a raw DOM or parser exception.
  */
-export async function openNativeExecution(baseUrl: string, signal?: AbortSignal): Promise<NativeExecutionResult> {
+export async function openNativeExecution(baseUrl: string, signal?: AbortSignal, target?: "android-arm64"): Promise<NativeExecutionResult> {
   if (!globalThis.crossOriginIsolated || typeof SharedArrayBuffer !== "function") throw descriptorFailure("FEATURE_NOT_AVAILABLE", "cross-origin-isolation", "Native JavaScript acceleration requires cross-origin isolation");
   const timeout = AbortSignal.timeout(DESCRIPTOR_TIMEOUT_MS);
   const request = { signal, timeout, requestSignal: signal === undefined ? timeout : AbortSignal.any([signal, timeout]) };
   const text = await readDescriptor(descriptorURL(baseUrl), request);
   if (text === undefined) return { status: "absent", reason: "descriptor-absent" };
   const input = parseDescriptor(text);
-  const connection = await openExecutionFrame(nativeExecutionURL(input, location.origin), (port, nonce) => ({ version: 1, type: "native-bootstrap", nonce, port }), decodeNativeReady, signal);
+  const url = nativeExecutionURL(input, location.origin);
+  // An older frame can still answer the original bootstrap message and decline the new target.
+  if (target !== undefined) url.searchParams.set("target", target);
+  const connection = await openExecutionFrame(url, (port, nonce) => ({ version: 1, type: "native-bootstrap", nonce, port }), (reply, nonce) => decodeNativeReady(reply, nonce, target), signal);
+  if (target !== undefined && connection.receipt.target !== target) {
+    connection.dispose();
+    return { status: "absent", reason: "target-unsupported" };
+  }
   return { status: "open", port: connection.port, operationSet: connection.receipt.operationSet, dispose: () => connection.dispose() };
 }
 
 /** The execution origin's bootstrap answer. An origin older than ADR 0026 2.8 names no operation
  * set and serves set 0. */
-export function decodeNativeReady(input: unknown, nonce: string): { readonly operationSet: number } {
+export function decodeNativeReady(input: unknown, nonce: string, target?: "android-arm64"): { readonly operationSet: number; readonly target?: "android-arm64" } {
   const message = record(input, "native execution bootstrap");
   if (message["type"] === "failure") { exactKeys(message, ["version", "type", "nonce", "error"]); if (message["version"] !== 1 || message["nonce"] !== nonce) throw bindingMismatch(); throw deserializeError(decodeSerializedError(message["error"])); }
-  exactKeys(message, ["version", "type", "nonce"], ["operationSet"]);
+  exactKeys(message, ["version", "type", "nonce"], target === undefined ? ["operationSet"] : ["operationSet", "target"]);
   if (message["version"] !== 1 || message["type"] !== "native-ready" || message["nonce"] !== nonce) throw bindingMismatch();
-  return { operationSet: message["operationSet"] === undefined ? 0 : integer(message["operationSet"], "native operation set", 0, 0xffff) };
+  if (message["target"] !== undefined && message["target"] !== target) throw bindingMismatch();
+  return { operationSet: message["operationSet"] === undefined ? 0 : integer(message["operationSet"], "native operation set", 0, 0xffff),
+    ...(target !== undefined && message["target"] === target ? { target } : {}) };
 }
 
 interface DescriptorRequest {

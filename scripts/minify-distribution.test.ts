@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { test } from "node:test";
-import { minifyDistribution, minifyGuestPrograms } from "./minify-distribution.ts";
+import { bundleWorkerEntrypoints, minifyDistribution, minifyGuestPrograms } from "./minify-distribution.ts";
 import { minifyJavaScript } from "./production-javascript.ts";
 
 void test("the packed implementation is minified without changing exports, names, licenses or declarations", async () => {
@@ -56,5 +56,23 @@ void test("fixed guest programs are minified after assembly and still execute in
     const module: unknown = await import(pathToFileURL(path).href + "?minified");
     assert(typeof module === "object" && module !== null && "brotliGuestSource" in module && typeof module.brotliGuestSource === "string");
     assert.equal(execFileSync(process.execPath, ["-e", module.brotliGuestSource], { encoding: "utf8" }), "42\n");
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+void test("standalone browser workers are bundled with rewritten relative import.meta.url paths", async () => {
+  const root = await mkdtemp(join(tmpdir(), "oxidevm-worker-bundle-"));
+  try {
+    await writeFile(join(root, "package.json"), '{"type":"module"}');
+    const workers = join(root, "runtime/workers");
+    const sub = join(workers, "control");
+    await mkdir(sub, { recursive: true });
+    await writeFile(join(sub, "helper.js"), 'export function subWorkerUrl() { return new URL("../child.worker.js", import.meta.url).href; }\n');
+    await writeFile(join(workers, "parent.worker.js"), 'import { subWorkerUrl } from "./control/helper.js";\nself.postMessage(subWorkerUrl());\n');
+    await writeFile(join(workers, "child.worker.js"), 'self.postMessage("child");\n');
+    assert.equal(await bundleWorkerEntrypoints(root), 2);
+    const bundled = await readFile(join(workers, "parent.worker.js"), "utf8");
+    assert(!bundled.includes("./control/helper.js"));
+    assert(bundled.includes("./child.worker.js"));
+    assert(!bundled.includes("../child.worker.js"));
   } finally { await rm(root, { recursive: true, force: true }); }
 });

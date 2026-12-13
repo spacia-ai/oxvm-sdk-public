@@ -132,3 +132,52 @@ it("rejects ambiguous or truncated responses and preserves response backpressure
     expect(Buffer.concat(chunks).toString()).toBe("abcdef"); expect(completed).toBe(1);
   } finally { parser.close(); }
 });
+
+it("shares one Wasm instance across hundreds of concurrent and nested parsers without leaks", () => {
+  const freshModule = new WebAssembly.Module(new Uint8Array(bytes));
+  const urls: string[] = [];
+  const statuses: number[] = [];
+  // Exercise concurrent request + response parsers and nested feed of another parser from inside a callback.
+  const nestedResp = new HttpParser(freshModule, {
+    kind: "response",
+    headers(head) { statuses.push(head.statusCode); return "body"; },
+    body: () => true,
+    complete: () => true,
+  });
+  const outerReq = new HttpParser(freshModule, {
+    kind: "request",
+    headers(head) {
+      urls.push(head.url);
+      nestedResp.feed(Buffer.from("HTTP/1.1 204 No Content\r\n\r\n"));
+    },
+    body: () => true,
+    complete: () => true,
+  });
+  try {
+    outerReq.feed(Buffer.from("GET /nested HTTP/1.1\r\nHost: local\r\n\r\n"));
+    outerReq.finish();
+    nestedResp.finish();
+  } finally {
+    outerReq.close();
+    nestedResp.close();
+  }
+  expect(urls).toEqual(["/nested"]);
+  expect(statuses).toEqual([204]);
+
+  // 500 sequential request + response cycles (1,000 parsers) must complete swiftly inside one shared instance.
+  const requestBytes = Buffer.from("POST /echo HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 4\r\n\r\nping");
+  const responseBytes = Buffer.from("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\npong");
+  let completed = 0;
+  for (let i = 0; i < 500; i++) {
+    const req = new HttpParser(freshModule, { kind: "request", headers: () => {}, body: () => true, complete: () => { completed++; return true; } });
+    const res = new HttpParser(freshModule, { kind: "response", headers: () => "body", body: () => true, complete: () => { completed++; return true; } });
+    try {
+      expect(req.feed(requestBytes)).toEqual({ consumed: requestBytes.length, state: "ready" });
+      expect(res.feed(responseBytes)).toEqual({ consumed: responseBytes.length, state: "ready" });
+    } finally {
+      req.close();
+      res.close();
+    }
+  }
+  expect(completed).toBe(1000);
+});

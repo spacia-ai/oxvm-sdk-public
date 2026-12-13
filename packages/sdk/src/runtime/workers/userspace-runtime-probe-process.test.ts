@@ -78,3 +78,45 @@ it("bounds lazy probe admission with the runtime probe deadline", async () => {
     await rejection;
   } finally { vi.useRealTimers(); }
 });
+
+it("lets cold Android Node run past the x86 deadline and still bounds the whole probe", async () => {
+  vi.useFakeTimers();
+  const f = fixture(true);
+  let attached = false;
+  const ports = {
+    ...f.ports,
+    serviceRead: () => new Promise<boolean>(resolve => setTimeout(() => { resolve(true); }, 10_000)),
+    connect: () => { attached = true; return 7; },
+  };
+  const run = runRuntimeProbeProcess(ports, "a".repeat(64), new AbortController().signal, "android-arm64");
+  try {
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(attached).toBe(true);
+    expect(f.killed).toEqual([]);
+    await vi.advanceTimersByTimeAsync(239_999);
+    expect(f.killed).toEqual([]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(f.killed).toEqual([9]);
+    await vi.advanceTimersByTimeAsync(1_000);
+    await expect(run).resolves.toMatchObject({ ending: "timeout" });
+    expect(f.disconnected).toEqual([9]);
+    expect(vi.getTimerCount()).toBe(0);
+  } finally { vi.useRealTimers(); }
+});
+
+it("cancels a published Android probe during a save without recording a timeout", async () => {
+  vi.useFakeTimers();
+  const f = fixture();
+  const save = new AbortController();
+  const run = runRuntimeProbeProcess({ ...f.ports, connect: () => 7 }, "a".repeat(64), save.signal, "android-arm64");
+  try {
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(f.killed).toEqual([]);
+    save.abort();
+    expect(f.killed).toEqual([9]);
+    await vi.advanceTimersByTimeAsync(1_000);
+    await expect(run).resolves.toMatchObject({ ending: "unavailable" });
+    expect(f.disconnected).toEqual([9]);
+    expect(vi.getTimerCount()).toBe(0);
+  } finally { vi.useRealTimers(); }
+});

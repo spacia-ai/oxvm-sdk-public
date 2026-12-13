@@ -33,8 +33,50 @@ option	node-options	!refused	--env-file .env
 option	node-options	3	--no-warnings -r x
 option	node	!refused	--max-old-space-size=4096 main.js
 option	node	!refused	--inspect main.js
-option	node	!refused	-e 1
-option	node	!refused	-- main.js
+option	node	!refused	--jitless main.js
+option	node	2	-e 1
+option	node	2	--eval 1 arg1
+option	node	1	--eval=1 arg1
+option	node	1	--eval=-1
+option	node	1	--eval=
+option	node	2	-e ~
+option	node	2	-p 1+2 arg1
+option	node	2	--print 1+2
+option	node	3	-p -e 1+2 arg1
+option	node	3	-e 1+2 -p
+option	node	3	-e 1 -- -x
+option	node	1	-- main.js
+option	node	2	--no-warnings -- main.js
+option	node	!refused	-e
+option	node	!refused	-e -1
+option	node	!refused	-e=1
+option	node	!refused	--print=1+2
+option	node	!refused	-p=1+2
+option	node-options	!refused	-e 1
+option	node-options	!refused	--eval=1
+option	node-options	!refused	-p 1
+option	node-options	!refused	--print
+option	node-options	!refused	--
+option	node	14	--throw-deprecation --no-throw-deprecation --trace-deprecation --no-trace-deprecation --trace-warnings --no-trace-warnings --pending-deprecation --no-pending-deprecation --extra-info-on-fatal-exception --no-extra-info-on-fatal-exception --zero-fill-buffers --no-zero-fill-buffers --network-family-autoselection --no-network-family-autoselection main.js
+option	node	10	--disable-warning=ExperimentalWarning --disable-warning DEP0001 --title=demo --title app --dns-result-order=ipv4first --dns-result-order verbatim --unhandled-rejections=warn main.js
+option	node	7	--unhandled-rejections warn-with-error-code --network-family-autoselection-attempt-timeout=500 --network-family-autoselection-attempt-timeout 100 --stack-trace-limit=25 --input-type=commonjs main.js
+option	node	4	--input-type module -e 1
+option	node-options	7	--throw-deprecation --trace-warnings --disable-warning=DEP0001 --dns-result-order=ipv6first --unhandled-rejections=none --stack-trace-limit=0 --title=worker
+option	node-options	4	--network-family-autoselection --network-family-autoselection-attempt-timeout=250 --zero-fill-buffers --input-type=commonjs
+option	node	!refused	--dns-result-order=bad main.js
+option	node	!refused	--dns-result-order
+option	node	!refused	--unhandled-rejections=bad main.js
+option	node	!refused	--input-type=bad main.js
+option	node	!refused	--stack-trace-limit 25 main.js
+option	node	!refused	--stack-trace-limit=-1 main.js
+option	node	!refused	--stack-trace-limit= main.js
+option	node	!refused	--stack-trace-limit=abc main.js
+option	node	!refused	--network-family-autoselection-attempt-timeout=0 main.js
+option	node	!refused	--network-family-autoselection-attempt-timeout=abc main.js
+option	node	!refused	--disable-warning= main.js
+option	node	!refused	--disable-warning -x main.js
+option	node	!refused	--title= main.js
+option	node	!refused	--title -x main.js
 option	node	!refused	-r
 option	node	!refused	-r -x main.js
 option	node	!refused	--require= main.js
@@ -49,4 +91,46 @@ option	node	!refused	--experimental-loader=x main.js
 option	bun	2	--enable-source-maps --no-enable-source-maps main.js
 option	bun	!refused	--no-warnings main.js
 option	bun	!refused	-r x main.js
+option	bun	!refused	-e 1
 option	bun	0	main.js
+# The original Android runner option, including the first and last newline in its module.
+option	node	1	--import=data:text/javascript,%250Aimport%2520%257B%2520lstat%252C%2520mkdir%252C%2520mkdtemp%252C%2520readlink%252C%2520rename%252C%2520symlink%2520%257D%2520from%2520%2522node%253Afs%252Fpromises%2522%253B%250Aimport%2520%257B%2520tmpdir%2520%257D%2520from%2520%2522node%253Aos%2522%253B%250Aimport%2520%257B%2520join%252C%2520resolve%2520%257D%2520from%2520%2522node%253Apath%2522%253B%250Aconst%2520target%2520%253D%2520join(tmpdir()%252C%2520%2522site-maker%2522)%253B%250Aconst%2520alias%2520%253D%2520resolve(%2522tmp%2522)%253B%250Aawait%2520mkdir(target%252C%2520%257B%2520recursive%253A%2520true%252C%2520mode%253A%25200o700%2520%257D)%253B%250Aconst%2520previous%2520%253D%2520await%2520lstat(alias).catch(error%2520%253D%253E%2520%257B%250A%2520%2520if%2520(error.code%2520%253D%253D%253D%2520%2522ENOENT%2522)%2520return%2520undefined%253B%250A%2520%2520throw%2520error%253B%250A%257D)%253B%250Aif%2520(previous%253F.isSymbolicLink())%2520%257B%250A%2520%2520if%2520(await%2520readlink(alias)%2520!%253D%253D%2520target)%2520throw%2520new%2520Error(%2522Unexpected%2520Site%2520Maker%2520temporary%2520directory%2520link.%2522)%253B%250A%257D%2520else%2520%257B%250A%2520%2520if%2520(previous%2520!%253D%253D%2520undefined)%2520%257B%250A%2520%2520%2520%2520if%2520(!previous.isDirectory())%2520throw%2520new%2520Error(%2522Expected%2520a%2520Site%2520Maker%2520temporary%2520directory.%2522)%253B%250A%2520%2520%2520%2520const%2520backup%2520%253D%2520await%2520mkdtemp(resolve(%2522.site-maker-previous-tmp-%2522))%253B%250A%2520%2520%2520%2520await%2520rename(alias%252C%2520join(backup%252C%2520%2522tmp%2522))%253B%250A%2520%2520%257D%250A%2520%2520await%2520symlink(target%252C%2520alias)%253B%250A%257D%250A /data/local/tmp/oxidevm-site-maker/runner-assets/runner.mjs /workspace
+option	node	5	--import data:text/javascript,1 -r ./setup.cjs --import=data:text/javascript,2 main.cjs
+option	node	1	--import=data:text/javascript, main.mjs
+option	node	1	--import=data:text/javascript,globalThis.x=%25E2%2582%25AC main.mjs
+option	node	0	main.mjs --import=https://example.invalid
+option	node	!refused	--import
+option	node	!refused	--import= main.mjs
+option	node	!refused	--import=./file.mjs main.mjs
+option	node	!refused	--import=file:///workspace/file.mjs main.mjs
+option	node	!refused	--import=node:path main.mjs
+option	node	!refused	--import=https://example.invalid/mod.js main.mjs
+option	node	!refused	--import=data:text/plain,1 main.mjs
+option	node	!refused	--import=data:text/javascript;base64,MQ== main.mjs
+option	node	!refused	--import=data:text/javascript;charset=utf-8,1 main.mjs
+option	node	!refused	--import=DATA:text/javascript,1 main.mjs
+option	node	!refused	--import=data:text/javascript,1#part main.mjs
+option	node	!refused	--import=data:text/javascript,1?query main.mjs
+option	node	!refused	--import=data:text/javascript,a%20b main.mjs
+option	node	!refused	--import=data:text/javascript,a%0Ab main.mjs
+option	node	!refused	--import=data:text/javascript,%25zz main.mjs
+option	node	!refused	--import=data:text/javascript,%2580 main.mjs
+option	node	!refused	--import=data:text/javascript,%2500 main.mjs
+option	node-options	!refused	--import=data:text/javascript,1
+option	bun	!refused	--import=data:text/javascript,1 main.mjs
+# TypeScript strip-types toggle (Node 24 default on, Bun refused, --experimental-transform-types refused).
+option	node	1	--experimental-strip-types main.ts
+option	node	1	--no-experimental-strip-types main.js
+option	node-options	1	--experimental-strip-types
+option	node-options	1	--no-experimental-strip-types
+option	node	!refused	--experimental-transform-types main.ts
+option	bun	!refused	--experimental-strip-types main.ts
+# Built-in test runner CLI flags (command-line only, Bun refused).
+option	node	1	--test
+option	node	2	--test --test-only
+option	node	3	--test --test-reporter=tap --test-concurrency=2
+option	node	5	--test --test-name-pattern foo --test-timeout 5000 a.test.js
+option	node	!refused	--test-concurrency=0
+option	node	!refused	--test-timeout=abc
+option	node-options	!refused	--test
+option	bun	!refused	--test

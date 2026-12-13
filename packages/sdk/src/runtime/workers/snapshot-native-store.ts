@@ -1,4 +1,5 @@
 import { serveRestoreStream } from "./snapshot-restore-stream.js";
+import type { SelectedNativeFiles } from "../protocol/native-start-files.js";
 import { decodeImagePreparationReport } from "../protocol/image-preparation.js";
 import type { SnapshotStorageProgress } from "./snapshot-channel.js";
 import type {ShippedInstallIdentity} from "../protocol.js";
@@ -11,7 +12,7 @@ import type { SnapshotRef } from "../protocol/snapshots.js";
 import type { SnapshotCatalog } from "./snapshot-catalog.js";
 import { NativeSnapshotCapture } from "./snapshot-userspace-capture.js";
 import { NativeSnapshotFiles, type PreparedNativeFiles } from "./snapshot-userspace-files.js";
-import { manifestObjects, USERSPACE_SNAPSHOT_SCHEMA, type UserspaceSnapshotManifest } from "./snapshot-manifest.js";
+import { manifestObjects, isUserspaceManifest, type UserspaceSnapshotManifest } from "./snapshot-manifest.js";
 import type { NativeSnapshotStorageRequest } from "./snapshot-native-channel.js";
 import type { SnapshotObjects, SnapshotReadLease } from "./snapshot-objects.js";
 import type { RootfsStore } from "./rootfs-store.js";
@@ -92,7 +93,7 @@ export class NativeSnapshotStore {
   }
 
   /** A cold start, once no restore-point transaction or optional image work is running. */
-  selectFiles(request:NativeColdSelection,signal:AbortSignal):Promise<{readonly sourceId:string;readonly replaced?:string}> {
+  selectFiles(request:NativeColdSelection,signal:AbortSignal):Promise<SelectedNativeFiles> {
     this.#acceleration?.controller.abort();this.#idle();active(signal);
     return this.#cold.select(request,signal);
   }
@@ -410,7 +411,7 @@ export class NativeSnapshotStore {
     if (recovery === undefined) return undefined;
     const catalog = await this.#catalog.exists(recovery) ? this.#catalog : this.#recovery;
     const manifest = await catalog.load(recovery);
-    if (manifest.schema !== USERSPACE_SNAPSHOT_SCHEMA) return invalid("Native recovery checkpoint has the wrong runtime");
+    if (!isUserspaceManifest(manifest)) return invalid("Native recovery checkpoint has the wrong runtime");
     return manifest;
   }
 
@@ -418,7 +419,7 @@ export class NativeSnapshotStore {
     const catalog = recoveryOnly || !await this.#catalog.exists(snapshot.id) ? this.#recovery : this.#catalog;
     const manifest = await catalog.load(snapshot.id);
     if (manifest.createdAt !== snapshot.createdAt) throw new VMError("STORAGE_NOT_FOUND", "Snapshot reference differs from its manifest");
-    if (manifest.schema !== USERSPACE_SNAPSHOT_SCHEMA) throw new VMError("FEATURE_NOT_AVAILABLE", "Restore point belongs to another runtime", { reason: "runtime-mismatch" });
+    if (!isUserspaceManifest(manifest)) throw new VMError("FEATURE_NOT_AVAILABLE", "Restore point belongs to another runtime", { reason: "runtime-mismatch" });
     return manifest;
   }
 
@@ -428,7 +429,7 @@ export class NativeSnapshotStore {
       if (!await catalog.exists(id)) continue;
       try {
         const manifest = await catalog.load(id);
-        return manifest.schema === USERSPACE_SNAPSHOT_SCHEMA ? manifest : undefined;
+        return isUserspaceManifest(manifest) ? manifest : undefined;
       } catch (error) {
         if (error instanceof VMError && (error.code === "STORAGE_NOT_FOUND" || error.detail?.["reason"] === "snapshot-damaged")) return undefined;
         throw error;

@@ -28,11 +28,13 @@ async function run(): Promise<void> {
   const properties = { manifestUrl: string(location["manifestUrl"], "manifest URL"), manifestSHA256: string(location["manifestSHA256"], "manifest digest"), trust: { algorithm: "Ed25519" as const, keyId: string(trust["keyId"], "key ID"), publicKey: string(trust["publicKey"], "public key") } };
   const mode = location["mode"];
   if (mode !== "system" && mode !== "userspace") throw new VMError("PROTOCOL_ERROR", "invalid image-test mode");
+  const target = config["target"];
+  if (target !== undefined && (mode !== "userspace" || target !== "android-arm64")) throw new VMError("PROTOCOL_ERROR", "invalid image-test target");
   const smoke = decodeImageSmokeTest(config["smokeTest"]);
   if (!detectBrowserSupport().supported || typeof Worker !== "function" || !globalThis.isSecureContext) throw new VMError("FEATURE_NOT_AVAILABLE", "browser lacks a required execution feature");
   passed("browser-features");
   const workspaceId = `image_test_${crypto.randomUUID()}`;
-  const open = () => createVM(imageTestVMOptions(mode, properties, workspaceId, signal));
+  const open = () => createVM(imageTestVMOptions(mode, properties, workspaceId, signal, target));
   current = "runtime-ready"; vm = await open(); passed(current); passed("asset-integrity"); passed("manifest-signature");
   checks.set("preview", { check: "preview", status: "not-applicable", reason: "not-declared" });
   for (const key of ["license-evidence", "reproducible-build"] as const) {

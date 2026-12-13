@@ -43,6 +43,7 @@ export class SessionTransport {
   readonly #session: string;
   readonly #directory: KeeperDirectory;
   #port: MessagePort | undefined;
+  #webSocketClientContext = false;
   #keeperId: string | undefined;
   #waiting: Promise<MessagePort | null> | undefined;
   #wake: ((port: MessagePort | null) => void) | undefined;
@@ -56,9 +57,22 @@ export class SessionTransport {
     return this.#port !== undefined;
   }
 
+  acceptsWebSocketClientContext(port: MessagePort): boolean {
+    return this.#port === port && this.#webSocketClientContext;
+  }
+
   /** A keeper granted a transport: it replaces any earlier one and wakes waiting requests. */
   attach(port: MessagePort, keeperId: string): void {
-    if (this.#port !== port) this.#port?.close();
+    if (this.#port !== port) {
+      this.#port?.close();
+      this.#webSocketClientContext = false;
+      port.onmessage = (event: MessageEvent<unknown>) => {
+        const message = event.data;
+        if (this.#port === port && message !== null && typeof message === "object"
+          && Object.keys(message).length === 2 && "kind" in message && message.kind === "websocket-client-context"
+          && "version" in message && message.version === 1) this.#webSocketClientContext = true;
+      };
+    }
     this.#port = port;
     this.#keeperId = keeperId;
     port.start();
@@ -69,6 +83,7 @@ export class SessionTransport {
   drop(): void {
     this.#port?.close();
     this.#port = undefined;
+    this.#webSocketClientContext = false;
     this.#keeperId = undefined;
     this.#wake?.(null);
   }

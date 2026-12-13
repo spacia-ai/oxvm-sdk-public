@@ -158,3 +158,12 @@ it("delivers an inherited child's exit without streams and an error termination 
   drive().exit(2, { kind: "error", error: { code: "GUEST_CRASH", message: "lost" } });
   await expect(failure.promise).resolves.toMatchObject({ message: "lost" });
 });
+
+it("refuses unsupported detached IPC before publishing a child", () => {
+  const { runtime, requests } = harness();
+  expect(() => runtime.fork("./worker.js", { detached: true })).toThrow(expect.objectContaining({ code: "FEATURE_NOT_AVAILABLE" }));
+  expect(() => runtime.fork("./worker.js", { detached: 1 })).toThrow(TypeError);
+  expect(requests).toEqual([]);
+  runtime.fork("./worker.js", { detached: false });
+  expect(requests).toHaveLength(1);
+});

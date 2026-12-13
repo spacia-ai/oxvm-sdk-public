@@ -345,7 +345,7 @@ async function handle(request: ControlRequest): Promise<unknown> {
       attachUserspaceExecution(request.port, request.snapshotPort, event => snapshotEvents.broadcast(event));
       return undefined;
     case "start-userspace-cold":
-      return requireUserspaceCheckpoints().request(request.id, "cold-start", {sourceId:request.sourceId});
+      return requireUserspaceCheckpoints().request(request.id, "cold-start", request.directReady === true ? { directReady: true } : { sourceId: request.sourceId });
     case "prepare-image": {
       const checkpoints = requireUserspaceCheckpoints();
       if (request.reason !== "first-install") return checkpoints.request(request.id, "prepare-image", { reason: request.reason ?? "repair" });

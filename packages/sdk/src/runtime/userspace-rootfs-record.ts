@@ -3,6 +3,11 @@ import { readFileOwnership, readFileTimes, sameFileOwnership, sameFileTimes, sam
 
 const MAX_BYTES = 128 * 1024 * 1024;
 const MAX_PATH_BYTES = 4096;
+const UTF8_ENCODER = new TextEncoder();
+const UTF8_DECODER = new TextDecoder("utf-8", { fatal: true });
+const UTF8_DECODER_LOOSE = new TextDecoder();
+const OXWD_MAGIC = UTF8_ENCODER.encode("OXWD");
+const OXRF_MAGIC = UTF8_ENCODER.encode("OXRF");
 
 export interface RootfsMetadataEntry {
   readonly ownership?: FileOwnership;
@@ -21,7 +26,7 @@ export function decodeFilesystemRecord(record: Uint8Array, kind: "rootfs" | "sna
   const delta = kind === "delta", workspace = kind !== "rootfs";
   const label = delta ? "workspace delta" : workspace ? "workspace snapshot" : "Userspace rootfs metadata";
   if (record.length < 12 || record.length > MAX_BYTES
-    || new TextDecoder().decode(record.subarray(0, 4)) !== (delta ? "OXWD" : "OXRF")) throw protocolError(`${label} header is malformed`);
+    || UTF8_DECODER_LOOSE.decode(record.subarray(0, 4)) !== (delta ? "OXWD" : "OXRF")) throw protocolError(`${label} header is malformed`);
   const view = new DataView(record.buffer, record.byteOffset, record.byteLength);
   const version = view.getUint16(4, true), count = view.getUint32(8, true);
   const versions = delta ? [1, 2, 3, 4, 5] : [4, 5, 6, 7, 8, 9, 10];
@@ -32,7 +37,6 @@ export function decodeFilesystemRecord(record: Uint8Array, kind: "rootfs" | "sna
   const combined = version >= (delta ? 4 : 9);
   const owned = rich || timed || version === (delta ? 2 : 6) || !workspace && version === 7;
   const headerBytes = timed ? 36 : rich ? 24 : owned ? 20 : 12;
-  const decoder = new TextDecoder("utf-8", { fatal: true });
   const paths = new Set<string>(), entries: RootfsMetadataEntry[] = [];
   let offset = 12;
   try {
@@ -46,7 +50,7 @@ export function decodeFilesystemRecord(record: Uint8Array, kind: "rootfs" | "sna
       const pathStart = offset + headerBytes, payloadStart = pathStart + pathLength;
       const metadataStart = payloadStart + payloadLength, end = metadataStart + metadataLength;
       if (pathLength === 0 || pathLength > MAX_PATH_BYTES || end > record.length) throw protocolError(`${label} entry is truncated or malformed`);
-      const pathText = decoder.decode(record.subarray(pathStart, payloadStart));
+      const pathText = UTF8_DECODER.decode(record.subarray(pathStart, payloadStart));
       validatePath(pathText, workspace, tag === 0);
       if (paths.has(pathText)) throw protocolError(`${label} path is duplicated`);
       const payload = record.slice(payloadStart, metadataStart);
@@ -81,7 +85,7 @@ export function encodeFilesystemRecord(entries: readonly RootfsMetadataEntry[], 
   if (entries.length > (kind === "rootfs" ? 65_536 : 1_000_000)) throw protocolError(`${kind} metadata has too many entries`);
   const whiteouts = entries.some(entry => entry.tag === 7);
   const rich = whiteouts || entries.some(entry => entry.metadata !== undefined || entry.tag === 6
-    || kind === "rootfs" && entry.tag === 4 && !new TextDecoder().decode(entry.payload).startsWith("/workspace/"));
+    || kind === "rootfs" && entry.tag === 4 && !UTF8_DECODER_LOOSE.decode(entry.payload).startsWith("/workspace/"));
   const timed = !rich && entries.some(entry => entry.times !== undefined);
   const owned = rich || timed || entries.some(entry => entry.ownership !== undefined);
   const version = delta ? whiteouts ? 5 : rich ? 4 : timed ? 3 : owned ? 2 : 1 : whiteouts ? 10 : rich ? 9 : timed ? 8 : owned ? 6 : kind === "snapshot" || entries.some(entry => entry.tag === 4) ? 5 : 4;
@@ -90,7 +94,7 @@ export function encodeFilesystemRecord(entries: readonly RootfsMetadataEntry[], 
   const paths = new Set<string>();
   for (const entry of entries) {
     if (entry.path.length === 0 || entry.path.length > MAX_PATH_BYTES
-      || new TextDecoder("utf-8", { fatal: true }).decode(entry.path) !== entry.pathText || paths.has(entry.pathText)) throw protocolError("Invalid filesystem record path");
+      || !pathMatchesText(entry.path, entry.pathText) || paths.has(entry.pathText)) throw protocolError("Invalid filesystem record path");
     validatePath(entry.pathText, kind !== "rootfs", entry.tag === 0);
     validatePayload(entry.tag, entry.mode, entry.payload, kind, version);
     if (entry.metadata !== undefined) {
@@ -105,9 +109,11 @@ export function encodeFilesystemRecord(entries: readonly RootfsMetadataEntry[], 
   }
   validateHardlinks(entries);
   const output = new Uint8Array(length), view = new DataView(output.buffer);
-  output.set(new TextEncoder().encode(delta ? "OXWD" : "OXRF"));
+  output.set(delta ? OXWD_MAGIC : OXRF_MAGIC);
   view.setUint16(4, version, true);
   view.setUint32(8, entries.length, true);
+  const timeScratch = rich ? new DataView(new ArrayBuffer(36)) : undefined;
+  const timeScratchSlice = timeScratch === undefined ? undefined : new Uint8Array(timeScratch.buffer, 20, 16);
   let offset = 12;
   for (const entry of entries) {
     view.setUint8(offset, entry.tag); view.setUint16(offset + 2, entry.mode, true);
@@ -122,18 +128,50 @@ export function encodeFilesystemRecord(entries: readonly RootfsMetadataEntry[], 
     output.set(entry.path, offset); offset += entry.path.length;
     output.set(entry.payload, offset); offset += entry.payload.length;
     if (entry.metadata !== undefined) { output.set(entry.metadata, offset); offset += entry.metadata.length; }
-    if (rich && entry.times !== undefined) {
+    if (timeScratch !== undefined && timeScratchSlice !== undefined && entry.times !== undefined) {
       // Reuse the signed-time validator without inventing an xattr authority.
-      const timeHeader = new DataView(new ArrayBuffer(36)); writeFileTimes(timeHeader, 0, entry.times);
-      output.set(new Uint8Array(timeHeader.buffer, 20, 16), offset); offset += 16;
+      writeFileTimes(timeScratch, 0, entry.times);
+      output.set(timeScratchSlice, offset); offset += 16;
     }
   }
   return output;
 }
 
+function pathMatchesText(bytes: Uint8Array, text: string): boolean {
+  if (bytes.length === text.length) {
+    let ascii = true;
+    for (let i = 0; i < bytes.length; i += 1) {
+      const byte = bytes[i] ?? 0;
+      if (byte >= 0x80) { ascii = false; break; }
+      if (byte !== text.charCodeAt(i)) return false;
+    }
+    if (ascii) return true;
+  }
+  return UTF8_DECODER.decode(bytes) === text;
+}
+
 function validatePath(path: string, workspace: boolean, allowWorkspaceRoot: boolean): void {
-  if (!path.startsWith("/") || path.includes("\0") || path !== "/" && path.slice(1).split("/").some(part => part === "" || part === "." || part === "..")) {
+  const len = path.length;
+  if (len === 0 || path.charCodeAt(0) !== 47) {
     throw protocolError(workspace ? "workspace path escapes root" : "filesystem record path is malformed");
+  }
+  if (len > 1) {
+    let start = 1;
+    for (let i = 1; i <= len; i += 1) {
+      const code = i < len ? path.charCodeAt(i) : 47;
+      if (code === 0) {
+        throw protocolError(workspace ? "workspace path escapes root" : "filesystem record path is malformed");
+      }
+      if (code === 47) {
+        const partLen = i - start;
+        if (partLen === 0
+          || (partLen === 1 && path.charCodeAt(start) === 46)
+          || (partLen === 2 && path.charCodeAt(start) === 46 && path.charCodeAt(start + 1) === 46)) {
+          throw protocolError(workspace ? "workspace path escapes root" : "filesystem record path is malformed");
+        }
+        start = i + 1;
+      }
+    }
   }
   if (workspace && !(allowWorkspaceRoot && path === "/workspace") && !path.startsWith("/workspace/")) {
     throw protocolError("workspace path is outside /workspace");
@@ -141,11 +179,20 @@ function validatePath(path: string, workspace: boolean, allowWorkspaceRoot: bool
 }
 
 function validateHardlinks(entries: readonly RootfsMetadataEntry[]): void {
-  const byPath = new Map(entries.map(entry => [entry.pathText, entry]));
+  let hasHardlink = false;
+  for (let i = 0; i < entries.length; i += 1) {
+    if (entries[i]?.tag === 4) { hasHardlink = true; break; }
+  }
+  if (!hasHardlink) return;
+  const byPath = new Map<string, RootfsMetadataEntry>();
+  for (let i = 0; i < entries.length; i += 1) {
+    const entry = entries[i];
+    if (entry !== undefined) byPath.set(entry.pathText, entry);
+  }
   for (const entry of entries) {
     if (entry.tag !== 4) continue;
-    const source = byPath.get(new TextDecoder("utf-8", { fatal: true }).decode(entry.payload));
-    if (source !== undefined && ([0, 5].includes(source.tag) || entry.mode !== source.mode
+    const source = byPath.get(UTF8_DECODER.decode(entry.payload));
+    if (source !== undefined && (source.tag === 0 || source.tag === 5 || entry.mode !== source.mode
       || entry.ownership !== undefined && source.ownership !== undefined && !sameFileOwnership(entry.ownership, source.ownership)
       || !matchingTimeClaims(entry, source)
       || entry.metadata !== undefined && source.metadata !== undefined && !sameWorkspaceMetadata(entry.metadata, source.metadata))) {
@@ -161,12 +208,20 @@ function matchingTimeClaims(left: RootfsMetadataEntry, right: RootfsMetadataEntr
 }
 
 function validatePayload(tag: number, mode: number, payload: Uint8Array, kind: "rootfs" | "snapshot" | "delta", version: number): void {
-  const delta = kind === "delta", rich = version >= (delta ? 4 : 9) || kind === "snapshot" && version === 7;
-  if (!Number.isInteger(mode) || mode < 0 || mode > 0o7777 || !Number.isInteger(tag)
-    || ![0, 1, 2, 3, 4, ...(delta ? [5] : []), ...(rich ? [6] : []), ...(version >= (delta ? 5 : 10) ? [7] : [])].includes(tag)
-    || [0, 5, 6, 7].includes(tag) && payload.length !== 0 || tag === 3 && payload.length !== 40
-    || tag === 4 && !delta && version < 5 || [2, 4].includes(tag) && (payload.length === 0 || payload.length > MAX_PATH_BYTES || payload.includes(0))) {
+  const delta = kind === "delta";
+  const rich = version >= (delta ? 4 : 9) || kind === "snapshot" && version === 7;
+  const validTag = tag === 0 || tag === 1 || tag === 2 || tag === 3 || tag === 4
+    || (delta && tag === 5)
+    || (rich && tag === 6)
+    || (version >= (delta ? 5 : 10) && tag === 7);
+  const emptyPayloadTag = tag === 0 || tag === 5 || tag === 6 || tag === 7;
+  const pathPayloadTag = tag === 2 || tag === 4;
+  if (!Number.isInteger(mode) || mode < 0 || mode > 0o7777 || !validTag
+    || (emptyPayloadTag && payload.length !== 0)
+    || (tag === 3 && payload.length !== 40)
+    || (tag === 4 && !delta && version < 5)
+    || (pathPayloadTag && (payload.length === 0 || payload.length > MAX_PATH_BYTES || payload.includes(0)))) {
     throw protocolError("filesystem record payload is malformed");
   }
-  if (tag === 4) validatePath(new TextDecoder("utf-8", { fatal: true }).decode(payload), kind !== "rootfs", false);
+  if (tag === 4) validatePath(UTF8_DECODER.decode(payload), kind !== "rootfs", false);
 }

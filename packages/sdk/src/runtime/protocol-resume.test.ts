@@ -42,10 +42,12 @@ describe("resumed guest-agent control operations", () => {
 
     expect(decodeControlIncoming(base)).toEqual(base);
     expect(decodeControlIncoming({ ...base, label: "bun dev · 14:32" })).toMatchObject({ label: "bun dev · 14:32" });
+    expect(decodeControlIncoming({ ...base, label: "Before Userspace", kind: "automatic" })).toMatchObject({ label: "Before Userspace", kind: "automatic" });
     expect(decodeControlIncoming({ ...base, label: "Before restore", kind: "safety" })).toMatchObject({ kind: "safety" });
     for (const malformed of [
       { ...base, kind: "safety" },
-      { ...base, kind: "automatic", label: "x" },
+      { ...base, kind: "automatic" },
+      { ...base, kind: "imported", label: "x" },
       { ...base, kind: "named", label: "  " },
       { ...base, label: "x".repeat(257) },
       { ...base, extra: 1 },

@@ -3,7 +3,7 @@ import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { expect, it } from "vitest";
 import * as compilerNamespace from "@swc/wasm-web";
-import { initializeCompiler, transformSource } from "./compiler.js";
+import { createLazyCompiler, initializeCompiler, transformSource } from "./compiler.js";
 import { createLocalModuleLoader } from "./module-loader.js";
 import { installGeneratedFunctions } from "./generated-functions.js";
 import { SourceMap } from "./node-source-map.js";
@@ -149,4 +149,30 @@ it("keeps empty async functions and arrows native, so a program reaches the Asyn
   expect(constructor).toBe(Reflect.get(native, "constructor"));
   // A function with a body is still lowered.
   expect(Object.getPrototypeOf(work)).toBe(Function.prototype);
+});
+
+it("defers SWC Wasm instantiation until the first compiler call and initializes at most once", () => {
+  const empty = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));
+  let initialized = 0, transformed = 0;
+  const fakeNamespace = {
+    initSync(input: unknown) {
+      if (typeof input !== "object" || input === null || Reflect.get(input, "module") !== empty) throw new Error("Missing module");
+      initialized += 1;
+    },
+    transformSync(source: string) {
+      transformed += 1;
+      return { code: source, map: "{}" };
+    },
+    parseSync() {
+      return { type: "Script", body: [] };
+    },
+  };
+  const compiler = createLazyCompiler(fakeNamespace, empty);
+  expect(initialized).toBe(0);
+  expect(compiler.transform("1 + 2", {})).toEqual({ code: "1 + 2", map: "{}" });
+  expect(initialized).toBe(1);
+  expect(transformed).toBe(1);
+  expect(compiler.hasDynamicImport("1 + 2")).toBe(false);
+  expect(compiler.scriptBindings("1 + 2")).toBe("none");
+  expect(initialized).toBe(1);
 });

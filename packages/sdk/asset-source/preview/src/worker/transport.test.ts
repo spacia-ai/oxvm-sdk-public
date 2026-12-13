@@ -61,6 +61,21 @@ it("wakes pending body reads on closure and keeps the closed result persistent",
 });
 
 describe("SessionTransport", () => {
+  it("uses WebSocket client context only after the current port advertises its version", async () => {
+    const transport = new SessionTransport(SESSION, directory([fakeKeeper("keeper-1")]));
+    const first = new MessageChannel();
+    const second = new MessageChannel();
+    try {
+      transport.attach(first.port1, "keeper-1");
+      expect(transport.acceptsWebSocketClientContext(first.port1)).toBe(false);
+      first.port2.postMessage({ kind: "websocket-client-context", version: 1 });
+      await vi.waitFor(() => expect(transport.acceptsWebSocketClientContext(first.port1)).toBe(true));
+      transport.attach(second.port1, "keeper-1");
+      expect(transport.acceptsWebSocketClientContext(first.port1)).toBe(false);
+      expect(transport.acceptsWebSocketClientContext(second.port1)).toBe(false);
+    } finally { transport.drop(); first.port2.close(); second.port2.close(); }
+  });
+
   it("asks every keeper of the session to re-attach at once when it has no transport", async () => {
     vi.useFakeTimers();
     const first = fakeKeeper("keeper-1");

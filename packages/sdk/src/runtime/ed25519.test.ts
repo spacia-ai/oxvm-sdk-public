@@ -47,3 +47,15 @@ it("rejects small-order identity keys rather than admitting ZIP215 forgery seman
   const encoded = btoa(String.fromCharCode(...signature)).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/u, "");
   await expect(verifyEd25519(publicKey, encoded, new Uint8Array(100_000), "image")).rejects.toThrow("image signature is invalid");
 });
+
+it("uses native WebCrypto Ed25519 for large manifests on Chromium user agents", async () => {
+  vi.stubGlobal("navigator", { userAgent: "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36" });
+  try {
+    const signed = await fixture(64 * 1024);
+    const native = vi.spyOn(crypto.subtle, "verify");
+    await expect(verifyEd25519(signed.publicKey, signed.signature, signed.message, "image")).resolves.toBeUndefined();
+    expect(native).toHaveBeenCalledOnce();
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});

@@ -153,6 +153,11 @@ export class JitDeferredInstall {
       || this.#open.size !== 0 && compiler?.inFlight === 0 && this.#idleSealDue();
   }
 
+  /** Whether any deferred compile or open batch has not settled yet. */
+  hasInFlight(): boolean {
+    return this.#compiles.size !== 0 || this.#open.size !== 0;
+  }
+
   /** Whether the guest's slice should end so a finished compile is installed: one is ready, or,
    * without a shared ready counter, compiles are outstanding and the slice has run for
    * `POLL_MILLISECONDS`. */

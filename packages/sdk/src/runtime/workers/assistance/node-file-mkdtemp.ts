@@ -1,7 +1,7 @@
 import { Buffer } from "buffer";
-import type { AssistanceResult } from "../../protocol/assistance-reply.js";
+import type { AssistanceOperation } from "../../protocol/assistance.js";
 import { invalidArgType, type Inspect } from "./node-arg-type.js";
-import { nodeResult, type FileOperation } from "./node-file-operations.js";
+import { nodeResult, type FileStepReply } from "./node-file-operations.js";
 import { fileURLToPath } from "./node-url.js";
 import { unavailableNodeApi } from "./node-capability.js";
 
@@ -9,11 +9,11 @@ import { unavailableNodeApi } from "./node-capability.js";
  * six letters, each `'A' + (r & 15) + (r & 16) * 2` for five bits of `r` (A to P, a to p), retried up to 100 times
  * while the name exists. musl seeds `r` from the clock and thread; this takes it from the browser's random source.
  * Failures name the template, as Node reports it: the prefix and `XXXXXX`. */
-export function* mkdtemp(prefix: unknown, options: unknown, inspect: Inspect, random: () => number = randomWord): FileOperation<string | Buffer> {
+export function* mkdtemp(prefix: unknown, options: unknown, inspect: Inspect, random: () => number = randomWord): Generator<AssistanceOperation, string | Buffer, FileStepReply> {
   const encoding = encodingOf(options, inspect);
   const base = prefixPath(prefix, inspect);
   const template = `${base}XXXXXX`;
-  let result: AssistanceResult | undefined;
+  let result: FileStepReply | undefined;
   for (let attempt = 0; attempt < 100; attempt += 1) {
     const path = base + name(random());
     result = yield { kind: "mkdir", path, mode: 0o700 };

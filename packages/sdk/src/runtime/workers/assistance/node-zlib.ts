@@ -1,6 +1,7 @@
 import { Buffer } from "buffer";
 import { Z_OK, Z_STREAM_END, Z_NEED_DICT, Z_BUF_ERROR, Z_FINISH } from "pako";
 import { unavailableNodeApi } from "./node-capability.ts";
+import { crc32 } from "./node-zlib-crc32.ts";
 import { ZlibCodec, compressionBytes, compressionLimit, type CompressionMode } from "./zlib-codec.ts";
 
 /** Synchronous calls drain the same codec used by streaming operations. */
@@ -32,7 +33,7 @@ export const nodeZlibSync = {
 const unavailable = Object.fromEntries([
   "BrotliCompress", "BrotliDecompress",
   "createBrotliCompress", "createBrotliDecompress", "brotliCompress", "brotliDecompress", "brotliCompressSync", "brotliDecompressSync",
-  "ZstdCompress", "ZstdDecompress", "createZstdCompress", "createZstdDecompress", "zstdCompress", "zstdDecompress", "zstdCompressSync", "zstdDecompressSync", "crc32",
+  "ZstdCompress", "ZstdDecompress", "createZstdCompress", "createZstdDecompress", "zstdCompress", "zstdDecompress", "zstdCompressSync", "zstdDecompressSync",
 ].map(api => [api, function (): never { return unavailableNodeApi(`zlib.${api}`); }]));
 
 // Published zlib numeric ABI and Node's option defaults; no codec state lives here.
@@ -50,6 +51,25 @@ const constants = Object.freeze({
   BROTLI_PARAM_NPOSTFIX: 7, BROTLI_PARAM_NDIRECT: 8,
   BROTLI_MODE_GENERIC: 0, BROTLI_MODE_TEXT: 1, BROTLI_MODE_FONT: 2,
   BROTLI_DECODER_PARAM_DISABLE_RING_BUFFER_REALLOCATION: 0, BROTLI_DECODER_PARAM_LARGE_WINDOW: 1,
+  ZSTD_COMPRESS: 10, ZSTD_DECOMPRESS: 11,
+  ZSTD_e_continue: 0, ZSTD_e_flush: 1, ZSTD_e_end: 2,
+  ZSTD_fast: 1, ZSTD_dfast: 2, ZSTD_greedy: 3, ZSTD_lazy: 4, ZSTD_lazy2: 5, ZSTD_btlazy2: 6, ZSTD_btopt: 7, ZSTD_btultra: 8, ZSTD_btultra2: 9,
+  ZSTD_c_compressionLevel: 100, ZSTD_c_windowLog: 101, ZSTD_c_hashLog: 102, ZSTD_c_chainLog: 103, ZSTD_c_searchLog: 104,
+  ZSTD_c_minMatch: 105, ZSTD_c_targetLength: 106, ZSTD_c_strategy: 107,
+  ZSTD_c_enableLongDistanceMatching: 160, ZSTD_c_ldmHashLog: 161, ZSTD_c_ldmMinMatch: 162, ZSTD_c_ldmBucketSizeLog: 163, ZSTD_c_ldmHashRateLog: 164,
+  ZSTD_c_contentSizeFlag: 200, ZSTD_c_checksumFlag: 201, ZSTD_c_dictIDFlag: 202,
+  ZSTD_c_nbWorkers: 400, ZSTD_c_jobSize: 401, ZSTD_c_overlapLog: 402,
+  ZSTD_d_windowLogMax: 100, ZSTD_CLEVEL_DEFAULT: 3,
+  ZSTD_error_no_error: 0, ZSTD_error_GENERIC: 1, ZSTD_error_prefix_unknown: 10, ZSTD_error_version_unsupported: 12,
+  ZSTD_error_frameParameter_unsupported: 14, ZSTD_error_frameParameter_windowTooLarge: 16,
+  ZSTD_error_corruption_detected: 20, ZSTD_error_checksum_wrong: 22, ZSTD_error_literals_headerWrong: 24,
+  ZSTD_error_dictionary_corrupted: 30, ZSTD_error_dictionary_wrong: 32, ZSTD_error_dictionaryCreation_failed: 34,
+  ZSTD_error_parameter_unsupported: 40, ZSTD_error_parameter_combination_unsupported: 41, ZSTD_error_parameter_outOfBound: 42,
+  ZSTD_error_tableLog_tooLarge: 44, ZSTD_error_maxSymbolValue_tooLarge: 46, ZSTD_error_maxSymbolValue_tooSmall: 48,
+  ZSTD_error_stabilityCondition_notRespected: 50, ZSTD_error_stage_wrong: 60, ZSTD_error_init_missing: 62,
+  ZSTD_error_memory_allocation: 64, ZSTD_error_workSpace_tooSmall: 66, ZSTD_error_dstSize_tooSmall: 70,
+  ZSTD_error_srcSize_wrong: 72, ZSTD_error_dstBuffer_null: 74, ZSTD_error_noForwardProgress_destFull: 80,
+  ZSTD_error_noForwardProgress_inputEmpty: 82,
 });
 /** Node's translation table for zlib return codes: each name to its number and each number back to its name. */
 const codes: Record<string, string | number> = {
@@ -58,5 +78,5 @@ const codes: Record<string, string | number> = {
 };
 for (const key of Object.keys(codes)) codes[String(codes[key])] = key;
 Object.freeze(codes);
-export const nodeZlib = { ...unavailable, ...nodeZlibSync, ...constants, constants, codes };
+export const nodeZlib = { ...unavailable, ...nodeZlibSync, crc32, ...constants, constants, codes };
 Object.defineProperty(nodeZlib, "codes", { writable: false, configurable: false });

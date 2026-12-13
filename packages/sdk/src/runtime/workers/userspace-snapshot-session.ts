@@ -9,7 +9,7 @@ import { assertImageNativeUtilities } from "../native-utilities.js";
 import { decodeSnapshotRef, validateAppData, type RestoredSnapshot, type SnapshotEventRecord, type SnapshotKind, type SnapshotRef } from "../protocol/snapshots.js";
 import type { UserspaceCapture, UserspaceRestore, CheckpointInput, NativeWorkspaceReconciled, CandidateWorkspaceExport } from "./userspace-checkpoint.js";
 import { decodeNativeAttachments, type NativeAttachments } from "./userspace-attachments.js";
-import { decodeSnapshotManifest, USERSPACE_SNAPSHOT_SCHEMA, type UserspaceSnapshotManifest, type SnapshotStream } from "./snapshot-manifest.js";
+import { decodeSnapshotManifest, isUserspaceManifest, type UserspaceSnapshotManifest, type SnapshotStream } from "./snapshot-manifest.js";
 import type { SnapshotStorageClient } from "./snapshot-channel.js";
 import type { RootfsCheckpointDestination } from "./rootfs-store.js";
 import { transferNativeCheckpoint, type NativeCheckpointTransferRuntime } from "./userspace-snapshot-transfer.js";
@@ -22,6 +22,7 @@ interface Prepared { readonly newerFiles:{readonly workspace:boolean;readonly ro
 
 /** Native execution owns this cut; control owns request ordering and automatic-save scheduling. */
 export interface NativeSnapshotRuntime extends NativeCheckpointTransferRuntime {
+  readonly target?: "android-arm64";
   readonly memoryBytes: number;
   readonly rootPersistence: "ephemeral" | "persistent";
   readonly workspaceBaseSha256: string;
@@ -31,9 +32,11 @@ export interface NativeSnapshotRuntime extends NativeCheckpointTransferRuntime {
   dirty(): boolean;
   /** Refuses a capture before storage preparation can outlast non-capturable work. */
   assertCheckpointAdmission(): void;
+  /** Drain sealed trials while the guest can still run. Keep admission suspended through all copy rounds. */
+  suspendTrials(signal?: AbortSignal): Promise<void>;
   /** Stops guest/input admission, drains finite mutations/durability, then holds host delivery. */
   freeze(signal?: AbortSignal): Promise<void>;
-  resume(): void;
+  resume(reason: "finish" | "retry-frozen"): void;
   attachments(): Uint8Array;
   beginRestore(image: string): Restore;
   beginRecovery(): Restore;
@@ -70,13 +73,15 @@ export class UserspaceSnapshotSession {
     return this.#exclusive(async () => {
       let held: HeldSave | undefined;
       try {
+        active(request.signal);
+        await this.#runtime.suspendTrials(request.signal);
         held = await this.#save(request, false, false);
         held.capture.finish(true); this.#last = held.snapshot; this.#savedAppGeneration = held.appGeneration;
         this.#baseline = this.#runtime.baseline === 0n ? undefined : { token: this.#runtime.baseline, snapshot: held.snapshot };
         return { snapshot: held.snapshot, pauseMilliseconds: performance.now() - held.pauseStartedAt };
       } finally {
         if (held !== undefined) this.#abortCapture(held.capture);
-        if (!this.#lost) this.#runtime.resume();
+        if (!this.#lost) this.#runtime.resume("finish");
       }
     });
   }
@@ -125,7 +130,7 @@ export class UserspaceSnapshotSession {
         return this.#save(request, recovery, frozen, precopy);
       }
       if (!this.#lost && precopy && error instanceof VMError && error.detail?.["discardRounds"] === true) {
-        this.#runtime.resume();
+        this.#runtime.resume("retry-frozen");
         return this.#save(request, recovery, false, false);
       }
       throw error;
@@ -209,7 +214,7 @@ export class UserspaceSnapshotSession {
       throw error;
     } finally {
       held?.capture.finish(true);
-      if (!this.#lost) this.#runtime.resume();
+      if (!this.#lost) this.#runtime.resume("finish");
     }
   }
 
@@ -238,8 +243,10 @@ export class UserspaceSnapshotSession {
     const manifest = decodeSnapshotManifest(value["manifest"]);
     const rootfs = decodePreparedUserspaceRootfs(value["rootfs"]);
     assertImageNativeUtilities(rootfs.nativeUtilities);
-    if (manifest.schema !== USERSPACE_SNAPSHOT_SCHEMA || manifest.id !== snapshot.id || manifest.createdAt !== snapshot.createdAt
+    if (!isUserspaceManifest(manifest) || manifest.id !== snapshot.id || manifest.createdAt !== snapshot.createdAt
       || rootfs.rootTreeSha256 !== manifest.rootfs.rootTreeSha256
+      || (rootfs.cpuProfile === "android-arm64") !== (manifest.compatibility.target === "android-arm64")
+      || (manifest.compatibility.target ?? "x86-64") !== (this.#runtime.target ?? "x86-64")
       || manifest.compatibility.memoryBytes !== this.#runtime.memoryBytes) {
       throw new VMError("FEATURE_NOT_AVAILABLE", "Native checkpoint does not fit this runtime", { reason: "snapshot-incompatible" });
     }

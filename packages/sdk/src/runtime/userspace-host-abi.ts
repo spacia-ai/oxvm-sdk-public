@@ -37,12 +37,18 @@ export interface UserspaceNetworkHostRequest {
   readonly operation: UserspaceNetworkOperation;
 }
 
+export interface UserspaceDurabilityVolumeRequirement {
+  readonly volumeId: number;
+  readonly revision: bigint;
+}
+
 export interface UserspaceDurabilityHostRequest {
   readonly kind: "durability";
   readonly generation: bigint;
   readonly id: bigint;
   readonly workspace?: bigint;
   readonly root?: bigint;
+  readonly volumes?: readonly UserspaceDurabilityVolumeRequirement[];
 }
 export type UserspaceDurabilityHostCompletion =
   | { readonly kind: "ok" }
@@ -72,11 +78,13 @@ export function decodeUserspaceHostRequest(bytes: Uint8Array): UserspaceHostRequ
   }
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const version = view.getUint16(4, true);
+  const flags = view.getUint16(6, true);
   const headerLength = version === 1 ? 44 : version === 2 ? 76 : version === 3 ? 92 : 0;
   const pathLength = view.getUint32(36, true);
+  const unverifiedRanged = version === 3 && flags === 1;
   if (
     headerLength === 0
-    || view.getUint16(6, true) !== 0
+    || (flags !== 0 && !unverifiedRanged)
     || view.getUint32(8, true) !== bytes.byteLength - 12
     || pathLength === 0
     || pathLength > 4096
@@ -107,13 +115,14 @@ export function decodeUserspaceHostRequest(bytes: Uint8Array): UserspaceHostRequ
     throw malformedHostRequest();
   }
   if (!path.startsWith("/") || path.includes("\0")) throw malformedHostRequest();
+  if (unverifiedRanged && !path.startsWith("/__oxvm_volume__/")) throw malformedHostRequest();
   return {
     kind: "storage",
     generation: view.getBigUint64(12, true),
     id: view.getBigUint64(20, true),
     path,
     expectedBytes: Number(expected),
-    ...(version >= 2 ? { expectedSha256: hex(bytes.subarray(40, 72)) } : {}),
+    ...(version >= 2 && !unverifiedRanged ? { expectedSha256: hex(bytes.subarray(40, 72)) } : {}),
     offset: Number(offset),
     length: Number(length),
   };
@@ -308,18 +317,46 @@ function hexBytes(value: string): Uint8Array<ArrayBuffer> {
 }
 
 function decodeDurabilityHostRequest(bytes: Uint8Array): UserspaceDurabilityHostRequest {
-  if (bytes.byteLength !== 48) throw malformedHostRequest();
+  if (bytes.byteLength < 48) throw malformedHostRequest();
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const version = view.getUint16(4, true);
   const flags = view.getUint16(6, true);
+  const payloadLength = view.getUint32(8, true);
   const generation = view.getBigUint64(12, true), id = view.getBigUint64(20, true);
   const workspace = view.getBigUint64(28, true), root = view.getBigUint64(36, true);
-  if (view.getUint16(4, true) !== 1 || flags === 0 || flags > 3
-    || view.getUint32(8, true) !== 36 || view.getUint32(44, true) !== 0
+  if (
+    (version !== 1 && version !== 2)
+    || flags === 0
+    || (version === 1 && (flags > 3 || bytes.byteLength !== 48 || payloadLength !== 36))
+    || (version === 2 && ((flags & 4) === 0 || flags > 7 || payloadLength !== bytes.byteLength - 12))
+    || view.getUint32(44, true) !== 0
     || generation === 0n || id === 0n
     || ((flags & 1) === 0 && workspace !== 0n) || ((flags & 2) === 0 && root !== 0n)
-    || workspace === 0xffff_ffff_ffff_ffffn || root === 0xffff_ffff_ffff_ffffn) throw malformedHostRequest();
-  return { kind: "durability", generation, id,
-    ...((flags & 1) !== 0 ? { workspace } : {}), ...((flags & 2) !== 0 ? { root } : {}) };
+    || workspace === 0xffff_ffff_ffff_ffffn || root === 0xffff_ffff_ffff_ffffn
+  ) throw malformedHostRequest();
+  let volumes: UserspaceDurabilityVolumeRequirement[] | undefined;
+  if (version === 2) {
+    if (bytes.byteLength < 52) throw malformedHostRequest();
+    const count = view.getUint32(48, true);
+    if (count === 0 || count > 16 || bytes.byteLength !== 52 + count * 12) throw malformedHostRequest();
+    volumes = [];
+    let cursor = 52;
+    for (let i = 0; i < count; i += 1) {
+      const volumeId = view.getUint32(cursor, true);
+      const revision = view.getBigUint64(cursor + 4, true);
+      if (volumeId < 1 || volumeId > 16 || revision === 0xffff_ffff_ffff_ffffn) throw malformedHostRequest();
+      volumes.push({ volumeId, revision });
+      cursor += 12;
+    }
+  }
+  return {
+    kind: "durability",
+    generation,
+    id,
+    ...((flags & 1) !== 0 ? { workspace } : {}),
+    ...((flags & 2) !== 0 ? { root } : {}),
+    ...(volumes === undefined ? {} : { volumes }),
+  };
 }
 
 export function encodeUserspaceDurabilityHostCompletion(generation: bigint, id: bigint,

@@ -14,5 +14,7 @@ it("validates the private shared family flag and preserves its exact buffer", ()
     Atomics.store(new Int32Array(shared), 0, 2);
     expect(() => decodeThreadMetadata({ ...base, autoSelectFamily: shared })).toThrow();
     expect(() => decodeThreadMetadata({ ...base, autoSelectFamily: null, extra: true })).toThrow();
+    expect(decodeThreadMetadata({ ...base, autoSelectFamily: null, execArgv: ["-e", "1"] }, "thread").execArgv).toEqual(["-e", "1"]);
+    expect(() => decodeThreadMetadata({ ...base, autoSelectFamily: null, execArgv: ["-e", "1"] }, "fork")).toThrow();
   } finally { channel.port1.close(); channel.port2.close(); }
 });

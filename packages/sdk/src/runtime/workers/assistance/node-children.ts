@@ -5,6 +5,7 @@ import { ASSISTANCE_LIMITS, decodeAssistanceOperation } from "../../protocol/ass
 import type { ProcessChildEvent } from "./process-io.js";
 import type { AsyncContext } from "./async-context.js";
 import type { ProcessRuntimeIO } from "./process-io.js";
+import { unavailableNodeApi } from "./node-capability.js";
 import { nodeResult } from "./node-file-operations.js";
 import { bindAsyncEvents, EventEmitter, Readable, createOutputStream, streamError, type Writable } from "./node-streams.js";
 
@@ -61,7 +62,7 @@ function environmentText(entry: unknown): string {
 }
 
 export function createNativeChildren(
-  io: Pick<ProcessRuntimeIO, "call" | "callSync" | "setChildEvents" | "spawnSync">, context: AsyncContext,
+  io: Pick<ProcessRuntimeIO, "call" | "callSync" | "setChildEvents" | "spawnSync" | "spawnDetachedSync">, context: AsyncContext,
   env: Readonly<Record<string, string>>,
   scheduler?: ProcessScheduler,
 ): { readonly ChildProcess: new () => NativeChildHandle; readonly spawn: (...args: unknown[]) => NativeChildHandle; readonly spawnService: (...args: unknown[]) => PipedChildHandle; readonly hasPending: boolean; idle(): Promise<void> } {
@@ -281,12 +282,13 @@ export function createNativeChildren(
     if (options["windowsVerbatimArguments"] !== undefined && typeof options["windowsVerbatimArguments"] !== "boolean") throw new TypeError("Invalid windowsVerbatimArguments option");
     const shell = options["shell"];
     if (shell !== undefined && typeof shell !== "boolean" && typeof shell !== "string") throw new TypeError("Invalid child shell");
-    // Every native child already lives in its own retired process group; a
-    // detached child needs no session change and is admitted as such.
     if (options["detached"] !== undefined && typeof options["detached"] !== "boolean") throw new TypeError("Invalid detached option");
     const pipes = spawnPipes(options["stdio"]);
     const inherited = Object.values(pipes).includes("inherit");
-    if (inherited && io.spawnSync === undefined) throw new VMError("FEATURE_NOT_AVAILABLE", "Inherited child stdio is unavailable in this transport");
+    const detached = options["detached"] === true;
+    const launch = detached ? io.spawnDetachedSync : inherited ? io.spawnSync : undefined;
+    if (detached && launch === undefined) return unavailableNodeApi("child_process.spawn(detached)");
+    if (inherited && launch === undefined) throw new VMError("FEATURE_NOT_AVAILABLE", "Inherited child stdio is unavailable in this transport");
     const directory = options["cwd"] ?? ".";
     if (typeof directory !== "string") throw new TypeError("Invalid child cwd");
     const direct = decodeAssistanceOperation({ kind: "spawn", command: args[0], args: arguments_,
@@ -303,7 +305,7 @@ export function createNativeChildren(
     try {
       // Linux must create the child before JavaScript can change cwd or other
       // inherited process state. Pipes and lifecycle notifications stay async.
-      const value = nodeResult(inherited && io.spawnSync !== undefined ? io.spawnSync(operation, {
+      const value = nodeResult(launch !== undefined ? launch.call(io, operation, {
         stdin: pipes.stdin === "inherit" ? "inherit" : "pipe", stdout: pipes.stdout === "inherit" ? "inherit" : "pipe", stderr: pipes.stderr === "inherit" ? "inherit" : "pipe",
       }) : io.callSync(operation));
       if (value.kind !== "spawned") throw new VMError("PROTOCOL_ERROR", "Invalid native spawn completion");

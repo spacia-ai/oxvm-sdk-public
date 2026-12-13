@@ -1,6 +1,6 @@
 import type { SnapshotCompatibility, SnapshotInfo, SnapshotMachine, SnapshotResumability } from "../protocol.js";
 import type { CatalogEntry } from "./snapshot-catalog.js";
-import { isZeroChunk, manifestObjects, snapshotMode, USERSPACE_SNAPSHOT_SCHEMA, type SnapshotManifest } from "./snapshot-manifest.js";
+import { isZeroChunk, manifestObjects, snapshotMode, isUserspaceManifest, type SnapshotManifest } from "./snapshot-manifest.js";
 
 const MIB = 1024 * 1024;
 
@@ -8,7 +8,7 @@ const MIB = 1024 * 1024;
 export interface ListingContext {
   readonly machine: SnapshotMachine;
   /** The managed profile this VM runs; undefined for a VM booted from its own kernel. */
-  readonly image: { readonly id: string } | undefined;
+  readonly image: { readonly id: string; readonly cpuProfile?: string } | undefined;
   /** Identities of the managed images whose base is kept in this browser. */
   readonly cachedImages: ReadonlySet<string>;
 }
@@ -47,8 +47,8 @@ function describe(manifest: SnapshotManifest, owners: ReadonlyMap<string, number
     kind: manifest.kind,
     ...(manifest.label === undefined ? {} : { label: manifest.label }),
     capturedAtUnixMs: manifest.capturedAtUnixMs,
-    profile: manifest.schema === USERSPACE_SNAPSHOT_SCHEMA ? manifest.rootfs.image : disk?.origin === "managed" ? { id: disk.image.id, version: disk.image.version } : null,
-    bytes: { ram: manifest.schema === USERSPACE_SNAPSHOT_SCHEMA ? manifest.payloads.bytes : manifest.ram.reduce((total, chunk) => total + chunk.bytes, 0), disk: manifest.schema === USERSPACE_SNAPSHOT_SCHEMA ? (manifest.durable?.root?.bytes ?? 0) + (manifest.durable?.workspace?.snapshot.bytes ?? 0) + (manifest.durable?.workspace?.delta.bytes ?? 0) : diskBytes, unique },
+    profile: isUserspaceManifest(manifest) ? manifest.rootfs.image : disk?.origin === "managed" ? { id: disk.image.id, version: disk.image.version } : null,
+    bytes: { ram: isUserspaceManifest(manifest) ? manifest.payloads.bytes : manifest.ram.reduce((total, chunk) => total + chunk.bytes, 0), disk: isUserspaceManifest(manifest) ? (manifest.durable?.root?.bytes ?? 0) + (manifest.durable?.workspace?.snapshot.bytes ?? 0) + (manifest.durable?.workspace?.delta.bytes ?? 0) : diskBytes, unique },
     resumable: compatibility(manifest, context),
   };
 }
@@ -56,9 +56,10 @@ function describe(manifest: SnapshotManifest, owners: ReadonlyMap<string, number
 /** Whether a readable restore point can run in the VM `context` describes, or the first reason not. */
 export function compatibility(manifest: SnapshotManifest, context: ListingContext): SnapshotCompatibility {
   if (snapshotMode(manifest) !== (context.machine.mode ?? "system")) return "runtime-mismatch";
-  if (manifest.schema === USERSPACE_SNAPSHOT_SCHEMA) {
+  if (isUserspaceManifest(manifest)) {
     if (manifest.compatibility.memoryBytes !== context.machine.memoryMiB * MIB) return "machine-mismatch";
     if (manifest.rootfs.image.id !== context.image?.id) return "profile-mismatch";
+    if ((manifest.compatibility.target === "android-arm64") !== (context.image.cpuProfile === "android-arm64")) return "machine-mismatch";
     if (!context.cachedImages.has(manifest.rootfs.rootTreeSha256)) return "base-missing";
     return true;
   }

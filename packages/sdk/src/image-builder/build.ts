@@ -8,7 +8,7 @@ import { defineImage } from "../image.js";
 import { decodeSHA256 } from "../values.js";
 import type { RuntimeMode } from "../values.js";
 import { VMError } from "../runtime/errors.js";
-import { canonicalUserspaceRootfsBytes, decodeUserspaceRootfsManifest, isUserspaceWorkspacePath, userspaceTreeIdentity } from "../runtime/userspace-rootfs.js";
+import { ANDROID_ARM64_ROOTFS_SCHEMA, USERSPACE_ROOTFS_SCHEMA, canonicalUserspaceRootfsBytes, decodeUserspaceRootfsManifest, isUserspaceWorkspacePath, userspaceTreeIdentity } from "../runtime/userspace-rootfs.js";
 import type { UserspaceRootfsEntry } from "../runtime/userspace-rootfs.js";
 import type { FileOwnership } from "../runtime/workspace-record.js";
 import { canonicalManagedImageBytes, decodeManagedImageManifest } from "../runtime/managed-image.js";
@@ -89,7 +89,9 @@ async function buildImageOnce(input: ImageRecipe, options: BuildImageOptions, re
       options.onProgress?.({ phase: "build-rootfs" });
       const source = recipe.source.kind === "boot-files" ? undefined : await materializeSource(recipe.source, sourceStaging, options, state);
       options.onProgress?.({ phase: "validate-files" });
-      const collected = source === undefined ? undefined : await collectRootfs(source.root, recipe.mode === "userspace" ? bundle : undefined, options.signal, source.metadata, forbidden);
+      const android = recipe.cpuProfile === "android-arm64";
+      const architecture = android ? "aarch64" : "x86_64";
+      const collected = source === undefined ? undefined : await collectRootfs(source.root, recipe.mode === "userspace" ? bundle : undefined, options.signal, source.metadata, forbidden, architecture);
       // The tree and workspace identities below are computed from these final Userspace entries.
       const tree = collected === undefined || recipe.mode !== "userspace" ? collected
         : { ...collected, entries: userspaceEntries(collected.entries, recipe.sourceDateEpoch ?? 0, recipe.workspace?.ownership ?? DEFAULT_USER) };
@@ -114,14 +116,15 @@ async function buildImageOnce(input: ImageRecipe, options: BuildImageOptions, re
       if (recipe.mode === "userspace") {
         if (tree === undefined) throw new VMError("PROTOCOL_ERROR", "Userspace rootfs is absent");
         const regular = new Set(tree.entries.filter(entry => entry.type === "file").map(entry => entry.path));
-        const muslLoader = [...regular].find(path => /(^|\/)ld-musl-x86_64\.so\.1$/u.test(path));
-        const glibcLoader = [...regular].find(path => /(^|\/)ld-linux-x86-64\.so\.2$/u.test(path));
-        manifest = { schemaVersion: 6, kind: "linux-user-rootfs", id: recipe.id, version: recipe.version, architecture: "x86_64", cpuProfile: recipe.cpuProfile ?? "x86-64-v2", sourceDateEpoch: recipe.sourceDateEpoch ?? 0,
+        const muslLoader = [...regular].find(path => (android ? /(^|\/)ld-musl-aarch64\.so\.1$/u : /(^|\/)ld-musl-x86_64\.so\.1$/u).test(path));
+        const glibcLoader = android ? undefined : [...regular].find(path => /(^|\/)ld-linux-x86-64\.so\.2$/u.test(path));
+        manifest = { schemaVersion: android ? ANDROID_ARM64_ROOTFS_SCHEMA : 6, kind: "linux-user-rootfs", id: recipe.id, version: recipe.version, architecture, cpuProfile: recipe.cpuProfile ?? "x86-64-v2", sourceDateEpoch: recipe.sourceDateEpoch ?? 0,
+          ...(android ? { androidApi: 37, pageBytes: 4096 } : {}),
           ...identity, resources: { memoryMiB: recipe.resources?.memoryMiB ?? 1024, ...(recipe.resources?.maxProcesses === undefined ? {} : { maxProcesses: recipe.resources.maxProcesses }) }, fileCount: tree.entries.length, totalBytes: tree.blobs.reduce((sum, blob) => sum + blob.bytes, 0),
           blobs: tree.blobs.map(blob => ({ bytes: blob.bytes, sha256: blob.sha256, url: `./blobs/${blob.sha256}` })), entries: tree.entries,
           runtimes: { ...(muslLoader === undefined ? {} : { muslLoader }), ...(glibcLoader === undefined ? {} : { glibcLoader }), supportingFiles: [] }, provenance };
         const packs = await buildRootfsPacks(bundle, manifest, url, options.signal, { kind: "locality", first: recipe.packFirst ?? [] });
-        manifest = { ...record(manifest, "rootfs authoring manifest"), schemaVersion: 9, packs,
+        manifest = { ...record(manifest, "rootfs authoring manifest"), schemaVersion: android ? ANDROID_ARM64_ROOTFS_SCHEMA : USERSPACE_ROOTFS_SCHEMA, packs,
           ...(recipe.nativeUtilities === undefined ? {} : { nativeUtilities: recipe.nativeUtilities }) };
         canonical = canonicalUserspaceRootfsBytes(decodeUserspaceRootfsManifest(manifest, url));
       } else {

@@ -15,7 +15,7 @@ describe("trace47 original filter cleanup", () => {
   });
 
   it.each(FILTER_PHASES)("rejects downgraded, premature and mixed phase %s", phase => {
-    for (const version of [41, 42, 43, 44, 45, 46, USERSPACE_SYSCALL_TRACE_VERSION + 1]) {
+    for (const version of [41, 42, 43, 44, 45, 46, USERSPACE_SYSCALL_TRACE_VERSION + 2]) {
       const bytes = filterTrace(phase); new DataView(bytes.buffer).setUint16(4, version, true);
       expect(() => decodeUserspaceSyscallTrace(bytes)).toThrow();
     }

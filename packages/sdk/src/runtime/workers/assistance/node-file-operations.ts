@@ -8,9 +8,39 @@ import type { AssistanceResult } from "../../protocol/assistance-reply.js";
 import { fileURLToPath } from "./node-url.js";
 import { invalidValue } from "./node-util-validators.ts";
 
+/** Optional Userspace-only compound VFS step yielded when a caller supplies a `CompoundFilePort`.
+ * System mode never supplies one and never receives these steps; `protocol/assistance.ts` stays unchanged. */
+export type CompoundFileStep =
+  | { readonly kind: "compound-read-file"; readonly path: string; readonly flags: number; readonly maxBytes: number }
+  | { readonly kind: "compound-write-file"; readonly path: string; readonly flags: number; readonly mode: number; readonly flush: boolean; readonly bytes: Uint8Array }
+  | { readonly kind: "compound-remove-tree"; readonly path: string; readonly recursive: boolean; readonly force: boolean; readonly maxNodes: number };
+
+export type CompoundFileReply =
+  | { readonly kind: "compound-read-complete"; readonly bytes: Uint8Array }
+  | { readonly kind: "compound-read-fallback"; readonly fd: number }
+  | { readonly kind: "compound-write-complete"; readonly written: number }
+  | { readonly kind: "compound-remove-done"; readonly removed: number }
+  | { readonly kind: "compound-remove-more"; readonly removed: number }
+  | Extract<AssistanceResult, { kind: "error" }>;
+
+export interface CompoundFilePort {
+  callSync(step: CompoundFileStep): CompoundFileReply;
+  call(step: CompoundFileStep): Promise<CompoundFileReply>;
+}
+
+export type FileStep = AssistanceOperation | CompoundFileStep;
+export type FileStepReply = AssistanceResult | CompoundFileReply;
+
+export function isCompoundFileStep(step: FileStep): step is CompoundFileStep {
+  return step.kind === "compound-read-file" || step.kind === "compound-write-file" || step.kind === "compound-remove-tree";
+}
+
+const COMPOUND_MAX_IO_BYTES = 1024 * 1024;
+const COMPOUND_MAX_REMOVE_NODES = 4096;
+
 /** One Linux operation program is driven by either the synchronous mailbox or
  * asynchronous completion. Both forms retain identical validation and cleanup. */
-export type FileOperation<Result> = Generator<AssistanceOperation, Result, AssistanceResult>;
+export type FileOperation<Result> = Generator<FileStep, Result, FileStepReply>;
 /** Linux x86-64 `open(2)` flag values, which are the ones Node's `fs.constants` holds in the guest. */
 const O = Object.freeze({ O_RDONLY: 0, O_WRONLY: 1, O_RDWR: 2, O_CREAT: 0o100, O_EXCL: 0o200, O_NOCTTY: 0o400, O_TRUNC: 0o1000, O_APPEND: 0o2000, O_NONBLOCK: 0o4000,
   O_DSYNC: 0o10000, O_DIRECT: 0o40000, O_DIRECTORY: 0o200000, O_NOFOLLOW: 0o400000, O_NOATIME: 0o1000000, O_SYNC: 0o4010000 });
@@ -20,22 +50,30 @@ const flags = ["r", "r+", "w", "w+", "wx", "wx+", "a", "a+", "ax", "ax+"];
 const flagBits = [O.O_RDONLY, O.O_RDWR, O.O_WRONLY | O.O_CREAT | O.O_TRUNC, O.O_RDWR | O.O_CREAT | O.O_TRUNC,
   O.O_WRONLY | O.O_CREAT | O.O_TRUNC | O.O_EXCL, O.O_RDWR | O.O_CREAT | O.O_TRUNC | O.O_EXCL, O.O_WRONLY | O.O_CREAT | O.O_APPEND, O.O_RDWR | O.O_CREAT | O.O_APPEND,
   O.O_WRONLY | O.O_CREAT | O.O_APPEND | O.O_EXCL, O.O_RDWR | O.O_CREAT | O.O_APPEND | O.O_EXCL];
+/** Modes 0..9 are shared with the system broker. Only the in-worker Linux adapter
+ * accepts the non-truncating copy destination (10) and atomic O_NOFOLLOW variants. */
+export interface FileOpenModes { readonly copy: 10; readonly noFollow?: true }
+export const nativeOpenFlags: readonly number[] = Object.freeze([
+  ...flagBits, O.O_WRONLY | O.O_CREAT, ...flagBits.map(bits => bits | O.O_NOFOLLOW),
+]);
 /** Bits that change nothing here: no descriptor is inherited across exec, none becomes a controlling terminal, and offsets are 64-bit. */
 const IGNORED_OPEN_BITS = 0o2000000 /* O_CLOEXEC */ | O.O_NOCTTY | 0o100000 /* O_LARGEFILE */;
 const S_IFMT = 0o170000, S_IFDIR = 0o040000;
 
 /** Numeric `open` flags as one of the ten operations, with whether the caller also required a directory. A combination no
  * flag string names is a limitation of the file service, so the program is remembered and next runs in Linux. */
-function numericFlags(value: number): { readonly index: number; readonly directory: boolean } {
+function numericFlags(value: number, modes?: FileOpenModes): { readonly index: number; readonly directory: boolean } {
   if (!Number.isInteger(value) || value < 0 || value > 0xffff_ffff) throw Object.assign(new RangeError(`The value of "flags" is out of range. It must be an integer >= 0 && <= 4294967295. Received ${String(value)}`), { code: "ERR_OUT_OF_RANGE" });
   const meaningful = value & ~IGNORED_OPEN_BITS, directory = (meaningful & O.O_DIRECTORY) !== 0;
   // Opening a directory never blocks, so O_NONBLOCK asks nothing more once the target is known to be one.
-  const index = flagBits.indexOf(meaningful & ~(directory ? O.O_DIRECTORY | O.O_NONBLOCK : 0));
+  // Never replace O_NOFOLLOW with a separate path check. A stat would follow the last link.
+  const table = modes?.noFollow === true && !directory && (meaningful & O.O_NOFOLLOW) !== 0 ? nativeOpenFlags : flagBits;
+  const index = table.indexOf(meaningful & ~(directory ? O.O_DIRECTORY | O.O_NONBLOCK : 0));
   if (index === -1 || (directory && index !== 0)) throw lateFailureError("unavailable-builtin", `fs.open flags 0o${value.toString(8)} are not supported`, "node:fs open flags");
   return { index, directory };
 }
 
-export function createFileOperations(cwd: () => string, asynchronous = false, copyOpenMode?: 10) {
+export function createFileOperations(cwd: () => string, asynchronous = false, openModes?: FileOpenModes, compound = false) {
   function* perform(operation: AssistanceOperation): FileOperation<AssistanceResult> {
     if (("path" in operation && operation.path === "") || ("destination" in operation && operation.destination === "")) {
       const syscall = (operation.kind === "readdir" || operation.kind === "readdir-entries") ? "scandir" : operation.kind === "truncate" ? "open" : operation.kind;
@@ -44,7 +82,24 @@ export function createFileOperations(cwd: () => string, asynchronous = false, co
         ...("destination" in operation ? { dest: operation.destination } : {}) });
     }
     const result = yield operation;
+    if (result.kind === "compound-read-complete" || result.kind === "compound-read-fallback"
+      || result.kind === "compound-write-complete" || result.kind === "compound-remove-done" || result.kind === "compound-remove-more") {
+      throw mismatch();
+    }
     return nodeResult(result.kind === "error" && (operation.kind === "readdir" || operation.kind === "readdir-entries") ? { ...result, syscall: "scandir" } : result);
+  }
+  function* performCompound(step: CompoundFileStep): FileOperation<CompoundFileReply> {
+    if (step.path === "") {
+      if (step.kind === "compound-remove-tree" && step.force) return { kind: "compound-remove-done", removed: 0 };
+      const syscall = step.kind === "compound-remove-tree" ? "lstat" : "open";
+      throw Object.assign(new Error(`ENOENT: ${syscall}`), { errno: -2, code: "ENOENT", syscall, path: "" });
+    }
+    const result = yield step;
+    if (result.kind === "error" || result.kind === "compound-read-complete" || result.kind === "compound-read-fallback"
+      || result.kind === "compound-write-complete" || result.kind === "compound-remove-done" || result.kind === "compound-remove-more") {
+      return result;
+    }
+    throw mismatch();
   }
   function* unit(operation: AssistanceOperation): FileOperation<void> {
     if ((yield* perform(operation)).kind !== "unit") throw mismatch();
@@ -57,7 +112,7 @@ export function createFileOperations(cwd: () => string, asynchronous = false, co
     return decoded;
   }
   function* open(value: unknown, flag: unknown = "r", mode: unknown = 0o666): FileOperation<number> {
-    const selected = typeof flag === "number" ? numericFlags(flag) : { index: typeof flag === "string" ? flags.indexOf(flag) : -1, directory: false };
+    const selected = typeof flag === "number" ? numericFlags(flag, openModes) : { index: typeof flag === "string" ? flags.indexOf(flag) : -1, directory: false };
     if (selected.index === -1) throw new TypeError("Unsupported open flags");
     const target = path(value);
     if (selected.directory) {
@@ -92,7 +147,10 @@ export function createFileOperations(cwd: () => string, asynchronous = false, co
     // current position; fs.writeSync(fd, text, "utf8"), as sonic-boom calls it, is such a call.
     let cursor = positionValue(text ? (typeof offset === "number" || typeof offset === "bigint" ? offset : null) : position), written = 0;
     do {
-      const bytes = new Uint8Array(source.subarray(begin + written, begin + Math.min(count, written + ASSISTANCE_LIMITS.chunk)));
+      const slice = source.subarray(begin + written, begin + Math.min(count, written + ASSISTANCE_LIMITS.chunk));
+      const bytes: Uint8Array<ArrayBuffer> = !asynchronous && slice.buffer instanceof ArrayBuffer
+        ? new Uint8Array(slice.buffer, slice.byteOffset, slice.byteLength)
+        : new Uint8Array(slice);
       const result = yield* perform({ kind: "write", fd: descriptor(fd), bytes, offset: cursor });
       if (result.kind !== "written" || result.count > bytes.length) throw mismatch();
       written += result.count; if (cursor !== null) cursor += BigInt(result.count);
@@ -116,29 +174,57 @@ export function createFileOperations(cwd: () => string, asynchronous = false, co
     yield* close(fd);
     return result;
   }
+  function* readFdStream(fd: number, stop: (() => void) | undefined): FileOperation<Buffer> {
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    for (;;) {
+      const chunk = new Uint8Array(ASSISTANCE_LIMITS.chunk);
+      const count = yield* read(fd, chunk, 0, chunk.length);
+      if (count === 0) break;
+      stop?.();
+      chunks.push(chunk.subarray(0, count));
+      total += count;
+    }
+    return Buffer.concat(chunks, total);
+  }
   /** `abortable` is false for the synchronous calls, where Node does not look at `signal`. */
   function* readFile(value: unknown, options: unknown, abortable: boolean): FileOperation<Buffer | string> {
     const selected = contentOptions(options, "r"), stop = abortable ? abortCheck(options) : undefined;
     stop?.();
-    const bytes = yield* withFile(value, selected.flag, function* (fd): FileOperation<Buffer> {
-      const chunks: Uint8Array[] = [];
-      let total = 0;
-      for (;;) {
-        const chunk = new Uint8Array(ASSISTANCE_LIMITS.chunk);
-        const count = yield* read(fd, chunk, 0, chunk.length);
-        if (count === 0) break;
+    if (compound && typeof value !== "number") {
+      const target = path(value), flagIndex = flags.indexOf(selected.flag);
+      if (flagIndex === -1) throw new TypeError("Unsupported open flags");
+      const reply = yield* performCompound({ kind: "compound-read-file", path: target, flags: flagIndex, maxBytes: COMPOUND_MAX_IO_BYTES });
+      if (reply.kind === "error") nodeResult(reply);
+      if (reply.kind === "compound-read-complete") {
         stop?.();
-        chunks.push(chunk.subarray(0, count));
-        total += count;
+        const bytes = reply.bytes.buffer instanceof ArrayBuffer
+          ? Buffer.from(reply.bytes.buffer, reply.bytes.byteOffset, reply.bytes.byteLength)
+          : Buffer.from(reply.bytes);
+        return selected.encoding === null ? bytes : bytes.toString(selected.encoding);
       }
-      return Buffer.concat(chunks, total);
-    });
+      if (reply.kind === "compound-read-fallback") {
+        const bytes = yield* closeAfter(reply.fd, fd => readFdStream(fd, stop));
+        return selected.encoding === null ? bytes : bytes.toString(selected.encoding);
+      }
+      throw mismatch();
+    }
+    const bytes = yield* withFile(value, selected.flag, fd => readFdStream(fd, stop));
     return selected.encoding === null ? bytes : bytes.toString(selected.encoding);
   }
   function* writeFile(value: unknown, data: unknown, options: unknown, flag: "w" | "a", abortable: boolean): FileOperation<void> {
     const selected = contentOptions(options, flag), stop = abortable ? abortCheck(options) : undefined;
     stop?.();
     const bytes = typeof data === "string" ? Buffer.from(data, selected.encoding ?? "utf8") : binary(data);
+    if (compound && typeof value !== "number" && bytes.length <= COMPOUND_MAX_IO_BYTES) {
+      const target = path(value), flagIndex = flags.indexOf(selected.flag);
+      if (flagIndex === -1) throw new TypeError("Unsupported open flags");
+      const reply = yield* performCompound({ kind: "compound-write-file", path: target, flags: flagIndex, mode: selected.mode, flush: selected.flush, bytes });
+      if (reply.kind === "error") nodeResult(reply);
+      if (reply.kind !== "compound-write-complete") throw mismatch();
+      if (reply.written !== bytes.length) throw Object.assign(new Error("EIO: write made no progress"), { errno: -5, code: "EIO", syscall: "write" });
+      return;
+    }
     yield* withFile(value, selected.flag, function* (fd): FileOperation<void> {
       let offset = 0;
       while (offset < bytes.length) {
@@ -178,14 +264,14 @@ export function createFileOperations(cwd: () => string, asynchronous = false, co
   }
   function* copyFile(source: unknown, destination: unknown, flags: unknown = 0): FileOperation<void> {
     // shortcut: system assistance needs a negotiated nontruncating write-create mode before enabling copyFile.
-    if (copyOpenMode === undefined) throw new VMError("FEATURE_NOT_AVAILABLE", "copyFile is not qualified by this file service");
+    if (openModes === undefined) throw new VMError("FEATURE_NOT_AVAILABLE", "copyFile is not qualified by this file service");
     const from = path(source), to = path(destination), selected = number(flags, 7);
     if ((selected & 4) !== 0) throw new VMError("FEATURE_NOT_AVAILABLE", "Forced copyFile reflinks are not qualified");
     try { yield* withFile(from, "r", function* (input): FileOperation<void> {
       const source = yield* perform({ kind: "fstat", fd: input });
       if (source.kind !== "stat") throw mismatch();
       if ((source.stat.mode & 0o170000) === 0o040000) throw Object.assign(new Error("EISDIR: copyfile"), { code: "EISDIR", errno: -21, syscall: "copyfile", path: from, dest: to });
-      const opened = yield* perform({ kind: "open", path: to, flags: (selected & 1) !== 0 ? 4 : copyOpenMode, mode: source.stat.mode & 0o777 });
+      const opened = yield* perform({ kind: "open", path: to, flags: (selected & 1) !== 0 ? 4 : openModes.copy, mode: source.stat.mode & 0o777 });
       if (opened.kind !== "opened") throw mismatch();
       const destination = { mutated: false };
       try {
@@ -274,6 +360,24 @@ export function createFileOperations(cwd: () => string, asynchronous = false, co
     return [...result.names].sort(compareNames);
   }
   function* removeTree(requested: string, recursive: boolean, force: boolean): FileOperation<void> {
+    if (compound) {
+      for (;;) {
+        const reply = yield* performCompound({ kind: "compound-remove-tree", path: requested, recursive, force, maxNodes: COMPOUND_MAX_REMOVE_NODES });
+        if (reply.kind === "compound-remove-done") return;
+        if (reply.kind === "compound-remove-more") continue;
+        if (reply.kind === "error") {
+          if (!recursive && reply.syscall === "rm" && reply.errno === 21) {
+            const failing = reply.path ?? requested;
+            throw Object.assign(new Error(`Path is a directory: rm returned EISDIR (is a directory) ${failing}`), {
+              name: "SystemError", code: "ERR_FS_EISDIR", errno: 21, syscall: "rm", path: failing,
+              info: { code: "EISDIR", message: "is a directory", path: failing, syscall: "rm", errno: 21 },
+            });
+          }
+          nodeResult(reply);
+        }
+        throw mismatch();
+      }
+    }
     const pending = [{ path: requested, directory: false }];
     while (pending.length !== 0) {
       const current = pending.pop(); if (current === undefined) throw mismatch();
@@ -418,7 +522,17 @@ function directoryOptions(options: unknown): { readonly typed: boolean; readonly
   checkEncoding(encoding);
   return { typed, recursive: deep };
 }
-function compareNames(left: string, right: string): number { return Buffer.compare(Buffer.from(left), Buffer.from(right)); }
+function compareNames(left: string, right: string): number {
+  const length = Math.min(left.length, right.length);
+  for (let index = 0; index < length; index += 1) {
+    const a = left.charCodeAt(index), b = right.charCodeAt(index);
+    if (a !== b) {
+      if (a >= 0xd800 || b >= 0xd800) return Buffer.compare(Buffer.from(left), Buffer.from(right));
+      return a < b ? -1 : 1;
+    }
+  }
+  return left.length === right.length ? 0 : left.length < right.length ? -1 : 1;
+}
 
 function checked<Args extends unknown[], Result>(operation: (...args: Args) => FileOperation<Result>, minimum: number, maximum: number) {
   return (...args: Args): FileOperation<Result> => {

@@ -3,25 +3,76 @@ import assert from "node:assert/strict";
 import { JS_MAILBOX_BYTES, JS_PROCESS_PROTOCOL_VERSION, LinuxError, Reader, Writer } from "../../js-process/codec.js";
 import { LinuxClient } from "../../js-process/transport.js";
 import { NativeProcessIO } from "./process-io.js";
+import { createProcessKill } from "../assistance/node-process.js";
+import { processOperations } from "../../js-process/process.js";
 import { createNativeChildren } from "../assistance/node-children.js";
 import { createAsyncContext } from "../assistance/async-context.js";
 import { createInputStream } from "../assistance/node-streams.js";
 
-it("routes process.kill to Rust with the visible PID and preserves Linux errors", () => {
+it("routes signed kill targets through Rust without losing permission or existence errors", () => {
   const channel = new MessageChannel(), client = new LinuxClient(channel.port1, new SharedArrayBuffer(JS_MAILBOX_BYTES));
   const io = new NativeProcessIO(client, { post() {}, failed(error) { throw error; }, externalPending: () => false });
+  const kill = createProcessKill(io.signalProcess.bind(io));
+  const targets: number[][] = [];
   const signal = vi.spyOn(client, "sync").mockImplementation(operation => {
     expect(operation.number).toBe(62);
     const payload = new Reader(operation.payload);
-    expect(payload.u32()).toBe(42); expect(payload.u8()).toBe(2); payload.end();
+    targets.push([payload.u32() | 0, payload.u8()]); payload.end();
     return operation.decode({ value: 0n, bytes: new Uint8Array() });
   });
   try {
-    io.signalProcess(42, 2);
-    signal.mockImplementation(() => { throw new LinuxError(3); });
-    assert.throws(() => io.signalProcess(99, 0), { code: "ESRCH", errno: -3, syscall: "kill" });
-    assert.throws(() => io.signalProcess(-42, 2), { code: "FEATURE_NOT_AVAILABLE" });
-    assert.throws(() => io.signalProcess(42, 65), { code: "EINVAL" });
+    expect(kill(42, "SIGINT")).toBe(true);
+    expect(kill(-42)).toBe(true);
+    expect(kill(0, 0)).toBe(true);
+    expect(kill(-1, "SIGKILL")).toBe(true);
+    expect(targets).toEqual([[42, 2], [-42, 15], [0, 0], [-1, 9]]);
+    for (const invalid of [0x8000_0000, -0x8000_0001, 2 ** 32 - 1, 0.5, NaN]) {
+      assert.throws(() => kill(invalid, 0), { code: "ERR_INVALID_ARG_TYPE" });
+      expect(() => processOperations.signal(invalid, 0)).toThrow();
+    }
+    assert.throws(() => kill(-42, 65), { code: "EINVAL" });
+    expect(signal).toHaveBeenCalledTimes(4);
+    for (const [errno, code] of [[1, "EPERM"], [3, "ESRCH"], [22, "EINVAL"]] as const) {
+      signal.mockImplementationOnce(() => { throw new LinuxError(errno); });
+      assert.throws(() => kill(-99, 0), { code, errno: -errno, syscall: "kill" });
+    }
+  } finally { client.dispose(); channel.port2.close(); }
+});
+
+it("creates a detached session only on an engine with the negotiated operation", async () => {
+  const channel = new MessageChannel(), client = new LinuxClient(channel.port1, new SharedArrayBuffer(JS_MAILBOX_BYTES));
+  const failures: unknown[] = [], events = { post() {}, failed(error: unknown) { failures.push(error); }, externalPending: () => false };
+  let status = 7n << 8n;
+  const sync = vi.spyOn(client, "sync").mockImplementation(operation => {
+    if (operation.number === 62) {
+      const payload = new Reader(operation.payload);
+      expect(payload.u32() | 0).toBe(-10); expect(payload.u8()).toBe(9); payload.end();
+      status = 9n;
+      return operation.decode({ value: 0n, bytes: new Uint8Array() });
+    }
+    status = 7n << 8n;
+    return operation.decode({ value: 10n, bytes: new Writer().u32(20).u32(21).u32(22).finish() });
+  });
+  vi.spyOn(client, "call").mockImplementation(operation => Promise.resolve(operation.decode({ value: operation.number === 61 ? status : 0n, bytes: new Uint8Array() })));
+  try {
+    const legacy = createNativeChildren(new NativeProcessIO(client, events), createAsyncContext(), {});
+    assert.throws(() => legacy.spawn("/bin/true", [], { detached: true }), { code: "FEATURE_NOT_AVAILABLE" });
+    expect(sync).not.toHaveBeenCalled();
+    const io = new NativeProcessIO(client, { ...events, detachedSpawnVersion: 1 });
+    const runtime = createNativeChildren(io, createAsyncContext(), {});
+    for (const detached of [true, false]) {
+      const child = runtime.spawn("/bin/true", ["arg"], { detached, stdio: ["ignore", "pipe", "pipe"], env: { X: "ok" } });
+      expect(child.pid).toBe(10);
+      const closed = new Promise<unknown[]>(resolve => child.on("close", (...args: unknown[]) => resolve(args)));
+      if (detached) createProcessKill(io.signalProcess.bind(io))(-10, "SIGKILL");
+      expect(await closed).toEqual(detached ? [null, "SIGKILL"] : [7, null]);
+      expect([child.exitCode, child.signalCode]).toEqual(await closed);
+      await runtime.idle();
+    }
+    const calls = sync.mock.calls.map(([operation]) => operation);
+    expect(calls.map(op => op.number)).toEqual([65557, 62, 65538]);
+    expect(calls[0]?.payload).toEqual(calls[2]?.payload);
+    expect(failures).toEqual([]);
   } finally { client.dispose(); channel.port2.close(); }
 });
 

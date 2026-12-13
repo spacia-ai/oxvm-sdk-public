@@ -29,6 +29,10 @@ interface BlobReadOptions {
 }
 type SingleExtent = RootfsBlobIdentity & { readonly extent: RootfsPackExtent };
 type PackedBlob = RootfsPackIndex["blobs"][number];
+interface IndexedPack {
+  readonly blobs: ReadonlyMap<string, PackedBlob>;
+  readonly chunks: ReadonlyMap<string, RootfsBlobIdentity>;
+}
 interface SpanningFile {
   readonly blob: PackedBlob;
   readonly bytes: number;
@@ -57,6 +61,8 @@ export class RootfsPackCache {
   readonly #transports = new Map<string, UserspaceRootfsPacks>();
   readonly #manifests = new Map<string, UserspaceRootfsManifest>();
   readonly #transient = new Map<string, Uint8Array<ArrayBuffer>>();
+  readonly #indexLookups = new WeakMap<RootfsPackIndex, IndexedPack>();
+  readonly #artifactLookups = new WeakMap<UserspaceRootfsPacks, ReadonlyMap<string, Artifact>>();
   readonly #preparation: RootfsImagePreparation;
   #reads: Reads | undefined;
   #borrowed = 0;
@@ -238,7 +244,9 @@ export class RootfsPackCache {
         } catch (error: unknown) {
           active(workSignal);
           const failure = packAcquisitionFailure(error, chunk.sha256, stage);
-          if (stage === "write" && failure.code === "QUOTA_EXCEEDED") rememberChunk(this.#transient, chunk.sha256, body);
+          if (stage === "write" && (failure.code === "QUOTA_EXCEEDED" || preparation === "on-demand" && failure.code !== "ABORTED")) {
+            rememberChunk(this.#transient, chunk.sha256, body);
+          }
           throw failure;
         }
       };
@@ -359,6 +367,25 @@ export class RootfsPackCache {
       :(await this.#chunk(chunk,scoped,signal)).slice(extent.offset,end);
     if(bytes.length!==extent.bytes)throw damaged();active(signal);return bytes;
   }
+  #lookup(index: RootfsPackIndex): IndexedPack {
+    let cached = this.#indexLookups.get(index);
+    if (cached === undefined) {
+      cached = {
+        blobs: new Map(index.blobs.map(entry => [entry.sha256, entry])),
+        chunks: new Map(index.chunks.map(chunk => [chunk.sha256, chunk])),
+      };
+      this.#indexLookups.set(index, cached);
+    }
+    return cached;
+  }
+  #artifactsOf(delivery: UserspaceRootfsPacks): ReadonlyMap<string, Artifact> {
+    let cached = this.#artifactLookups.get(delivery);
+    if (cached === undefined) {
+      cached = new Map(delivery.artifacts.map(artifact => [artifact.sha256, artifact]));
+      this.#artifactLookups.set(delivery, cached);
+    }
+    return cached;
+  }
   /** A demand read may use verified delivery bytes after storage has refused a pack write. */
   async readBlob(manifest: UserspaceRootfsManifest, digest: string, blob: UserspaceRootfsBlob,
     { signal, missed, transient }: BlobReadOptions = {}): Promise<Uint8Array<ArrayBuffer> | undefined> {
@@ -366,10 +393,12 @@ export class RootfsPackCache {
     if (transient && (delivery === undefined || this.#network === undefined)) return undefined;
     const index = transient ? delivery?.index : this.#indexes.get(digest) ?? await this.index(manifest, digest) ?? delivery?.index;
     if (index === undefined) return undefined;
-    const artifacts = transient ? new Map(delivery?.artifacts.map(artifact => [artifact.sha256, artifact])) : undefined;
-    const descriptor=index.blobs.find(entry=>entry.sha256===blob.sha256);if(descriptor===undefined)return undefined;
+    const artifacts = transient && delivery !== undefined ? this.#artifactsOf(delivery) : undefined;
+    const lookup = this.#lookup(index);
+    const descriptor = lookup.blobs.get(blob.sha256);
+    if (descriptor === undefined) return undefined;
     const scoped = transient ? reads() : this.#reads ?? reads();
-    const chunks=new Map(index.chunks.map(chunk=>[chunk.sha256,chunk])),output=new Uint8Array(blob.bytes);
+    const { chunks } = lookup, output = new Uint8Array(blob.bytes);
     let current="";
     try {
       for(const extent of descriptor.extents) {
@@ -402,16 +431,28 @@ export class RootfsPackCache {
     const retire=()=>{if(retired)return;retired=true;this.#borrowed--;if(releaseLock!==undefined){const retiring=releaseLock();this.#retiring=Promise.all([this.#retiring,retiring]).then(()=>{});}};
     try {
     const index=this.#indexes.get(digest)??await this.index(manifest,digest)??this.#transports.get(digest)?.index;if(index===undefined)return undefined;
-    const descriptor=index.blobs.find(entry=>entry.sha256===blob.sha256);if(descriptor===undefined)return undefined;
-    const scoped=this.#reads??reads(),chunks=new Map(index.chunks.map(chunk=>[chunk.sha256,chunk]));
+    const lookup=this.#lookup(index),descriptor=lookup.blobs.get(blob.sha256);if(descriptor===undefined)return undefined;
+    const scoped=this.#reads??reads(),{chunks}=lookup;
     const readExtent=(chunk:RootfsBlobIdentity,offset:number,bytes:number,signal:AbortSignal)=>this.#extent(chunk,{offset,bytes},scoped,signal);
     const produce=async function*(signal:AbortSignal){for(const extent of descriptor.extents){const chunk=chunks.get(extent.chunk);if(chunk===undefined)throw damaged();
       for(let offset=extent.offset;offset<extent.offset+extent.bytes;offset+=65536){active(signal);yield await readExtent(chunk,offset,Math.min(65536,extent.offset+extent.bytes-offset),signal);}}};
     // A derived legacy layout is checked against the signed file hash before lending its frames.
     const key=verificationKey(descriptor,blob.bytes,chunks);
     if(!scoped.verifiedBlobs.has(key)){
-      const digestHash=hash.create();for await(const frame of produce(signal))digestHash.update(frame);
-      if(hex(digestHash.digest())!==blob.sha256)throw damaged();active(signal);scoped.verifiedBlobs.add(key);
+      if (blob.bytes <= 16 * 1024 * 1024) {
+        const whole = new Uint8Array(blob.bytes);
+        let offset = 0;
+        for await (const frame of produce(signal)) {
+          if (offset + frame.byteLength > whole.byteLength) throw damaged();
+          whole.set(frame, offset);
+          offset += frame.byteLength;
+        }
+        if (offset !== whole.byteLength || await sha256(whole) !== blob.sha256) throw damaged();
+      } else {
+        const digestHash=hash.create();for await(const frame of produce(signal))digestHash.update(frame);
+        if(hex(digestHash.digest())!==blob.sha256)throw damaged();
+      }
+      active(signal);scoped.verifiedBlobs.add(key);
     }
     const lease=retainWorkspaceRead({generation:1,snapshot:{bytes:blob.bytes,read:produce}},signal,()=>{retire();release();},()=>{});
     lent=true;return lease;

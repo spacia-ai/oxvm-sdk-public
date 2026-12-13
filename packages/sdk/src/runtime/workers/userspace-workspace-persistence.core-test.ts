@@ -77,6 +77,7 @@ async function fixture() {
     return decodeUserspaceFileRecord(readFileRecord(runtime), request);
   };
   return { store, runtime, client, persistence, file, fault, entered, proceed, readEntered, published, requests,
+    omitActiveWorkspace: () => files.delete("active.json"),
     close: async () => { proceed.resolve(undefined); client.close(); await server.close(); await owner.closeRead(); await runtime.jitRuntime.dispose(); } };
 }
 
@@ -136,6 +137,24 @@ it("returns quota failure without acknowledging the generation and permits a com
     expect(call64(f.runtime.instance, "oxidevm_userspace_workspace_published_revision")).toBe(before);
     await f.persistence.waitForProducer();
     f.fault.quota = false; await f.persistence.persist();
+    expect(call64(f.runtime.instance, "oxidevm_userspace_workspace_published_revision")).toBe(call64(f.runtime.instance, "oxidevm_userspace_workspace_revision"));
+  } finally { await f.close(); }
+});
+
+it("republishes live files when storage loses the acknowledged snapshot generation", async () => {
+  const f = await fixture();
+  try {
+    await f.persistence.initialize();
+    f.file({ operation: "write", path: "/kept", data: new Uint8Array(64 * 1024).fill(42) });
+    await f.persistence.persist();
+    expect(f.omitActiveWorkspace()).toBe(true);
+    f.file({ operation: "write", path: "/later", data: text.encode("saved") });
+    await f.persistence.persist();
+    expect(f.requests.filter(request => request === "commit-workspace-streams")).toHaveLength(3);
+    const recovered = await f.store.openRead(base, new AbortController().signal);
+    expect(recovered?.generation).toBe(1);
+    expect(recovered?.snapshot?.bytes).toBeGreaterThan(64 * 1024);
+    await recovered?.retire();
     expect(call64(f.runtime.instance, "oxidevm_userspace_workspace_published_revision")).toBe(call64(f.runtime.instance, "oxidevm_userspace_workspace_revision"));
   } finally { await f.close(); }
 });

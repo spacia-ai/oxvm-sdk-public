@@ -1,7 +1,7 @@
 import { VMError } from "../errors.js";
 import { exactKeys, integer, record } from "../decode.js";
 import { decodeSnapshotRef, MAX_APP_DATA_BYTES, type SnapshotKind } from "../protocol/snapshots.js";
-import { supportsNativeCheckpointVersion } from "../protocol/native-capture.js";
+import { NATIVE_TARGET_CHECKPOINT_VERSION, supportsNativeCheckpointVersion, type NativeGraphHeader } from "../protocol/native-capture.js";
 import { decodeHash, decodeImageName, decodeKind, decodeLabel, decodeObjectRef, decodeParent, invalidManifest } from "./snapshot-manifest-fields.js";
 import { MAX_AGENT_STATE_BYTES, MAX_ASSET_BYTES, SNAPSHOT_CHUNK_BYTES, type ChunkRef, type ObjectRef } from "./snapshot-manifest.js";
 
@@ -12,17 +12,28 @@ export interface SnapshotStream {
 }
 
 /** Userspace restore points carry this schema number. */
-export const USERSPACE_SNAPSHOT_SCHEMA = 4;
+export const USERSPACE_SNAPSHOT_SCHEMA = 5;
+export const X86_USERSPACE_SNAPSHOT_SCHEMA = 4;
 /** The previous Userspace layout: refused with an older-format error by every decoder, never decoded. */
 export const LEGACY_USERSPACE_SNAPSHOT_SCHEMA = 3;
 
 /** Whether a manifest with this schema number belongs to the Userspace decoder. */
-export function isUserspaceSnapshotSchema(schema: unknown): boolean {
-  return schema === USERSPACE_SNAPSHOT_SCHEMA;
+export function isUserspaceSnapshotSchema(schema: unknown): schema is typeof USERSPACE_SNAPSHOT_SCHEMA | typeof X86_USERSPACE_SNAPSHOT_SCHEMA {
+  return schema === USERSPACE_SNAPSHOT_SCHEMA || schema === X86_USERSPACE_SNAPSHOT_SCHEMA;
 }
 
-export interface UserspaceSnapshotManifest {
-  readonly schema: typeof USERSPACE_SNAPSHOT_SCHEMA;
+interface NativeCompatibility {
+  readonly format: "OXUC";
+  readonly version: number;
+  readonly abiVersion: number;
+  readonly memoryBytes: number;
+}
+
+type NativeManifestIdentity =
+  | { readonly schema: typeof X86_USERSPACE_SNAPSHOT_SCHEMA; readonly compatibility: NativeCompatibility & { readonly target?: never } }
+  | { readonly schema: typeof USERSPACE_SNAPSHOT_SCHEMA; readonly compatibility: NativeCompatibility & { readonly target: NativeGraphHeader["target"] } };
+
+export type UserspaceSnapshotManifest = NativeManifestIdentity & {
   readonly mode: "userspace";
   readonly id: string;
   readonly createdAt: string;
@@ -30,7 +41,6 @@ export interface UserspaceSnapshotManifest {
   readonly label?: string;
   readonly capturedAtUnixMs: number;
   readonly parent: string | null;
-  readonly compatibility: { readonly format: "OXUC"; readonly version: number; readonly abiVersion: number; readonly memoryBytes: number };
   readonly graph: SnapshotStream;
   readonly payloads: SnapshotStream;
   /** Managed base blobs are acquired through RootfsStore; the pinned signed manifest is archived. */
@@ -56,7 +66,7 @@ export function decodeUserspaceManifest(manifest: Readonly<Record<string, unknow
   if (manifest["schema"] === LEGACY_USERSPACE_SNAPSHOT_SCHEMA && manifest["mode"] === "userspace") {
     throw new VMError("SNAPSHOT_VERSION", "snapshot format is unsupported", { reason: "snapshot-older-format" });
   }
-  if (manifest["schema"] !== USERSPACE_SNAPSHOT_SCHEMA || manifest["mode"] !== "userspace") invalidManifest();
+  if (!isUserspaceSnapshotSchema(manifest["schema"]) || manifest["mode"] !== "userspace") invalidManifest();
   const compatibility = record(manifest["compatibility"], "native snapshot compatibility");
   if (compatibility["format"] !== "OXUC") invalidManifest();
   // Classify a different logical format before fields introduced by that format.
@@ -65,7 +75,9 @@ export function decodeUserspaceManifest(manifest: Readonly<Record<string, unknow
     reason: version < 1 ? "snapshot-older-format" : "snapshot-newer-format",
   });
   exactKeys(manifest, ["schema", "mode", "id", "createdAt", "kind", "capturedAtUnixMs", "parent", "compatibility", "graph", "payloads", "rootfs"], ["label", "host", "durable"]);
-  exactKeys(compatibility, ["format", "version", "abiVersion", "memoryBytes"]);
+  const tagged = manifest["schema"] === USERSPACE_SNAPSHOT_SCHEMA;
+  if (tagged !== (version >= NATIVE_TARGET_CHECKPOINT_VERSION)) invalidManifest();
+  exactKeys(compatibility, tagged ? ["format", "version", "abiVersion", "memoryBytes", "target"] : ["format", "version", "abiVersion", "memoryBytes"]);
   const memoryBytes = integer(compatibility["memoryBytes"], "native snapshot memory", 16 * SNAPSHOT_CHUNK_BYTES, 3072 * SNAPSHOT_CHUNK_BYTES);
   if (memoryBytes % SNAPSHOT_CHUNK_BYTES !== 0) invalidManifest();
   const rootfs = record(manifest["rootfs"], "snapshot rootfs");
@@ -73,17 +85,24 @@ export function decodeUserspaceManifest(manifest: Readonly<Record<string, unknow
   if (rootfs["origin"] !== "managed") invalidManifest();
   const image = record(rootfs["image"], "snapshot rootfs image");
   exactKeys(image, ["id", "version"]);
+  const base: NativeCompatibility = {
+    format: "OXUC", version, abiVersion: integer(compatibility["abiVersion"], "native snapshot ABI", 1), memoryBytes,
+  };
+  const target = compatibility["target"];
+  let identity: NativeManifestIdentity;
+  if (tagged) {
+    if (target !== "android-arm64" && target !== "x86-64") return invalidManifest();
+    identity = { schema: USERSPACE_SNAPSHOT_SCHEMA, compatibility: { ...base, target } };
+  } else {
+    identity = { schema: X86_USERSPACE_SNAPSHOT_SCHEMA, compatibility: base };
+  }
   return {
-    schema: USERSPACE_SNAPSHOT_SCHEMA, mode: "userspace",
+    ...identity, mode: "userspace",
     ...decodeSnapshotRef({ id: manifest["id"], createdAt: manifest["createdAt"] }),
     kind: decodeKind(manifest["kind"]),
     ...(manifest["label"] === undefined ? {} : { label: decodeLabel(manifest["label"]) }),
     capturedAtUnixMs: integer(manifest["capturedAtUnixMs"], "snapshot time", 0),
     parent: decodeParent(manifest["parent"]),
-    compatibility: {
-      format: "OXUC", version,
-      abiVersion: integer(compatibility["abiVersion"], "native snapshot ABI", 1), memoryBytes,
-    },
     graph: decodeStream(manifest["graph"], 1),
     payloads: decodeStream(manifest["payloads"], 0),
     rootfs: {
@@ -161,12 +180,13 @@ export function userspaceObjects(manifest: UserspaceSnapshotManifest): ObjectRef
 
 export function encodeUserspaceManifest(manifest: UserspaceSnapshotManifest): Uint8Array<ArrayBuffer> {
   // Decode projects every nested field in canonical order and validates programmatic producers too.
-  return new TextEncoder().encode(JSON.stringify(decodeUserspaceManifest({
-    schema: manifest.schema, mode: manifest.mode, id: manifest.id, createdAt: manifest.createdAt,
-    kind: manifest.kind, ...(manifest.label === undefined ? {} : { label: manifest.label }),
-    capturedAtUnixMs: manifest.capturedAtUnixMs, parent: manifest.parent,
-    compatibility: manifest.compatibility, graph: manifest.graph, payloads: manifest.payloads,
-    rootfs: manifest.rootfs, ...(manifest.host === undefined ? {} : { host: manifest.host }),
-    ...(manifest.durable === undefined ? {} : { durable: manifest.durable }),
-  })));
+  const decoded = decodeUserspaceManifest(manifest);
+  return new TextEncoder().encode(JSON.stringify({
+    schema: decoded.schema, mode: decoded.mode, id: decoded.id, createdAt: decoded.createdAt,
+    kind: decoded.kind, ...(decoded.label === undefined ? {} : { label: decoded.label }),
+    capturedAtUnixMs: decoded.capturedAtUnixMs, parent: decoded.parent,
+    compatibility: decoded.compatibility, graph: decoded.graph, payloads: decoded.payloads,
+    rootfs: decoded.rootfs, ...(decoded.host === undefined ? {} : { host: decoded.host }),
+    ...(decoded.durable === undefined ? {} : { durable: decoded.durable }),
+  }));
 }

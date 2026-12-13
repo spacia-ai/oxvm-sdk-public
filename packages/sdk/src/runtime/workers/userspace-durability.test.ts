@@ -41,3 +41,21 @@ it("reports unavailable persistence and interrupted storage explicitly", async (
   const interrupted = await userspaceDurabilityCompletion({ kind: "durability", generation: 1n, id: 2n, workspace: 3n }, workspace);
   expect(new DataView(interrupted.buffer).getUint32(28, true)).toBe(4);
 });
+
+it("flushes only requested module volumes without touching workspace or root (SL-007)", async () => {
+  let workspaceCalls = 0, rootCalls = 0;
+  const flushedVolumes: number[] = [];
+  const workspace = { flush: () => { workspaceCalls++; return Promise.resolve(); } };
+  const root = { flush: () => { rootCalls++; return Promise.resolve(); } };
+  const volumes = { flushVolume: (id: number) => { flushedVolumes.push(id); return Promise.resolve(); } };
+  const record = await userspaceDurabilityCompletion(
+    { kind: "durability", generation: 4n, id: 9n, volumes: [{ volumeId: 1, revision: 12n }] },
+    workspace,
+    root,
+    volumes,
+  );
+  expect(workspaceCalls).toBe(0);
+  expect(rootCalls).toBe(0);
+  expect(flushedVolumes).toEqual([1]);
+  expect(new DataView(record.buffer).getUint32(28, true)).toBe(0);
+});

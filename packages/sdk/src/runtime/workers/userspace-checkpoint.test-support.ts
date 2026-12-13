@@ -1,14 +1,17 @@
 import { expect } from "vitest";
 import { UserspaceCheckpoints } from "./userspace-checkpoint.js";
+import { NATIVE_TARGET_CHECKPOINT_VERSION } from "../protocol/native-capture.js";
 export const FRAME = 65536;
-export function nativeGraphFixture(version = 1, marker = 0): Uint8Array<ArrayBuffer> {
-  const bytes = new Uint8Array(85), view = new DataView(bytes.buffer);
+export function nativeGraphFixture(version = 1, marker = 0, target: "x86-64" | "android-arm64" = "x86-64"): Uint8Array<ArrayBuffer> {
+  const tagged = version >= NATIVE_TARGET_CHECKPOINT_VERSION;
+  const bytes = new Uint8Array(tagged ? 119 : 85), view = new DataView(bytes.buffer);
   const tag = (offset: number, value: string) => bytes.set(new TextEncoder().encode(value), offset);
   tag(0, "OXUG"); view.setUint32(4, 1, true); view.setUint32(8, 2, true);
   view.setUint32(16, 49, true); tag(20, "OXWA"); view.setUint32(24, 1, true);
   bytes[28] = marker;
-  view.setUint32(69, 1, true); view.setUint32(73, 8, true);
+  view.setUint32(69, 1, true); view.setUint32(73, bytes.length - 77, true);
   tag(77, "OXUC"); view.setUint32(81, version, true);
+  if (tagged) bytes[118] = target === "android-arm64" ? 1 : 0;
   return bytes;
 }
 export function fixture(sealStatus = 0, abortFailures = 0, metadataStatus = 0, logicalVersion = 1) {

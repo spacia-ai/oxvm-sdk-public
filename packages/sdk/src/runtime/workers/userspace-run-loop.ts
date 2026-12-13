@@ -6,7 +6,14 @@ import { coreFailureError } from "./core-failure.js";
 import { assertUserspaceStatus as assertStatus, callUserspaceU32 as call, callUserspaceU64 } from "./userspace-exports.js";
 import { throwIfUserspaceKernelFailed } from "./userspace-io-failure.js";
 import type { UserspaceAttentionChannel, UserspaceSliceEnd } from "../protocol/userspace-slices.js";
-import { ACTION_STEPS_MIN, INLINE_SERVICE_MILLISECONDS, newOutputEndsSlice, nextActionSteps, runSliceMilliseconds } from "./userspace-run-slices.js";
+import {
+  ACTION_STEPS_MIN,
+  INLINE_SERVICE_MILLISECONDS,
+  NON_INTERACTIVE_ACTION_MILLISECONDS,
+  newOutputEndsSlice,
+  nextActionSteps,
+  runSliceMilliseconds,
+} from "./userspace-run-slices.js";
 import { shouldServicePendingWork } from "./userspace-service.js";
 import type { RuntimeState } from "./userspace-worker-state.js";
 
@@ -17,6 +24,9 @@ export const RUN_STEPS = ACTION_STEPS_MIN;
 export const COLD_INTERPRETER_WORK = 250_000;
 /** Actions one run slice may take. */
 export const RUN_ACTIONS_PER_SLICE = 4_096;
+/** Minimum guest instructions retired in a slice before ending early for a compiled module,
+ * keeping builtin-shell and tiny-ELF spawn bursts from pausing to install unrelated batches. */
+const COMPILED_MODULE_YIELD_MIN_INSTRUCTIONS = 4_096;
 
 /** What the run loop asks of the worker that owns the runtime. */
 export interface UserspaceSlicePorts {
@@ -70,24 +80,39 @@ function runSliceActions(active: RuntimeState, ports: UserspaceSlicePorts, slice
   const interactiveUntil = ports.interactiveUntil();
   const interactive = slice.started < interactiveUntil;
   const sliceMilliseconds = runSliceMilliseconds(slice.started, interactiveUntil);
+  const actionTargetMilliseconds = interactive
+    || decodeUserspacePendingWork(call(active.instance, "oxidevm_userspace_pending_work")).hostRequest
+    ? INLINE_SERVICE_MILLISECONDS
+    : NON_INTERACTIVE_ACTION_MILLISECONDS;
   const quantum = active.fairness.begin(slice.started);
   let inlineServiceAt = 0;
+  let sliceGuestRetired = 0;
   for (let action = 1; ; action += 1) {
     const actionStarted = slice.now;
-    active.pendingResult = runJitTurn(active, active.actionSteps);
+    const turn = runJitTurnCounted(active, active.actionSteps);
+    active.pendingResult = turn.result;
+    sliceGuestRetired += turn.retired;
     const trueBoundary = active.pendingResult.kind !== "step-limit" && active.pendingResult.kind !== "native-yield";
     slice.now = ports.now();
     // Only an action that used up its budget says how fast the guest runs.
-    active.actionSteps = nextActionSteps(active.actionSteps, active.actionRetired > 0
-      ? { instructions: active.actionRetired, milliseconds: slice.now - actionStarted }
-      : undefined);
+    active.actionSteps = nextActionSteps(
+      active.actionSteps,
+      active.actionRetired > 0
+        ? { instructions: active.actionRetired, milliseconds: slice.now - actionStarted }
+        : undefined,
+      actionTargetMilliseconds,
+    );
     const elapsed = slice.now - slice.started;
     // The order and side effects of the first four checks are those of the slice before host attention.
     let end: UserspaceSliceEnd | undefined = action === RUN_ACTIONS_PER_SLICE ? "action-budget"
       : elapsed >= sliceMilliseconds ? "deadline"
-      // Native turns bypass the JIT. A ready module can wait for the next x86 action.
+      // Native turns and ARM64 tiny-ELF bursts bypass JIT compilation waits for the rest of this slice.
       : active.pendingResult.kind !== "native-yield"
-        && active.jitRuntime.yieldForCompiledModule(active.core, elapsed) ? "compiled-module"
+        && (active.androidExecution !== undefined
+          ? sliceGuestRetired >= COMPILED_MODULE_YIELD_MIN_INSTRUCTIONS
+            && elapsed >= 1
+            && active.androidExecution.resultReady()
+          : active.jitRuntime.yieldForCompiledModule(active.core, elapsed)) ? "compiled-module"
       : newOutputEndsSlice(active, interactive) ? "interactive-output" : undefined;
     if (end === undefined && !trueBoundary) {
       slice.endingAttention = attentionEndingSlice(active, ports.attention, elapsed, quantum);
@@ -135,6 +160,19 @@ function serviceInlineHostRequests(active: RuntimeState, ports: UserspaceSlicePo
 /** One guest action. The cold interpreter handles runnable tasks and syscalls within its work
  * allowance. Once that allowance ends, the JIT handles the next runnable task. */
 export function runJitTurn(active: RuntimeState, steps: number = RUN_STEPS): UserspaceRunResult {
+  return runJitTurnCounted(active, steps).result;
+}
+
+function runJitTurnCounted(
+  active: RuntimeState,
+  steps: number,
+): { readonly result: UserspaceRunResult; readonly retired: number } {
+  if (active.vcpuFatalError !== undefined) throw active.vcpuFatalError;
+  if (active.androidExecution !== undefined) {
+    const { result, retired } = active.androidExecution.run(steps);
+    active.actionRetired = retired;
+    return { result, retired };
+  }
   const loaded = active.instance;
   active.actionRetired = 0;
   if (active.coldInterpreterWork > 0) {
@@ -145,18 +183,51 @@ export function runJitTurn(active: RuntimeState, steps: number = RUN_STEPS): Use
       () => assertStatus(call(loaded, "oxidevm_userspace_run", work, 0), "oxidevm_userspace_run"),
       () => callUserspaceU64(loaded, "oxidevm_userspace_memory_metric", 13),
     );
-    return readResult(active);
+    return { result: readResult(active), retired: work };
   }
-  const prepared = call(loaded, "oxidevm_userspace_prepare");
-  // Rust's blocked status already checked for kernel failure.
-  if (prepared === 4 || prepared === 5) return readResult(active, prepared);
-  if (prepared !== 0) throwIfUserspaceKernelFailed(active);
-  if (prepared === 3 || prepared === 6) return readResult(active, prepared);
-  assertStatus(prepared, "oxidevm_userspace_prepare");
-  const exit = active.jitRuntime.runLinuxBlock(active.core, 0, steps, () => undefined)
-    ?? active.jitRuntime.runLinuxGuardFallback(active.core, steps);
-  if (exit.kind === "step-limit") active.actionRetired = Number(exit.steps);
-  return completeJitExit(active, exit);
+  const allowFastSyscallChain = steps >= ACTION_STEPS_MIN;
+  const started = allowFastSyscallChain ? performance.now() : 0;
+  let remainingSteps = steps;
+  let totalRetired = 0;
+  for (let fastContinuations = 0; ; fastContinuations += 1) {
+    const prepared = call(loaded, "oxidevm_userspace_prepare");
+    // Rust's blocked status already checked for kernel failure.
+    if (prepared === 4 || prepared === 5) return { result: readResult(active, prepared), retired: totalRetired };
+    if (prepared !== 0) throwIfUserspaceKernelFailed(active);
+    if (prepared === 3 || prepared === 6) return { result: readResult(active, prepared), retired: totalRetired };
+    assertStatus(prepared, "oxidevm_userspace_prepare");
+    if (active.smpCpus > 1 && call(loaded, "oxidevm_userspace_vcpu_enter_guest", 0) !== 0) {
+      return { result: { kind: "step-limit" }, retired: totalRetired };
+    }
+    let exit: CoreRunExit;
+    try {
+      exit = active.jitRuntime.runLinuxBlock(active.core, 0, remainingSteps, () => undefined)
+        ?? active.jitRuntime.runLinuxGuardFallback(active.core, remainingSteps);
+    } finally {
+      if (active.smpCpus > 1) call(loaded, "oxidevm_userspace_vcpu_exit_guest", 0);
+    }
+    const retired = Number(exit.steps);
+    totalRetired += retired;
+    remainingSteps = Math.max(0, remainingSteps - retired);
+    if (exit.kind === "step-limit") {
+      // Only actions that ran near their requested budget reflect steady-state guest speed;
+      // short interpreter-to-JIT handoffs (e.g. cold admission or partial-budget resume) must not
+      // collapse `actionSteps` back to `ACTION_STEPS_MIN`.
+      if (totalRetired >= Math.min(steps, ACTION_STEPS_MIN) - 512) active.actionRetired = totalRetired;
+      return { result: { kind: "step-limit" }, retired: totalRetired };
+    }
+    const completed = completeJitExit(active, exit);
+    if (
+      !allowFastSyscallChain
+      || exit.kind !== "adapter-exit"
+      || completed.kind !== "step-limit"
+      || fastContinuations >= 255
+      || remainingSteps === 0
+      || performance.now() - started >= 4
+    ) {
+      return { result: completed, retired: totalRetired };
+    }
+  }
 }
 
 function completeJitExit(active: RuntimeState, exit: CoreRunExit): UserspaceRunResult {

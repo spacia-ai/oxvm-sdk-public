@@ -3,12 +3,13 @@ import { exactKeys, record } from "../../decode.js";
 import { decodeHttp2Settings, http2Failure } from "./node-http2-wire.js";
 
 /** Secrets use the helper's stdin, never its command line or environment. */
-export function http2Options(value: unknown): Readonly<Record<string, unknown>> {
+export function http2Options(value: unknown, requireIdentity?: () => void): Readonly<Record<string, unknown>> {
   const source = record(value, "HTTP/2 options");
   exactKeys(source, [], ["ca", "key", "cert", "passphrase", "servername", "rejectUnauthorized", "ALPNProtocols", "minVersion", "maxVersion", "settings", "allowHTTP1", "host"]);
   const result: Record<string, unknown> = {};
   for (const name of ["ca", "key", "cert"] as const) {
     const item = source[name]; if (item === undefined) continue;
+    requireIdentity?.();
     if (typeof item !== "string" && !(item instanceof Uint8Array)) throw new TypeError(`HTTP/2 ${name} requires PEM bytes`);
     const bytes = typeof item === "string" ? Buffer.from(item) : Buffer.from(item);
     if (bytes.length > 32768) throw http2Failure("ERR_OUT_OF_RANGE", "HTTP/2 identity exceeds its 32 KiB limit");

@@ -1,5 +1,5 @@
 import { VMError } from "./errors.js";
-import { inOrder } from "../engine-load.js";
+import type { LicenseStatus } from "../contracts.js";
 import { rejectingTimeout } from "./disposal.js";
 import { GuestProcessTransport } from "./guest-process.js";
 import {
@@ -18,9 +18,11 @@ import type { ListeningPortsRead } from "./listening-ports.js";
 import type { FileMount } from "./protocol/userspace-files.js";
 import type { ProcessHandle } from "./vm-types.js";
 import type { PreparedUserspaceRootfs } from "./protocol/storage.js";
-import { controlResponseDecoders, PROTOCOL_VERSION, type ControlOperations } from "./protocol.js";
+import { PROTOCOL_VERSION, type ControlOperations } from "./protocol.js";
 import type {NativeSpawnResult} from "./userspace-protocol.js";
-import { WorkerClient, workerClientForPort } from "./worker-client.js";
+import { createAttentionCounter } from "./host-attention.js";
+import { createDirectUserspaceControl } from "./userspace-direct-control.js";
+import { WorkerClient } from "./worker-client.js";
 
 /** A JS process for the Userspace worker to admit. */
 export interface JSProcessStart {
@@ -35,6 +37,7 @@ export interface ModuleProcessStart extends ModuleStart {
 export class UserspaceProcessBackend {
   readonly #client: WorkerClient<UserspaceOperations>;
   readonly #control: WorkerClient<ControlOperations>;
+  #mountedRootTree: string | undefined;
   #disposed = false;
   #disposePromise: Promise<void> | undefined;
 
@@ -64,27 +67,31 @@ export class UserspaceProcessBackend {
     snapshotPort: MessagePort | undefined,
     after: Promise<unknown>,
     signal?: AbortSignal,
-  ): { readonly backend: UserspaceProcessBackend; readonly initialized: Promise<void> } {
+  ): { readonly backend: UserspaceProcessBackend; readonly initialized: Promise<void>; readonly license: Promise<LicenseStatus | undefined> } {
     const { storagePort, networkPort, nativeExecutionPort } = options;
-    const control = new WorkerClient<ControlOperations>(
-      new Worker(new URL("./workers/control.worker.js", import.meta.url), {
-        name: "oxidevm-control",
-        type: "module",
-      }),
-      controlResponseDecoders,
-    );
-    const channel = new MessageChannel();
-    const client = workerClientForPort(channel.port1, userspaceResponseDecoders);
-    const attached = control.request("attach-userspace", { port: channel.port2, ...(snapshotPort === undefined ? {} : { snapshotPort }) },
-      { transfer: [channel.port2, ...(snapshotPort === undefined ? [] : [snapshotPort])] });
+    const worker = new Worker(new URL("./workers/userspace.worker.js", import.meta.url), {
+      name: "oxidevm-userspace",
+      type: "module",
+    });
+    const attention = createAttentionCounter();
+    const client = new WorkerClient<UserspaceOperations>(worker, userspaceResponseDecoders, "immediate", attention);
+    const control = createDirectUserspaceControl(worker, attention, snapshotPort);
     const transfer = [storagePort, networkPort, nativeExecutionPort].filter((port): port is MessagePort => port !== undefined);
-    const initialized = inOrder<unknown>([after, attached])
-      .then(() => client.request("initialize", options, { signal, transfer }))
+    const engineInitialized = client.request("initialize", options, { signal, transfer })
       .finally(() => { for (const port of transfer) port.close(); });
-    return { backend: new UserspaceProcessBackend(client, control), initialized };
+    // Run storage.initialize (`after`) and userspace.initialize concurrently at t=0 while keeping
+    // storage failure precedence without triggering unhandled rejections when engine fails early.
+    void engineInitialized.catch(() => undefined);
+    const license = after.then(() => engineInitialized);
+    const initialized = license.then(() => undefined);
+    return { backend: new UserspaceProcessBackend(client, control), initialized, license };
   }
 
   get control(): WorkerClient<ControlOperations> { return this.#control; }
+
+  markMounted(rootTreeSha256: string): void {
+    this.#mountedRootTree = rootTreeSha256;
+  }
 
   attachProcess(attachmentKey: number, terminal: boolean, tail: Uint8Array, signal?: AbortSignal): Promise<ProcessHandle & { readonly pid: number }> {
     return this.#spawn(signal, port => this.#client.request("attach-process", { attachmentKey, port }, { transfer: [port] }), terminal, tail);
@@ -125,8 +132,8 @@ export class UserspaceProcessBackend {
     cwd = "/",
     terminal?: UserspaceTerminalSize,
   ): Promise<ProcessHandle & { readonly pid: number }> {
-    const metadata = rootfs.metadata.slice();
-    return this.#spawn(signal, (port) => this.#client.request(
+    const metadata = this.#rootMetadataForRequest(rootfs);
+    const handle = await this.#spawn(signal, (port) => this.#client.request(
       "spawn-managed",
       {
         rootTreeSha256: rootfs.rootTreeSha256,
@@ -142,16 +149,30 @@ export class UserspaceProcessBackend {
       },
       { transfer: [metadata.buffer, port] },
     ), terminal !== undefined);
+    this.#mountedRootTree = rootfs.rootTreeSha256;
+    return handle;
   }
 
-  spawnJS(rootfs: PreparedUserspaceRootfs, start: JSProcessStart): Promise<ProcessHandle & { readonly pid: number }> {
+  async spawnJS(rootfs: PreparedUserspaceRootfs, start: JSProcessStart): Promise<ProcessHandle & { readonly pid: number }> {
     const metadata = rootfs.metadata.slice(), { terminal } = start;
-    return this.#spawn(start.signal, port => this.#client.request("spawn-js", { rootTreeSha256: rootfs.rootTreeSha256, workspaceBaseSha256: rootfs.workspaceBaseSha256 ?? rootfs.rootTreeSha256, cpuProfile: rootfs.cpuProfile, worker: start.worker, arguments: start.args, environment: encodeEnvironment(start.env), cwd: start.cwd, rootfs: metadata, port, ...(terminal === undefined ? {} : { terminal }) }, { transfer: [metadata.buffer, port] }), terminal !== undefined);
+    const handle = await this.#spawn(start.signal, port => this.#client.request("spawn-js", { rootTreeSha256: rootfs.rootTreeSha256, workspaceBaseSha256: rootfs.workspaceBaseSha256 ?? rootfs.rootTreeSha256, cpuProfile: rootfs.cpuProfile, worker: start.worker, arguments: start.args, environment: encodeEnvironment(start.env), cwd: start.cwd, rootfs: metadata, port, ...(terminal === undefined ? {} : { terminal }) }, { transfer: [metadata.buffer, port] }), terminal !== undefined);
+    this.#mountedRootTree = rootfs.rootTreeSha256;
+    return handle;
   }
 
-  spawnModule(rootfs: PreparedUserspaceRootfs, start: ModuleProcessStart): Promise<ProcessHandle & { readonly pid: number }> {
+  async spawnModule(rootfs: PreparedUserspaceRootfs, start: ModuleProcessStart): Promise<ProcessHandle & { readonly pid: number }> {
     const metadata = rootfs.metadata.slice();
-    return this.#spawn(start.signal, port => this.#client.request("spawn-module", { rootTreeSha256: rootfs.rootTreeSha256, workspaceBaseSha256: rootfs.workspaceBaseSha256 ?? rootfs.rootTreeSha256, cpuProfile: rootfs.cpuProfile, descriptor: start.descriptor, files: start.files, arguments: start.args, environment: encodeEnvironment(start.env), cwd: start.cwd, rootfs: metadata, port }, { transfer: [metadata.buffer, port] }), false);
+    const handle = await this.#spawn(start.signal, port => this.#client.request("spawn-module", { rootTreeSha256: rootfs.rootTreeSha256, workspaceBaseSha256: rootfs.workspaceBaseSha256 ?? rootfs.rootTreeSha256, cpuProfile: rootfs.cpuProfile, descriptor: start.descriptor, files: start.files, arguments: start.args, environment: encodeEnvironment(start.env), cwd: start.cwd, rootfs: metadata, port }, { transfer: [metadata.buffer, port] }), false);
+    this.#mountedRootTree = rootfs.rootTreeSha256;
+    return handle;
+  }
+
+  #rootMetadataForRequest(rootfs: PreparedUserspaceRootfs): Uint8Array<ArrayBuffer> {
+    // Once the worker has mounted this exact root tree, `ensureManagedRuntime` returns the active
+    // runtime without re-parsing rootfs metadata, avoiding a multi-megabyte copy on every spawn.
+    return this.#mountedRootTree === rootfs.rootTreeSha256
+      ? new Uint8Array(new ArrayBuffer(0))
+      : rootfs.metadata.slice();
   }
 
   async attachModuleFrame(port: MessagePort): Promise<void> {

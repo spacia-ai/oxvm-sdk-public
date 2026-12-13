@@ -5,7 +5,8 @@ import {managedImageUrl} from "../managed-image.js";
 import type {PreparedImageIdentity} from "../protocol/storage.js";
 import {VMError} from "../errors.js";
 import type {RootfsNetworkClient} from "./rootfs-network-channel.js";
-import {read,write,sha256,type Backend} from "./rootfs-store-backend.js";
+import {read,manifestExists,write,sha256,type Backend} from "./rootfs-store-backend.js";
+import {readVerifiedOxrfCache} from "./rootfs-oxrf-cache.js";
 
 /** Only metadata is fetched; failure must not prevent starting the already verified image. */
 export async function requestedRootfsImage(backend:Backend,network:RootfsNetworkClient,
@@ -36,7 +37,40 @@ function updateActive(signal?:AbortSignal):void {
 /** An update offer is signed cached metadata, never a URL-derived guess or a network fetch. */
 export async function cachedRootfsImage(backend:Backend,href:string,trusted:TrustedRootfsKey,digest?:string):Promise<PreparedImageIdentity|undefined> {
  try {
-  const url=managedImageUrl(href);let bytes=digest===undefined?undefined:await read(backend,"manifests",`${digest}.json`,MAX_ROOTFS_METADATA_BYTES);
+  const url=managedImageUrl(href);
+  let targetDigest = digest;
+  let activeFile: string | undefined;
+  if (targetDigest === undefined) {
+   const markerBytes = await read(backend, "root", "active.json", 8192);
+   if (markerBytes !== undefined) {
+    const marker = record(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(markerBytes)) as unknown, "cached rootfs marker");
+    if (string(marker["manifestUrl"], "cached manifest URL") === url.href) {
+     const file = string(marker["file"], "cached manifest file");
+     if (!file.includes("/") && !file.includes("\\") && !file.includes("\0")) {
+      activeFile = file;
+      const match = /^([0-9a-f]{64})\.json$/u.exec(file);
+      if (match?.[1] !== undefined) targetDigest = match[1];
+     }
+    }
+   }
+  }
+  if (targetDigest !== undefined) {
+   const [hit, hasManifest] = await Promise.all([
+    readVerifiedOxrfCache(backend, url, targetDigest, trusted),
+    manifestExists(backend, targetDigest),
+   ]);
+   if (hit !== undefined && hasManifest && hit.receipt.schemaVersion >= 5) {
+    return {
+     id: hit.receipt.id, version: hit.receipt.versionId, mode: "userspace",
+     manifestSHA256: decodeSHA256(targetDigest, "cached signed manifest"),
+     cpuProfile: hit.receipt.cpuProfile, keyId: trusted.keyId, signatureVerified: true,
+    };
+   }
+  }
+  let bytes=digest===undefined?undefined:await read(backend,"manifests",`${digest}.json`,MAX_ROOTFS_METADATA_BYTES);
+  if(bytes===undefined && activeFile !== undefined) {
+   bytes=await read(backend,"manifests",activeFile,MAX_ROOTFS_METADATA_BYTES);
+  }
   if(bytes===undefined) {
    const markerBytes=await read(backend,"root","active.json",8192);if(markerBytes===undefined)return undefined;
    const marker=record(JSON.parse(new TextDecoder("utf-8",{fatal:true}).decode(markerBytes)) as unknown,"cached rootfs marker");

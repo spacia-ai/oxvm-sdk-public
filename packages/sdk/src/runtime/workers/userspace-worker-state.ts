@@ -7,12 +7,17 @@ import type { Core } from "./control/core.js";
 import type { JitRuntime } from "./control/jit-runtime.js";
 import type { UserspaceRootPersistence } from "./userspace-root-persistence.js";
 import type { UserspaceWorkspacePersistence } from "./userspace-workspace-persistence.js";
+import type { UserspaceVolumePersistence } from "./userspace-volume-persistence.js";
 import type { UserspaceHostService } from "./userspace-host-service.js";
 import type { UserspaceCheckpoints } from "./userspace-checkpoint.js";
 import { AttentionFairness } from "../host-attention.js";
 import { emptyUserspaceSliceProfile, type UserspaceSliceProfile } from "../protocol/userspace-slices.js";
 import { UserspaceStorageFailures } from "./userspace-storage-failures.js";
 import { ACTION_STEPS_MIN } from "./userspace-run-slices.js";
+import type { AndroidArm64Execution } from "./userspace-android-arm64.js";
+import type { DeferredWorkerBootstrap } from "./userspace-deferred-workers.js";
+import type { UserspaceVcpuPool } from "./userspace-vcpu-pool.js";
+import type { VMError } from "../errors.js";
 
 export interface RuntimeState {
   startup: "scaffold" | "ready";
@@ -23,8 +28,14 @@ export interface RuntimeState {
   readonly checkpoints: UserspaceCheckpoints;
   readonly rootTreeSha256: string | undefined;
   readonly workspaceBaseSha256: string | undefined;
+  smpCpus: number;
+  deferredWorkers?: DeferredWorkerBootstrap;
+  vcpuPool?: UserspaceVcpuPool;
+  vcpuFatalError?: VMError;
+  androidExecution?: AndroidArm64Execution;
   rootPersistence?: UserspaceRootPersistence;
   workspacePersistence?: UserspaceWorkspacePersistence;
+  volumePersistence?: UserspaceVolumePersistence;
   jsProcesses?: JsProcessWorkers;
   runtimeProbes?: UserspaceRuntimeProbes;
   hostService?: UserspaceHostService;
@@ -66,7 +77,7 @@ export function newRuntimeState(
   workspaceBaseSha256: string | undefined,
 ): RuntimeState {
   return {
-    ...binding, startup, rootTreeSha256, workspaceBaseSha256, pendingResult: undefined, outputYieldGeneration: -1n,
+    ...binding, startup, rootTreeSha256, workspaceBaseSha256, smpCpus: 1, pendingResult: undefined, outputYieldGeneration: -1n,
     actionSteps: ACTION_STEPS_MIN, actionRetired: 0, coldInterpreterWork: 0,
     workerRunTurns: 0, workerYields: 0, workerMessages: 0, hostRequests: 0, hostRequestBytes: 0n,
     pendingWorkPolls: 0, hostRequestServicePolls: 0, outputServicePolls: 0, exitServicePolls: 0, timerServicePolls: 0,

@@ -18,7 +18,7 @@ import { decodeNativeUtilitySuite, type NativeUtilitySuite } from "../runtime/na
 // release.json (the engine may amend its text without a new release), so the pin records its
 // size and SHA-256 separately and every source must carry exactly that text.
 
-/** The modules of every engine release in release.json order, each with the runtime mode it serves. */
+/** The modules of a schema 4 or 5 engine release in release.json order, each with the runtime mode it serves. */
 const BASE_MODULES = [
   { name: "oxidevm_core.wasm", mode: "system" },
   { name: "oxidevm_core_shared.wasm", mode: "system" },
@@ -26,14 +26,49 @@ const BASE_MODULES = [
   { name: "oxidevm_userspace.wasm", mode: "userspace" },
   { name: "oxidevm_tls.wasm", mode: "userspace" },
 ] as const;
-/** The shared-memory build of the Userspace engine, which a schema-6 release lists last. */
+/** The shared-memory build of the combined Userspace engine, which a schema-6 release lists last. */
 const SHARED_USERSPACE_MODULE = { name: "oxidevm_userspace_shared.wasm", mode: "userspace" } as const;
 const SCHEMA_6_MODULES = [...BASE_MODULES, SHARED_USERSPACE_MODULE] as const;
-type EngineModule = (typeof SCHEMA_6_MODULES)[number];
+/** Schema 7 splits Userspace into single-ISA x86-64 and ARM64 modules. */
+const SCHEMA_7_MODULES = [
+  { name: "oxidevm_core.wasm", mode: "system" },
+  { name: "oxidevm_core_shared.wasm", mode: "system" },
+  { name: "oxidevm_netstack.wasm", mode: "system" },
+  { name: "oxidevm_tls.wasm", mode: "userspace" },
+  { name: "oxidevm_userspace_x86_64.wasm", mode: "userspace" },
+  { name: "oxidevm_userspace_x86_64_shared.wasm", mode: "userspace" },
+  { name: "oxidevm_userspace_arm64.wasm", mode: "userspace" },
+  { name: "oxidevm_userspace_arm64_shared.wasm", mode: "userspace" },
+] as const;
+const COMMON_RELEASE_FILES = [
+  "release.json",
+  "LICENSE",
+  "oxidevm_core.wasm",
+  "oxidevm_core_shared.wasm",
+  "oxidevm_netstack.wasm",
+  "oxidevm_tls.wasm",
+] as const;
+const OPTIONAL_USERSPACE_MODULES = [
+  "oxidevm_userspace.wasm",
+  "oxidevm_userspace_shared.wasm",
+  "oxidevm_userspace_x86_64.wasm",
+  "oxidevm_userspace_x86_64_shared.wasm",
+  "oxidevm_userspace_arm64.wasm",
+  "oxidevm_userspace_arm64_shared.wasm",
+] as const;
+type EngineModule = (typeof SCHEMA_6_MODULES)[number] | (typeof SCHEMA_7_MODULES)[number];
 type SchemaVersion = EngineReleaseManifest["schemaVersion"];
 /** The modules a release of `schemaVersion` lists, in release.json order. */
 function modulesOf(schemaVersion: SchemaVersion): readonly EngineModule[] {
-  return schemaVersion === 6 ? SCHEMA_6_MODULES : BASE_MODULES;
+  switch (schemaVersion) {
+    case 4:
+    case 5:
+      return BASE_MODULES;
+    case 6:
+      return SCHEMA_6_MODULES;
+    case 7:
+      return SCHEMA_7_MODULES;
+  }
 }
 const SHA256 = /^[0-9a-f]{64}$/u;
 const GIT_COMMIT = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u;
@@ -44,16 +79,18 @@ const MAX_LICENSE_BYTES = 1024 ** 2;
 
 export type EngineModuleName = EngineModule["name"];
 export type EngineFileName = "release.json" | "LICENSE" | EngineModuleName;
+type CommonEngineFileName = (typeof COMMON_RELEASE_FILES)[number];
+type OptionalUserspaceModuleName = (typeof OPTIONAL_USERSPACE_MODULES)[number];
 /**
- * A release-asset URL per file of a release: every file of its schema, so the shared Userspace module exactly when the
- * release is schema 6 (`pinEngineRelease` checks that against the release).
+ * A release-asset URL per file of a release: every file of its schema (`pinEngineRelease` checks the exact key set
+ * against the release's schema version).
  */
-export type EngineAssetUrls = Readonly<Record<Exclude<EngineFileName, "oxidevm_userspace_shared.wasm">, string>>
-  & { readonly "oxidevm_userspace_shared.wasm"?: string };
+export type EngineAssetUrls = Readonly<Record<CommonEngineFileName, string>>
+  & { readonly [K in OptionalUserspaceModuleName]?: string };
 
 /**
- * Schema 5 adds the native utility identity and schema 6 the shared Userspace module; schemas 4 and 5 remain
- * supported engine releases.
+ * Schema 5 adds the native utility identity, schema 6 adds the shared combined Userspace module, and schema 7 splits
+ * Userspace into single-ISA x86-64 and ARM64 modules; schemas 4, 5 and 6 remain supported engine releases.
  */
 interface EngineReleaseCommon {
   readonly engineSource: { readonly commit: string; readonly dirty: boolean; readonly nativeInputsSHA256: string };
@@ -62,7 +99,7 @@ interface EngineReleaseCommon {
 }
 export type EngineReleaseManifest = EngineReleaseCommon & (
   | { readonly schemaVersion: 4; readonly nativeUtilities?: never }
-  | { readonly schemaVersion: 5 | 6; readonly nativeUtilities: NativeUtilitySuite }
+  | { readonly schemaVersion: 5 | 6 | 7; readonly nativeUtilities: NativeUtilitySuite }
 );
 /**
  * Where a release can be downloaded: Spacia's public CDN (ADR 0021), each file at
@@ -108,7 +145,9 @@ function canonicalBytes(manifest: EngineReleaseManifest): Uint8Array {
 function decodeManifest(value: unknown): EngineReleaseManifest {
   const manifest = record(value, "release.json");
   const schemaVersion = manifest["schemaVersion"];
-  if (schemaVersion !== 4 && schemaVersion !== 5 && schemaVersion !== 6) throw new TypeError(`schema version ${String(schemaVersion)} is not 4, 5 or 6`);
+  if (schemaVersion !== 4 && schemaVersion !== 5 && schemaVersion !== 6 && schemaVersion !== 7) {
+    throw new TypeError(`schema version ${String(schemaVersion)} is not 4, 5, 6 or 7`);
+  }
   const modules = modulesOf(schemaVersion);
   exactKeys(manifest, ["schemaVersion", "engineSource", "identities", "artifacts", ...(schemaVersion === 4 ? [] : ["nativeUtilities"])]);
   const source = record(manifest["engineSource"], "engineSource");
@@ -143,7 +182,7 @@ export function decodeEngineRelease(bytes: Uint8Array): EngineReleaseManifest {
   if (bytes.byteLength > MAX_RELEASE_JSON_BYTES) throw failure(`release.json exceeds ${String(MAX_RELEASE_JSON_BYTES)} bytes`);
   let manifest: EngineReleaseManifest;
   try { manifest = decodeManifest(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes))); }
-  catch (error: unknown) { throw failure(`release.json is not a schema-4, schema-5 or schema-6 engine release: ${reason(error)}`); }
+  catch (error: unknown) { throw failure(`release.json is not a schema-4, schema-5, schema-6 or schema-7 engine release: ${reason(error)}`); }
   if (!Buffer.from(canonicalBytes(manifest)).equals(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength))) {
     throw failure("release.json is not in the engine's canonical form (two-space JSON in schema order, then one newline)");
   }
@@ -162,17 +201,40 @@ function assetUrl(value: unknown, name: EngineFileName): string {
 }
 function decodeAssetUrls(value: unknown): EngineAssetUrls {
   const assets = record(value, "engine release assets");
-  const shared = SHARED_USERSPACE_MODULE.name;
-  exactKeys(assets, ["release.json", "LICENSE", ...BASE_MODULES.map(module => module.name)], [shared]);
+  exactKeys(assets, COMMON_RELEASE_FILES, OPTIONAL_USERSPACE_MODULES);
+  const optional: Partial<Record<OptionalUserspaceModuleName, string>> = {};
+  for (const name of OPTIONAL_USERSPACE_MODULES) {
+    if (assets[name] !== undefined) optional[name] = assetUrl(assets[name], name);
+  }
+  const hasLegacy = optional["oxidevm_userspace.wasm"] !== undefined;
+  const hasSharedLegacy = optional["oxidevm_userspace_shared.wasm"] !== undefined;
+  const hasSingleIsa = optional["oxidevm_userspace_x86_64.wasm"] !== undefined
+    || optional["oxidevm_userspace_x86_64_shared.wasm"] !== undefined
+    || optional["oxidevm_userspace_arm64.wasm"] !== undefined
+    || optional["oxidevm_userspace_arm64_shared.wasm"] !== undefined;
+  if (hasSingleIsa) {
+    if (hasLegacy || hasSharedLegacy) {
+      throw new TypeError("engine release assets cannot mix legacy combined and single-ISA Userspace modules");
+    }
+    for (const required of [
+      "oxidevm_userspace_x86_64.wasm",
+      "oxidevm_userspace_x86_64_shared.wasm",
+      "oxidevm_userspace_arm64.wasm",
+      "oxidevm_userspace_arm64_shared.wasm",
+    ] as const) {
+      if (optional[required] === undefined) throw new TypeError(`missing ${required} asset URL`);
+    }
+  } else if (!hasLegacy) {
+    throw new TypeError("missing oxidevm_userspace.wasm asset URL");
+  }
   return {
     "release.json": assetUrl(assets["release.json"], "release.json"),
     LICENSE: assetUrl(assets["LICENSE"], "LICENSE"),
     "oxidevm_core.wasm": assetUrl(assets["oxidevm_core.wasm"], "oxidevm_core.wasm"),
     "oxidevm_core_shared.wasm": assetUrl(assets["oxidevm_core_shared.wasm"], "oxidevm_core_shared.wasm"),
     "oxidevm_netstack.wasm": assetUrl(assets["oxidevm_netstack.wasm"], "oxidevm_netstack.wasm"),
-    "oxidevm_userspace.wasm": assetUrl(assets["oxidevm_userspace.wasm"], "oxidevm_userspace.wasm"),
     "oxidevm_tls.wasm": assetUrl(assets["oxidevm_tls.wasm"], "oxidevm_tls.wasm"),
-    ...(assets[shared] === undefined ? {} : { [shared]: assetUrl(assets[shared], shared) }),
+    ...optional,
   };
 }
 
@@ -237,8 +299,19 @@ export function pinEngineRelease(releaseJson: Uint8Array, license: EngineLicense
   const manifest = decodeEngineRelease(releaseJson);
   const id = hash(releaseJson);
   if (download !== null && download.release !== `engine-${id}`) throw failure(`the download location names ${download.release}, not engine-${id}`);
-  if (download?.kind === "github-release-assets" && (download.assets[SHARED_USERSPACE_MODULE.name] !== undefined) !== (manifest.schemaVersion === 6)) {
-    throw failure(`the download location must list ${SHARED_USERSPACE_MODULE.name} exactly when the release is schema 6; this release is schema ${String(manifest.schemaVersion)}`);
+  if (download?.kind === "github-release-assets") {
+    const expected = new Set<string>(["release.json", "LICENSE", ...modulesOf(manifest.schemaVersion).map(module => module.name)]);
+    const actual = new Set<string>(Object.keys(download.assets));
+    for (const name of expected) {
+      if (!actual.has(name)) {
+        throw failure(`the download location must list ${name} for schema ${String(manifest.schemaVersion)}`);
+      }
+    }
+    for (const name of actual) {
+      if (!expected.has(name)) {
+        throw failure(`the download location must not list ${name} for schema ${String(manifest.schemaVersion)}`);
+      }
+    }
   }
   return { id, manifest, manifestBytes: releaseJson.byteLength, license: decodeEngineLicense(license), download };
 }

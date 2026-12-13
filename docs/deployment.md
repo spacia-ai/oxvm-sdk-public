@@ -15,7 +15,11 @@ Cross-Origin-Embedder-Policy: require-corp
 ```
 
 Serve `.wasm` as `application/wasm`, module workers as JavaScript and image JSON
-as `application/json`. Prevent SPA fallback from returning HTML for missing
+as `application/json`. Serve content-addressed `.wasm` engine modules with a
+cacheable `Cache-Control` header (for example `public, max-age=31536000, immutable`
+in production, and never blanket `no-store`) so Chromium can populate and reuse V8's
+compiled WebAssembly code cache on warm reloads; keep worker scripts on `no-store`
+where WebKit COEP revalidation workarounds apply. Prevent SPA fallback from returning HTML for missing
 worker, Wasm, manifest and chunk URLs. Configure a restrictive CSP that permits
 the application's module workers, Wasm compilation and intended asset origins.
 Do not replace a missing isolation header with a browser security flag.

@@ -39,7 +39,7 @@ describe("schema 6", () => {
       { ...six.manifest, artifacts: [...artifacts.slice(0, 5), { ...last, mode: "system" }] },
       { ...six.manifest, artifacts: [...artifacts, last] },
       { schemaVersion: 6, engineSource: six.manifest.engineSource, identities: six.manifest.identities, artifacts },
-      { ...six.manifest, schemaVersion: 7 },
+      { ...six.manifest, schemaVersion: 8 },
     ]) expect(thrown(() => decodeEngineRelease(encode(manifest)))).toMatchObject({ code: "CORE_LOAD_FAILED" });
   });
 
@@ -69,6 +69,50 @@ describe("schema 6", () => {
     const failure = resolveEngineDirectory({ engineDir: source }, pin);
     await expect(failure).rejects.toMatchObject({ code: "CORE_LOAD_FAILED" });
     await expect(failure).rejects.toThrow(shared);
+  });
+});
+
+describe("schema 7", () => {
+  const seven = syntheticEngineRelease(0, undefined, 7);
+  const urls = (names: Iterable<string>) => Object.fromEntries(["release.json", "LICENSE", ...names].map((name, index) => [name, `https://api.github.com/repos/spacia-ai/oxidevm-sdk/releases/assets/${String(index + 300)}`]));
+
+  it("decodes, pins, verifies and stages all eight single-ISA modules", async () => {
+    const manifest = decodeEngineRelease(seven.releaseJson);
+    expect(manifest).toEqual(seven.manifest);
+    expect(manifest.artifacts.map(artifact => artifact.name)).toEqual([
+      "oxidevm_core.wasm",
+      "oxidevm_core_shared.wasm",
+      "oxidevm_netstack.wasm",
+      "oxidevm_tls.wasm",
+      "oxidevm_userspace_x86_64.wasm",
+      "oxidevm_userspace_x86_64_shared.wasm",
+      "oxidevm_userspace_arm64.wasm",
+      "oxidevm_userspace_arm64_shared.wasm",
+    ]);
+    const assetList = decodeEngineAssetUrls(urls(seven.modules.keys()));
+    expect(Object.keys(assetList)).toHaveLength(10);
+    const download = { kind: "github-release-assets" as const, release: `engine-${seven.id}`, assets: assetList };
+    const pin = pinEngineRelease(seven.releaseJson, seven.licenseIdentity, download);
+    expect(pin.download).toEqual(download);
+
+    const source = join(root, "seven");
+    await writeSyntheticRelease(source, seven);
+    await expect(copyEngineRelease(source, join(root, "staged-seven"), pin)).resolves.toBe(10);
+    expect((await readdir(join(root, "staged-seven"))).sort()).toEqual(["LICENSE", "release.json", ...seven.modules.keys()].sort());
+    await rm(join(source, "oxidevm_userspace_arm64_shared.wasm"));
+    await expect(resolveEngineDirectory({ engineDir: source }, pin)).rejects.toThrow("oxidevm_userspace_arm64_shared.wasm");
+  });
+
+  it("refuses mixing legacy combined and single-ISA Userspace asset URLs", () => {
+    const six = syntheticEngineRelease(0, undefined, 6);
+    const sixUrls = decodeEngineAssetUrls(urls(six.modules.keys()));
+    expect(thrown(() => pinEngineRelease(seven.releaseJson, seven.licenseIdentity, {
+      kind: "github-release-assets", release: `engine-${seven.id}`, assets: sixUrls,
+    }))).toMatchObject({ code: "CORE_LOAD_FAILED" });
+    expect(thrown(() => decodeEngineAssetUrls({
+      ...urls(seven.modules.keys()),
+      "oxidevm_userspace.wasm": "https://api.github.com/repos/spacia-ai/oxidevm-sdk/releases/assets/999",
+    }))).toMatchObject({ code: "CORE_LOAD_FAILED" });
   });
 });
 const localOnly = pinEngineRelease(release.releaseJson, release.licenseIdentity, null);

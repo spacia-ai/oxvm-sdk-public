@@ -1,5 +1,6 @@
 import {decodePreparedShippedListings,type PreparedShippedListing} from "./shipped-listings.js";
 import {decodeImageInfo,type ImageInfo} from "../../image.js";
+import { isUserspaceCpuProfile, type UserspaceCpuProfile } from "../../values.js";
 import { decodeManagedRuntimes, type ManagedRuntimes } from "../managed-runtimes.js";
 import { exactKeys, integer, record, string } from "../decode.js";
 import { VMError } from "../errors.js";
@@ -75,7 +76,7 @@ export interface PreparedUserspaceRootfs {
   readonly identity?: PreparedImageIdentity;
   readonly id: string;
   readonly version: string;
-  readonly cpuProfile: "x86-64-v2" | "x86-64-v3";
+  readonly cpuProfile: UserspaceCpuProfile;
   readonly rootTreeSha256: string;
   readonly workspaceBaseSha256?: string;
   /** How the workspace's saved /workspace met this image; set when the image has a workspace base. */
@@ -232,7 +233,7 @@ export function decodePreparedUserspaceRootfs(value: unknown): PreparedUserspace
   const identity=rootfs["identity"]===undefined?undefined:decodeImageInfo(rootfs["identity"]);
   if(identity!==undefined&&(identity.mode!=="userspace"||identity.id!==rootfs["id"]||identity.version!==rootfs["version"]||identity.cpuProfile!==rootfs["cpuProfile"])) throw new VMError("PROTOCOL_ERROR","prepared rootfs identity is inconsistent");
   const cpuProfile = string(rootfs["cpuProfile"], "rootfs CPU profile");
-  if (cpuProfile !== "x86-64-v2" && cpuProfile !== "x86-64-v3") {
+  if (!isUserspaceCpuProfile(cpuProfile)) {
     throw new VMError("PROTOCOL_ERROR", "rootfs CPU profile is invalid");
   }
   const hash = string(rootfs["rootTreeSha256"], "rootfs tree hash");

@@ -33,9 +33,26 @@ export class UserspaceWorkerCheckpoints {
     if (this.#state.kind !== "ready") throw new VMError("PROTOCOL_ERROR", "Native checkpoint session is not configured");
     const session = this.#state.session;
     switch (request.type) {
-      case "cold-start": return startNativeCold(this.#state.runtime,this.#storage,request.sourceId,signal);
+      case "cold-start": {
+        let result;
+        if (request.directReady === true) {
+          if (this.#state.runtime.completeDirectCold === undefined) {
+            throw new VMError("PROTOCOL_ERROR", "Direct-ready cold start is unsupported by runtime");
+          }
+          result = await this.#state.runtime.completeDirectCold(signal);
+          this.#state.runtime.coldPublished();
+        } else {
+          result = await startNativeCold(this.#state.runtime, this.#storage, request.sourceId, signal);
+        }
+        await this.#state.runtime.mountVolumes?.(signal);
+        return result;
+      }
       case "capture": return session.capture({ kind: request.kind, ...(request.label === undefined ? {} : { label: request.label }), signal });
-      case "restore": return session.restore(request.snapshot, { signal, ...(request.startup===undefined?{}:{startup:request.startup}), ...(request.replacedId === undefined ? {} : { replacedId: request.replacedId }),...(request.initialStart===undefined?{}:{initialStart:request.initialStart}) });
+      case "restore": {
+        const result = await session.restore(request.snapshot, { signal, ...(request.startup===undefined?{}:{startup:request.startup}), ...(request.replacedId === undefined ? {} : { replacedId: request.replacedId }),...(request.initialStart===undefined?{}:{initialStart:request.initialStart}) });
+        await this.#state.runtime.mountVolumes?.(signal);
+        return result;
+      }
       case "dirty": return session.dirty();
       case "app-data": session.setAppData(request.data); return undefined;
       case "prepare-image": return this.#prepareImage(request.reason ?? "automatic", signal);

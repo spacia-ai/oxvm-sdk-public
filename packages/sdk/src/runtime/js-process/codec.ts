@@ -4,7 +4,11 @@ import type { FileDescriptor, LinuxPath } from "../../js-process-types.js";
 import type { AttentionCounter } from "../host-attention.js";
 
 const Number = globalThis.Number, BigInt = globalThis.BigInt, DataView = globalThis.DataView, Uint8Array = globalThis.Uint8Array, ArrayBuffer = globalThis.ArrayBuffer;
-const apply = Reflect.apply, appendPart = Array<Uint8Array>().push, isSafeInteger = Number.isSafeInteger;
+const apply = Reflect.apply, isSafeInteger = Number.isSafeInteger;
+const utf8Encoder = new TextEncoder();
+const encodeUtf8 = utf8Encoder.encode.bind(utf8Encoder);
+const utf8FatalDecoder = new TextDecoder("utf-8", { fatal: true });
+const decodeFatalUtf8 = utf8FatalDecoder.decode.bind(utf8FatalDecoder);
 const bytes = new Uint8Array<ArrayBufferLike>(new ArrayBuffer(0));
 const viewPrototype = Reflect.getPrototypeOf(Uint8Array.prototype) ?? protocol("Typed arrays are unavailable");
 const bufferGetter: unknown = Reflect.get(Object.getOwnPropertyDescriptor(viewPrototype, "buffer") ?? {}, "get");
@@ -30,12 +34,30 @@ const setBigUint64 = viewMethods.setBigUint64.value ?? protocol("Binary u64 writ
 export const JS_PROCESS_PROTOCOL_VERSION = 5;
 /** The native execution broker's per-process channel: `spawn`, `start` and `stop` in, `error` and
  * `message` out. Version 2 adds `start.attention`, the port that receives one notice per Linux
- * request the broker forwards to the execution worker (`workers/attention-notices.ts`). */
-export const NATIVE_BROKER_PROCESS_VERSION = 2;
+ * request the broker forwards to the execution worker (`workers/attention-notices.ts`).
+ * Version 3 carries the optional detached spawn version in the native start message. Version 4 also carries the
+ * optional timer service version. Version 5 splits the native service channel into a direct `port` (requests and
+ * normal async replies between process worker and driver) and a broker-only `syncPort` (sync mailbox replies,
+ * proxy `signal-notice` frames, and signal-fenced async replies). */
+export const NATIVE_BROKER_PROCESS_VERSION = 5;
 export const JS_MAILBOX_BYTES = 16 * 1024 ** 2 + 4096;
 export const JS_MAX_IO_BYTES = 16 * 1024 ** 2;
 export const JS_LEGACY_MAX_OPERATION = 65552;
-export const JS_MAX_OPERATION = 65556;
+export const JS_FILE_MAX_OPERATION = 65556;
+export const JS_DETACHED_SPAWN = 65557;
+export const JS_SLEEP_UNTIL = 65558;
+export const JS_FILE_BATCH = 65559;
+export const JS_COMPOUND_READ_FILE = 65560;
+export const JS_COMPOUND_WRITE_FILE = 65561;
+export const JS_COMPOUND_READ_DIR = 65562;
+export const JS_COMPOUND_REMOVE_TREE = 65563;
+export const JS_MAX_OPERATION = JS_COMPOUND_REMOVE_TREE;
+/** Optional native spawn that starts a fresh Linux session before exec. */
+export const JS_DETACHED_SPAWN_VERSION = 1;
+export function decodeDetachedSpawnVersion(value: unknown): typeof JS_DETACHED_SPAWN_VERSION | undefined {
+  if (value !== undefined && value !== JS_DETACHED_SPAWN_VERSION) protocol("Invalid detached spawn version");
+  return value;
+}
 /** Additive OXJR file operations advertised by an optional engine export. */
 export const JS_FILE_SERVICES_VERSION = 1;
 /** Optional owned-child pipe flags and absolute poll deadlines. */
@@ -48,6 +70,9 @@ export function jsMailboxAttention(mailbox: SharedArrayBuffer): AttentionCounter
 export function writeBytes(target: Uint8Array, source: ArrayLike<number>, offset = 0): void { apply(byteSet, target, [source, offset]); }
 export function viewBytes(target: Uint8Array, begin: number, end?: number): Uint8Array { return apply(byteSubarray, target, [begin, end]); }
 export function copyBytes(target: Uint8Array, begin = 0, end?: number): Uint8Array<ArrayBuffer> { return apply(byteSlice, target, [begin, end]); }
+/** Intrinsic-safe little-endian reads from a pre-allocated mailbox DataView. */
+export function readViewU32(view: DataView, offset: number): number { return apply(getUint32, view, [offset, true]); }
+export function readViewU64(view: DataView, offset: number): bigint { return apply(getBigUint64, view, [offset, true]); }
 /** The caller owns the entire backing buffer. Large transfers avoid a structured-clone copy. */
 export function postOwnedPayload(port: Pick<InstanceType<typeof MessagePort>, "postMessage">, message: unknown, payload: Uint8Array): void {
   const buffer: unknown = payload.byteLength >= 4096 ? apply(byteBuffer, payload, []) : undefined;
@@ -82,32 +107,60 @@ export function descriptor(value: unknown): FileDescriptor {
 function isDescriptor(value: unknown): value is FileDescriptor { return typeof value === "number" && isSafeInteger(value) && value >= 0 && value <= 0x7fff_ffff; }
 
 export class Writer {
-  readonly #parts: Uint8Array[] = [];
+  #buffer = new Uint8Array(96);
+  #view = new DataView(this.#buffer.buffer);
   #length = 0;
-  raw(bytes: Uint8Array): this {
-    if (this.#length + bytes.byteLength > JS_MAILBOX_BYTES - 64) protocol("Linux request exceeds its byte limit");
-    apply(appendPart, this.#parts, [bytes]); this.#length += bytes.byteLength; return this;
+  #reserve(extra: number): number {
+    const start = this.#length, end = start + extra;
+    if (end > JS_MAILBOX_BYTES - 64) protocol("Linux request exceeds its byte limit");
+    if (end > this.#buffer.byteLength) {
+      let next = this.#buffer.byteLength * 2;
+      while (next < end) next *= 2;
+      const grown = new Uint8Array(Math.min(next, JS_MAILBOX_BYTES - 64));
+      writeBytes(grown, viewBytes(this.#buffer, 0, start));
+      this.#buffer = grown;
+      this.#view = new DataView(grown.buffer);
+    }
+    this.#length = end;
+    return start;
   }
-  u8(value: number): this { return this.raw(Uint8Array.of(integer(value, "u8", 0, 255))); }
-  u32(value: number): this { const b = new Uint8Array(4); apply(setUint32, new DataView(b.buffer), [0, integer(value, "u32", 0, 0xffff_ffff), true]); return this.raw(b); }
+  raw(bytes: Uint8Array): this {
+    const start = this.#reserve(bytes.byteLength);
+    writeBytes(this.#buffer, bytes, start);
+    return this;
+  }
+  u8(value: number): this {
+    const byte = integer(value, "u8", 0, 255);
+    const start = this.#reserve(1);
+    this.#buffer[start] = byte;
+    return this;
+  }
+  u32(value: number): this {
+    const checked = integer(value, "u32", 0, 0xffff_ffff);
+    const start = this.#reserve(4);
+    apply(setUint32, this.#view, [start, checked, true]);
+    return this;
+  }
   u64(value: bigint | number): this {
     if (typeof value === "number") integer(value, "u64", 0);
     const big = BigInt(value); if (big < 0n || big > 0xffff_ffff_ffff_ffffn) protocol("u64 is out of range");
-    const b = new Uint8Array(8); apply(setBigUint64, new DataView(b.buffer), [0, big, true]); return this.raw(b);
+    const start = this.#reserve(8);
+    apply(setBigUint64, this.#view, [start, big, true]);
+    return this;
   }
   blob(bytes: Uint8Array): this { return this.u32(bytes.byteLength).raw(bytes); }
   path(path: LinuxPath): this {
-    const bytes = typeof path === "string" ? new TextEncoder().encode(path) : path;
+    const bytes = typeof path === "string" ? encodeUtf8(path) : path;
     if (bytes.byteLength >= 4096 || bytes.includes(0)) throw new VMError("INVALID_ARGUMENT", "Linux path exceeds 4095 bytes or contains NUL");
     return this.blob(bytes);
   }
   strings(values: readonly string[]): this {
     if (values.length > 4096) protocol("Linux argument count exceeds 4096");
     this.u32(values.length);
-    for (const value of values) { if (value.includes("\0")) protocol("Linux argument contains NUL"); this.blob(new TextEncoder().encode(value)); }
+    for (const value of values) { if (value.includes("\0")) protocol("Linux argument contains NUL"); this.blob(encodeUtf8(value)); }
     return this;
   }
-  finish(): Uint8Array<ArrayBuffer> { const bytes = new Uint8Array(this.#length); let offset = 0; for (const part of this.#parts) { writeBytes(bytes, part, offset); offset += part.byteLength; } return bytes; }
+  finish(): Uint8Array<ArrayBuffer> { return copyBytes(this.#buffer, 0, this.#length); }
 }
 export class Reader {
   readonly #view: DataView;
@@ -129,7 +182,7 @@ export class Reader {
   u32(): number { return apply(getUint32, this.#view, [this.#take(4), true]); }
   u64(): bigint { return apply(getBigUint64, this.#view, [this.#take(8), true]); }
   blob(maximum = JS_MAX_IO_BYTES): Uint8Array { const length = this.u32(); if (length > maximum) protocol("Linux record field exceeds its limit"); return this.raw(length); }
-  text(maximum = 1024 * 1024): string { try { return new TextDecoder("utf-8", { fatal: true }).decode(this.blob(maximum)); } catch { return protocol("Invalid UTF-8 in Linux metadata"); } }
+  text(maximum = 1024 * 1024): string { try { return decodeFatalUtf8(this.blob(maximum)); } catch { return protocol("Invalid UTF-8 in Linux metadata"); } }
   strings(): string[] { const count = this.u32(); if (count > 4096) protocol("Linux argument count exceeds 4096"); return Array.from({ length: count }, () => this.text()); }
   end(): void { if (this.#offset !== this.bytes.byteLength) protocol("Unexpected Linux record fields"); }
 }

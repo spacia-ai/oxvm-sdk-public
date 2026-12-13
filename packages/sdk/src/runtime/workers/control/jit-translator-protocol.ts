@@ -119,11 +119,15 @@ export function decodeJitTranslatorResponse(value: unknown): JitTranslatorRespon
     if (!Array.isArray(listed) || listed.length === 0 || listed.length > MAX_LINKED_JIT_MEMBERS) {
       throw protocol("JIT translator members are invalid");
     }
-    const members = listed.map((value: unknown): JitTranslatedMember => {
-      const fields = record(value, "JIT translator member");
-      exactKeys(fields, ["id", "artifact"]);
-      return { id: u64(fields["id"], "JIT translator result id"), artifact: artifact(fields["artifact"]) };
-    });
+    const members = new Array<JitTranslatedMember>(listed.length);
+    for (let index = 0; index < listed.length; index += 1) {
+      const fields = record(listed[index], "JIT translator member");
+      exactTwoKeys(fields, "id", "artifact");
+      members[index] = {
+        id: u64(fields["id"], "JIT translator result id"),
+        artifact: artifact(fields["artifact"]),
+      };
+    }
     const linkedBytes = message["linkedBytes"] === null
       ? null
       : integer(message["linkedBytes"], "JIT translator linked length", 8, MAX_ARTIFACT_LENGTH);
@@ -151,9 +155,23 @@ export function decodeJitTranslatorResponse(value: unknown): JitTranslatorRespon
   };
 }
 
+function exactTwoKeys(
+  value: Readonly<Record<string, unknown>>,
+  first: string,
+  second: string,
+): void {
+  if (!Object.hasOwn(value, first)) throw protocol(`missing protocol field ${first}`);
+  if (!Object.hasOwn(value, second)) throw protocol(`missing protocol field ${second}`);
+  for (const key in value) {
+    if (Object.hasOwn(value, key) && key !== first && key !== second) {
+      throw protocol(`unexpected protocol field ${key}`);
+    }
+  }
+}
+
 function artifact(value: unknown): JitTranslatedArtifact {
   const fields = record(value, "JIT translator artifact");
-  exactKeys(fields, ["cacheKey", "moduleLength"]);
+  exactTwoKeys(fields, "cacheKey", "moduleLength");
   return {
     cacheKey: u64(fields["cacheKey"], "JIT translator artifact key"),
     moduleLength: integer(fields["moduleLength"], "JIT translator artifact length", 1, MAX_ARTIFACT_LENGTH),

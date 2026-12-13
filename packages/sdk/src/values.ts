@@ -3,6 +3,11 @@ import { VMError } from "./runtime/errors.js";
 export type RuntimeMode = "system" | "userspace";
 export type ImagePreparation = "on-demand" | "before-ready";
 export type CPUProfile = "x86-64-v2" | "x86-64-v3";
+export type UserspaceCpuProfile = CPUProfile | "android-arm64";
+
+export function isUserspaceCpuProfile(value: unknown): value is UserspaceCpuProfile {
+  return value === "x86-64-v2" || value === "x86-64-v3" || value === "android-arm64";
+}
 
 declare const sha256Brand: unique symbol;
 declare const processIdBrand: unique symbol;

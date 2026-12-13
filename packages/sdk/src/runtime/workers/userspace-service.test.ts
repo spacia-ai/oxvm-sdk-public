@@ -30,6 +30,15 @@ describe("Userspace service boundaries", () => {
     expect(userspaceExecutionPending(undefined, 0)).toBe(false);
     expect(userspaceExecutionPending(runtime, 1)).toBe(true);
   });
+  it("treats exited processes awaiting output ack as idle for guest-run continuation", () => {
+    const runtime = { instance: { exports: {
+      oxidevm_userspace_live_process_count: () => 0,
+      oxidevm_userspace_detached_io_pending: () => 0,
+      oxidevm_userspace_pending_work: () => 2 | 4,
+    } } };
+    expect(userspaceExecutionPending(runtime, 0)).toBe(false);
+    expect(userspaceExecutionPending(runtime, 1)).toBe(true);
+  });
   it("keeps Rust-owned kernel work scheduled after its final guest process exits", () => {
     expect(nativeExecutionPending(0, 1)).toBe(true);
     expect(nativeExecutionPending(0, 0)).toBe(false);

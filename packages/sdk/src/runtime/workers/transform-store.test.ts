@@ -64,5 +64,30 @@ describe("TransformStore", () => {
     const failing = new TransformStore({ readTransformCache: () => Promise.reject(new Error("gone")), writeTransformCache: () => Promise.resolve() }, RELEASE, error => { warned.push(error); });
     expect(await failing.load(program)).toBeUndefined();
     expect(warned).toHaveLength(2);
+    // Transient storage failures do not poison the in-memory cache.
+    expect(failing.peek(program)).toBeUndefined();
+  });
+
+  it("serves repeat lookups from memory via peek without hitting storage again", async () => {
+    let reads = 0;
+    const saved = new Map<string, Uint8Array<ArrayBuffer>>();
+    const files: TransformFiles = {
+      readTransformCache: namespace => { reads += 1; return Promise.resolve(saved.get(namespace)); },
+      writeTransformCache: (namespace, data) => { saved.set(namespace, data); return Promise.resolve(); },
+    };
+    const store = new TransformStore(files, RELEASE, () => undefined);
+    expect(store.peek(program)).toBeUndefined();
+    expect(await store.load(program)).toBeUndefined();
+    expect(reads).toBe(1);
+    // Cached miss stays resident in memory as [].
+    expect(store.peek(program)).toEqual([]);
+    expect(await store.load(program)).toBeUndefined();
+    expect(reads).toBe(1);
+
+    const a = "c".repeat(64);
+    store.keep(program, { entries: [entry(a)], used: [a] });
+    expect(store.peek(program)?.map(item => item.key)).toEqual([a]);
+    expect((await store.load(program))?.map(item => item.key)).toEqual([a]);
+    expect(reads).toBe(1);
   });
 });

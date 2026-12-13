@@ -4,7 +4,7 @@ import { vi } from "vitest";
 import { canonicalUserspaceRootfsBytes, decodeUserspaceRootfsManifest, userspaceTreeIdentity } from "../userspace-rootfs.js";
 import { sha256Hex } from "./snapshot-content.js";
 export const ROOTFS_CHECKPOINT_URL = "https://profiles.example/rootfs/manifest.json";
-export async function signedCheckpointRootfsFixture(version = "2026.10.13",schemaVersion:2|3|6|8|9=2,content = new Uint8Array([1, 2, 3]),fileRoot="bin", signingKeys?:CryptoKeyPair) {
+export async function signedCheckpointRootfsFixture(version = "2026.10.13",schemaVersion:2|3|6|8|9|10=2,content = new Uint8Array([1, 2, 3]),fileRoot="bin", signingKeys?:CryptoKeyPair) {
   const evidence = new Uint8Array([4]);
   const blobHash = await sha256Hex(content), evidenceHash = await sha256Hex(evidence);
   const evidenceRef = { url: "./evidence", bytes: 1, sha256: evidenceHash };
@@ -18,12 +18,17 @@ export async function signedCheckpointRootfsFixture(version = "2026.10.13",schem
       artifacts.push({sha256:chunk.sha256,encoding:"gzip",url,encodedBytes:data.length,encodedSha256:await sha256Hex(data)});
     });packs={index,artifacts};
   }
+  const entries = schemaVersion === 10
+    ? [{ type: "directory", path: "system", mode: 0o755 }, { type: "directory", path: "system/bin", mode: 0o755 },
+      { type: "file", path: "system/bin/linker64", mode: 0o755, blob: blobHash }]
+    : [{ type: "directory", path: fileRoot, mode: 0o755 }, { type: "file", path: `${fileRoot}/app`, mode: 0o755, blob: blobHash }];
   const input = {
     schemaVersion, ...(schemaVersion === 9 ? { nativeUtilities: { identity: "oxidevm-rust-toybox", abi: 65535, catalogSha256: "b".repeat(64) } } : {}), ...(packs===undefined?{}:{packs}), ...(schemaVersion>=3?{workspaceBaseSha256:"0".repeat(64)}:{}),kind: "linux-user-rootfs", id: "test-rootfs", version,
-    architecture: "x86_64", cpuProfile: "x86-64-v2", sourceDateEpoch: 1_786_060_800,
-    rootTreeSha256: "0".repeat(64), fileCount: 2, totalBytes: content.length,
+    ...(schemaVersion === 10 ? { architecture: "aarch64", cpuProfile: "android-arm64", androidApi: 37, pageBytes: 4096 }
+      : { architecture: "x86_64", cpuProfile: "x86-64-v2" }), sourceDateEpoch: 1_786_060_800,
+    rootTreeSha256: "0".repeat(64), fileCount: entries.length, totalBytes: content.length,
     blobs: [{ sha256: blobHash, bytes: content.length, url: "./unread" }],
-    entries: [{ type: "directory", path: fileRoot, mode: 0o755 }, { type: "file", path: `${fileRoot}/app`, mode: 0o755, blob: blobHash }].map(entry=>({...entry,...(schemaVersion>=4?{ownership:{uid:1000,gid:1000}}:{}),...(schemaVersion>=6?{times:{accessNs:"0",modificationNs:"0"}}:{})})),
+    entries: entries.map(entry=>({...entry,...(schemaVersion>=4?{ownership:{uid:1000,gid:1000}}:{}),...(schemaVersion>=6?{times:{accessNs:"0",modificationNs:"0"}}:{})})),
     runtimes: { supportingFiles: [] },
     provenance: { keyId: "test", signature: "A".repeat(86), sbom: evidenceRef, notices: evidenceRef, correspondingSources: evidenceRef, reproducibility: evidenceRef },
   };

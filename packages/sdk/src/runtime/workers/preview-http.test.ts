@@ -13,7 +13,8 @@ class ScriptedRuntime implements PreviewRuntimePort {
   readonly #reads: Uint8Array[];
   #openFailures: number;
 
-  constructor(response: string, openFailures = 0) {
+  constructor(response: string | Uint8Array[], openFailures = 0) {
+    if (typeof response !== "string") { this.#reads = response; this.#openFailures = openFailures; return; }
     const bytes = new TextEncoder().encode(response);
     this.#reads = [bytes.slice(0, 17), bytes.slice(17)];
     this.#openFailures = openFailures;
@@ -119,9 +120,36 @@ describe("preview HTTP bridge", () => {
     expect(upgrade).toContain("host: localhost:3000\r\n");
     expect(upgrade).toContain("origin: http://localhost:3000\r\n");
   });
+
+  it.each([
+    { ancestor: "https://studio.example", expected: true },
+    { ancestor: "https://other.example", expected: false },
+    { ancestor: undefined, expected: false },
+  ])("uses the session jar for upgrades only with matching client context ($ancestor)", async ({ ancestor, expected }) => {
+    const runtime = new ScriptedRuntime("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
+    const session = new MessageChannel();
+    const request = new MessageChannel();
+    const jar = new PreviewCookieJar("preview.example", undefined, "https://studio.example");
+    jar.receive(["session=authorized; Path=/; HttpOnly; SameSite=Strict"], "/.site-maker/session");
+    const close = servePreviewSession(session.port2, 3000, runtime, { jar, guestHostname: "127.0.0.1" });
+    const response = new Promise<unknown>(resolve => { request.port1.onmessage = (event: MessageEvent<unknown>) => resolve(event.data); });
+    try {
+      session.port1.postMessage({ kind: "websocket", port: request.port2, path: "/hmr", protocols: [],
+        ...(ancestor === undefined ? {} : { client: { frame: "nested", ancestor, navigate: false } }),
+      }, [request.port2]);
+      await expect(response).resolves.toEqual({ kind: "error" });
+      const head = new TextDecoder().decode(runtime.written[0]);
+      expect(head).toContain("host: 127.0.0.1:3000\r\n");
+      expect(head).toContain("origin: http://127.0.0.1:3000\r\n");
+      expect(head.includes("cookie: session=authorized\r\n")).toBe(expected);
+    } finally { request.port1.close(); session.port1.close(); close(); }
+  });
 });
 
 class ScriptedWebSocketRuntime implements PreviewRuntimePort {
+  readonly #frames: Uint8Array[];
+
+  constructor(frames: Uint8Array[] = []) { this.#frames = frames; }
   readonly written: Uint8Array[] = [];
   #upgraded = false;
   #serverMessage = false;
@@ -151,6 +179,8 @@ class ScriptedWebSocketRuntime implements PreviewRuntimePort {
       const accept = Buffer.from(await crypto.subtle.digest("SHA-1", source)).toString("base64");
       return { kind: "read", bytes: new TextEncoder().encode(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\nSec-WebSocket-Protocol: fixture\r\n\r\n`) };
     }
+    const frame = this.#frames.shift();
+    if (frame !== undefined) return { kind: "read", bytes: frame };
     if (!this.#serverMessage) {
       this.#serverMessage = true;
       return { kind: "read", bytes: new Uint8Array([0x81, 6, ...new TextEncoder().encode("server")]) };
@@ -329,3 +359,167 @@ async function exchange(runtime: ScriptedRuntime, options: { origin: URL; jar: P
     return await head;
   } finally { close(); request.port1.close(); session.port1.close(); }
 }
+
+describe("preview response buffer ownership", () => {
+  async function collect(reads: Uint8Array[], method = "GET"): Promise<string> {
+    const session = new MessageChannel();
+    const request = new MessageChannel();
+    const close = servePreviewSession(session.port2, 3000, new ScriptedRuntime(reads));
+    try {
+      const completed = new Promise<string>((resolve, reject) => {
+        let body = "";
+        let sequence = 1;
+        request.port1.onmessage = ({ data }: MessageEvent<unknown>) => {
+          if (isMessage(data, "end")) resolve(body);
+          else if (isMessage(data, "error")) reject(new Error(String(data["code"])));
+          else if (isMessage(data, "data")) {
+            const bytes = data["bytes"];
+            if (!(bytes instanceof Uint8Array) || bytes.byteOffset !== 0 ||
+                bytes.byteLength !== bytes.buffer.byteLength || data["sequence"] !== sequence) {
+              reject(new Error("output exposes other bytes or breaks ordering"));
+              return;
+            }
+            body += new TextDecoder().decode(bytes);
+            request.port1.postMessage({ kind: "response-ack", sequence: sequence++ });
+          }
+        };
+      });
+      session.port1.postMessage({ kind: "request", port: request.port2, method,
+        path: "/", headers: [], hasBody: false }, [request.port2]);
+      request.port1.postMessage({ kind: "end", sequence: 1 });
+      return await completed;
+    } finally { close(); request.port1.close(); session.port1.close(); }
+  }
+
+  it("transfers exact payloads without copying the unread tail on each small chunk", async () => {
+    const response = new TextEncoder().encode("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+      + "1\r\nx\r\n".repeat(256) + "0\r\n\r\n");
+    const slices = vi.spyOn(Uint8Array.prototype, "slice");
+    try {
+      expect(await collect([response])).toBe("x".repeat(256));
+      const copied = slices.mock.results.reduce((sum, row) =>
+        sum + (row.type === "return" && row.value instanceof Uint8Array ? row.value.byteLength : 0), 0);
+      expect(copied).toBeLessThan(3 * response.length);
+    } finally { slices.mockRestore(); }
+  });
+
+  it("reads a split body without repeatedly copying its growing prefix", async () => {
+    const head = new TextEncoder().encode("HTTP/1.1 200 OK\r\nContent-Length: 8192\r\n\r\n");
+    const reads = Array.from({ length: 128 }, () => new Uint8Array(64).fill(65));
+    const set = vi.spyOn(Uint8Array.prototype, "set");
+    try {
+      expect(await collect([head, ...reads])).toBe("A".repeat(8192));
+      const copied = set.mock.calls.reduce((sum, [bytes]) => sum + bytes.length, 0);
+      expect(copied).toBeLessThan(2 * 8192);
+    } finally { set.mockRestore(); }
+  });
+
+  it("handles splits across every marker and releases only the exact EOF body", async () => {
+    const bytes = new TextEncoder().encode("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n");
+    for (let split = 1; split < bytes.length; split++) {
+      expect(await collect([bytes.slice(0, split), bytes.slice(split)])).toBe("abc");
+    }
+    expect(await collect(Array.from(bytes, byte => Uint8Array.of(byte)))).toBe("abc");
+    for (const [status, method, result] of [["200 OK", "GET", "abc"], ["200 OK", "HEAD", ""],
+      ["304 Not Modified", "GET", ""], ["204 No Content", "GET", ""]] as const) {
+      expect(await collect([new TextEncoder().encode("HTTP/1.1 " + status + "\r\n\r\nabc")], method)).toBe(result);
+    }
+  });
+
+  it("refuses an empty read instead of spinning for another reply", async () => {
+    await expect(collect([new Uint8Array(), new TextEncoder().encode("HTTP/1.1 204 No Content\r\n\r\n")]))
+      .rejects.toThrow("response-read");
+  });
+
+  it("preserves the phase for completed and incomplete over-limit headers", async () => {
+    const prefix = "HTTP/1.1 200 OK\r\nX-Large: ";
+    const header = (size: number) => new TextEncoder().encode(prefix + "a".repeat(size - prefix.length - 4) + "\r\n\r\n");
+    const limit = 64 * 1024;
+    const valid = header(limit);
+    const excess = header(limit + 1);
+    expect(await collect([valid])).toBe("");
+    for (const split of [1, limit - 4, limit - 3, limit - 2, limit - 1]) {
+      await expect(collect([excess.slice(0, split), excess.slice(split)])).rejects.toThrow("response-parse");
+    }
+    await expect(collect([excess.slice(0, limit), excess.slice(limit)])).rejects.toThrow("response-read");
+    await expect(collect([valid.slice(0, -3), new Uint8Array(8)])).rejects.toThrow("response-read");
+  });
+
+  it("fails on a truncated frame and on an oversized chunk size line with a delimiter", async () => {
+    const encoder = new TextEncoder();
+    await expect(collect([encoder.encode("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nabc")]))
+      .rejects.toThrow("response-body");
+    await expect(collect([encoder.encode("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0;"),
+      encoder.encode("a".repeat(65532)), encoder.encode("a\r\n\r\n")])).rejects.toThrow("response-body");
+  });
+});
+
+describe("preview frame ownership over transferred ports", () => {
+  async function receive(reads: Uint8Array[]) {
+    const runtime = new ScriptedWebSocketRuntime(reads);
+    const session = new MessageChannel();
+    const socket = new MessageChannel();
+    const close = servePreviewSession(session.port2, 3000, runtime);
+    const payloads: Uint8Array[] = [];
+    try {
+      const completed = new Promise<void>((resolve, reject) => {
+        socket.port1.onmessage = ({ data }: MessageEvent<unknown>) => {
+          if (isMessage(data, "message") && data["bytes"] instanceof Uint8Array) payloads.push(data["bytes"]);
+          if (isMessage(data, "error")) reject(new Error("WebSocket failed"));
+          if (isMessage(data, "close")) resolve();
+        };
+      });
+      session.port1.postMessage({ kind: "websocket", port: socket.port2, path: "/hmr", protocols: ["fixture"] }, [socket.port2]);
+      await completed;
+      for (const payload of payloads) {
+        expect(payload.byteOffset).toBe(0);
+        expect(payload.buffer.byteLength).toBe(payload.byteLength);
+      }
+      return { payloads, replies: runtime.written.slice(1).map(bytes => bytes[0]) };
+    } finally { close(); socket.port1.close(); session.port1.close(); }
+  }
+
+  it("keeps the next frame and the ping between fragments after transferring an exact buffer", async () => {
+    const bytes = Uint8Array.of(
+      0x82, 2, 7, 8, 0x02, 1, 9, 0x89, 1, 23, 0x80, 2, 10, 11, 0x82, 0, 0x88, 2, 3, 232,
+    );
+    for (let split = 1; split <= bytes.length; split++) {
+      const parts = [bytes.slice(0, split), bytes.slice(split)].filter(view => view.length > 0);
+      const { payloads, replies } = await receive(parts);
+      expect(payloads).toEqual([Uint8Array.of(7, 8), Uint8Array.of(9, 10, 11), new Uint8Array()]);
+      expect(replies).toEqual([0x8a, 0x88]);
+    }
+  });
+
+  it.each([[992, 65536], [1984, 65536], [992, 1024], [1984, 1024]])(
+    "transfers %i packed messages with %i-byte reads", async (count, size) => {
+      const expected = new Uint8Array(64).fill(42);
+      const frame = concat([Uint8Array.of(0x82, 64), expected]);
+      const wire = concat([...Array.from({ length: count }, () => frame), Uint8Array.of(0x88, 2, 3, 232)]);
+      const reads = Array.from({ length: Math.ceil(wire.length / size) }, (_, index) => wire.slice(size * index, size * (index + 1)));
+      const { payloads } = await receive(reads);
+      expect(payloads.length).toBe(count);
+      expect(payloads.every(bytes => Buffer.compare(bytes, expected) === 0)).toBe(true);
+    },
+  );
+
+  it.each([4, 8])("copies a split %i MiB frame once into the final buffer", async mib => {
+    const length = mib * 1024 * 1024;
+    const header = new Uint8Array(10);
+    header.set([0x82, 127]);
+    new DataView(header.buffer).setBigUint64(2, BigInt(length));
+    const pieces = Array.from({ length: length / 65536 }, (_, i) => new Uint8Array(65536).fill(i));
+    const spy = vi.spyOn(Uint8Array.prototype, "set");
+    try {
+      const { payloads } = await receive([header, ...pieces, Uint8Array.of(0x88, 2, 3, 232)]);
+      expect(payloads).toHaveLength(1);
+      const frame = payloads[0];
+      if (frame === undefined) throw new Error("Missing message");
+      expect(frame.length).toBe(length);
+      expect(pieces.every((piece, i) => Buffer.compare(piece, frame.subarray(i * 65536, (i + 1) * 65536)) === 0)).toBe(true);
+      const copied = spy.mock.calls.reduce((sum, [bytes]) => sum + bytes.length, 0);
+      expect(copied).toBeGreaterThanOrEqual(length);
+      expect(copied).toBeLessThan(length + 1024);
+    } finally { spy.mockRestore(); }
+  });
+});

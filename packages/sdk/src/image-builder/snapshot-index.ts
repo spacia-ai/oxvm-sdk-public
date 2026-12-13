@@ -4,7 +4,7 @@ import {VMError} from "../runtime/errors.js";
 import {defineImage,decodeTrustedImageKey,type ImageLocation,type TrustedImageKey} from "../image.js";
 import {decodeSHA256,type SHA256,type RuntimeMode} from "../values.js";
 import {decodeSnapshotRef,type SnapshotRef} from "../runtime/protocol/snapshots.js";
-import {USERSPACE_SNAPSHOT_SCHEMA} from "../runtime/workers/snapshot-manifest.js";
+import {isUserspaceSnapshotSchema, type UserspaceSnapshotManifest} from "../runtime/workers/snapshot-manifest.js";
 import {decodeShippedName} from "../runtime/managed-start.js";
 import {decodeSnapshotRecipe} from "./snapshot-recipe.js";
 import type {SnapshotRecipe} from "./snapshot-contracts.js";
@@ -15,7 +15,7 @@ export interface SnapshotBundleIndex {
   readonly publicBaseUrl:string;
   readonly source:SnapshotRef;readonly snapshot:SnapshotArtifact & {readonly downloadBytes:number};
   readonly image:ImageLocation<RuntimeMode>;readonly vm:NonNullable<SnapshotRecipe["vm"]>;
-  readonly compatibility:{readonly stateSchema:2|typeof USERSPACE_SNAPSHOT_SCHEMA;readonly stateFormatVersion:number;readonly wasmAPI:number;readonly workerProtocol:number;readonly frameProtocol:number;readonly storageChannel:number};
+  readonly compatibility:{readonly stateSchema:2|UserspaceSnapshotManifest["schema"];readonly stateFormatVersion:number;readonly wasmAPI:number;readonly workerProtocol:number;readonly frameProtocol:number;readonly storageChannel:number};
   readonly sdkVersion:string;readonly engineReleaseId:SHA256;readonly verifier:SnapshotArtifact;
   readonly receiptSHA256:SHA256|null;readonly artifacts:readonly SnapshotArtifact[];
   readonly reports:{readonly build:SnapshotArtifact;readonly test:SnapshotArtifact};
@@ -48,7 +48,7 @@ export function decodeSnapshotIndex(value:unknown):SnapshotBundleIndex {
   const vm=recipe.vm;if(vm===undefined||vm.memoryMiB===undefined)invalid();
   const identity=record(index["compatibility"],"snapshot compatibility");
   exactKeys(identity,["stateSchema","stateFormatVersion","wasmAPI","workerProtocol","frameProtocol","storageChannel"]);
-  const stateSchema=mode==="system"?2:USERSPACE_SNAPSHOT_SCHEMA;if(identity["stateSchema"]!==stateSchema)invalid();
+  const stateSchema=identity["stateSchema"];if(stateSchema!==2 && !isUserspaceSnapshotSchema(stateSchema) || (stateSchema===2)!==(mode==="system"))invalid();
   const reports=record(index["reports"],"bound reports");exactKeys(reports,["build","test"]);
   const distribution=record(index["distribution"],"snapshot distribution");exactKeys(distribution,["status"]);if(distribution["status"]!=="development-only")invalid();
   const signing=record(index["signing"],"snapshot signing");exactKeys(signing,["keyId","signature"]);

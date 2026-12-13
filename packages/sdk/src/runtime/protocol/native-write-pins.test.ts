@@ -4,8 +4,8 @@ import { PROTOCOL_VERSION } from "./common.js";
 import { decodeNativeGraphVersion, NATIVE_LOGICAL_CHECKPOINT_VERSION, supportsNativeCheckpointVersion } from "./native-capture.js";
 
 it("retains historical owners, ordered urgent notifications and host attention", () => {
-  expect(USERSPACE_API_VERSION).toBe(155);
-  expect(PROTOCOL_VERSION).toBe(187);
+  expect(USERSPACE_API_VERSION).toBe(163);
+  expect(PROTOCOL_VERSION).toBe(194);
   expect(supportsNativeCheckpointVersion(622)).toBe(true);
   expect(supportsNativeCheckpointVersion(180)).toBe(true);
   const graph = new Uint8Array(85), view = new DataView(graph.buffer);

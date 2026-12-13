@@ -6,14 +6,13 @@ import { integer, record, exactKeys } from "../../decode.js";
 import { VMError } from "../../errors.js";
 import { ASSISTANCE_LIMITS } from "../../protocol/assistance.js";
 import type { AssistanceResult } from "../../protocol/assistance-reply.js";
-import type { ProcessIO } from "./process-io.js";
+import type { NodeSocketIO, SocketInfo } from "./node-unix-sockets.js";
 import type { AsyncContext } from "./async-context.js";
 import { bindAsyncEvents, bindAsyncWritable, isEventListener, streamError } from "./node-streams.js";
 import { nodeResult } from "./node-file-operations.js";
 import { createSocketDefaults } from "./node-socket-defaults.js";
 import { connectSocket, socketConnectArguments, type SocketNetworking } from "./node-socket-connect.js";
 
-type SocketInfo = Extract<AssistanceResult, { kind: "socket" }>;
 const scheduleTimeout = globalThis.setTimeout.bind(globalThis);
 const cancelTimeout = globalThis.clearTimeout.bind(globalThis);
 
@@ -42,10 +41,14 @@ export type NodeSockets = Omit<ReturnType<typeof createSocketDefaults>, "timeout
 
 /** Linux owns connections and descriptors; the pinned Duplex owns application
  * buffering, half-close sequencing and backpressure. No browser socket API. */
-export function createNodeSockets(io: Pick<ProcessIO, "call" | "callSync" | "retain">, context: AsyncContext, scheduler?: ProcessScheduler, networking: SocketNetworking = {}): NodeSockets {
+export function createNodeSockets(io: NodeSocketIO, context: AsyncContext, scheduler?: ProcessScheduler, networking: SocketNetworking = {}): NodeSockets {
   const defaults = createSocketDefaults(networking.defaults);
   const deliver = <Result>(callback: () => Result): Promise<Result> => scheduler === undefined
     ? Promise.resolve(callback()) : scheduler.execute(callback);
+  // Every socket read/write/finish/close completion is explicitly delivered through `deliver(...)`,
+  // so avoid a redundant pre-delivery scheduler hop when the transport offers `callRaw`.
+  const callSocket = (operation: Parameters<NodeSocketIO["call"]>[0], referenced?: boolean, signal?: AbortSignal) =>
+    scheduler !== undefined && io.callRaw !== undefined ? io.callRaw(operation, referenced, signal) : io.call(operation, referenced, signal);
   class Socket extends Duplex {
     #info: SocketInfo | undefined;
     readonly #ready = Promise.withResolvers<SocketInfo>();
@@ -81,8 +84,10 @@ export function createNodeSockets(io: Pick<ProcessIO, "call" | "callSync" | "ret
       bindAsyncWritable(this, context);
       void this.#ready.promise.catch(() => undefined);
       if (options["fd"] !== undefined) {
-        const result = nodeResult(io.callSync({ kind: "socket-address", fd: integer(options["fd"], "socket fd", 1, 0xffff_ffff) }));
-        if (result.kind !== "socket" || result.peer === null) throw new TypeError("net.Socket fd is not connected");
+        const fd = integer(options["fd"], "socket fd", 1, 0xffff_ffff);
+        const result = io.unixSockets?.address(fd) ?? nodeResult(io.callSync({ kind: "socket-address", fd }));
+        if (result.kind !== "unix" && result.kind !== "socket" || (result.kind === "unix" ? !result.connected : result.peer === null))
+          throw new TypeError("net.Socket fd is not connected");
         this.#info = result; this.#ready.resolve(result); this.#reference();
       }
     }
@@ -91,19 +96,19 @@ export function createNodeSockets(io: Pick<ProcessIO, "call" | "callSync" | "ret
     get pending(): boolean { return this.#info === undefined; }
     get bytesRead(): number { return this.#readBytes; }
     get bytesWritten(): number { return this.#writtenBytes + this.writableLength; }
-    get localAddress(): string | undefined { return this.#info?.local.address; }
-    get localPort(): number | undefined { return this.#info?.local.port; }
+    get localAddress(): string | undefined { return this.#info?.kind === "socket" ? this.#info.local.address : undefined; }
+    get localPort(): number | undefined { return this.#info?.kind === "socket" ? this.#info.local.port : undefined; }
     get localFamily(): string | undefined { return this.localAddress === undefined ? undefined : family(this.localAddress); }
-    get remoteAddress(): string | undefined { return this.#info?.peer?.address; }
-    get remotePort(): number | undefined { return this.#info?.peer?.port; }
+    get remoteAddress(): string | undefined { return this.#info?.kind === "socket" ? this.#info.peer?.address : undefined; }
+    get remotePort(): number | undefined { return this.#info?.kind === "socket" ? this.#info.peer?.port : undefined; }
     get remoteFamily(): string | undefined { return this.remoteAddress === undefined ? undefined : family(this.remoteAddress); }
     address(): object {
-      return this.#info === undefined ? {} : { ...this.#info.local, family: family(this.#info.local.address) };
+      return this.#info?.kind === "socket" ? { ...this.#info.local, family: family(this.#info.local.address) } : {};
     }
 
     connect(...args: unknown[]): this {
       if (this.#connecting || this.#info !== undefined || this.destroyed) throw socketError("ERR_SOCKET_CLOSED", "Socket is already connected or closed");
-      const { options, callback } = socketConnectArguments(args, defaults, networking.lookup);
+      const { options, callback } = socketConnectArguments(args, defaults, networking.lookup, io.unixSockets !== undefined);
       if (callback !== undefined) this.once("connect", () => { Reflect.apply(callback, this, []); });
       this.#connecting = true; this.#reference();
       const run = context.capture();
@@ -115,7 +120,7 @@ export function createNodeSockets(io: Pick<ProcessIO, "call" | "callSync" | "ret
           });
           this.#info = result; this.#connecting = false; this.#ready.resolve(result);
           if (!this.#live()) return;
-          if (this.#noDelay !== undefined) socketOptionResult(await io.call({ kind: "socket-nodelay", fd: result.fd, enabled: this.#noDelay }, false));
+          if (result.kind === "socket" && this.#noDelay !== undefined) socketOptionResult(await io.call({ kind: "socket-nodelay", fd: result.fd, enabled: this.#noDelay }, false));
           if (!this.#live()) return;
           this.#applyKeepAlive();
           this.#refreshTimeout();
@@ -137,7 +142,7 @@ export function createNodeSockets(io: Pick<ProcessIO, "call" | "callSync" | "ret
 
     setNoDelay(enabled: unknown = true): this {
       this.#noDelay = Boolean(enabled);
-      if (this.#info !== undefined && !this.destroyed) {
+      if (this.#info?.kind === "socket" && !this.destroyed) {
         void io.call({ kind: "socket-nodelay", fd: this.#info.fd, enabled: this.#noDelay }, false)
           .then(socketOptionResult).catch((error: unknown) => deliver(() => { this.destroy(streamError(error)); }));
       }
@@ -152,7 +157,7 @@ export function createNodeSockets(io: Pick<ProcessIO, "call" | "callSync" | "ret
       return this;
     }
     #applyKeepAlive(): void {
-      if (this.#info === undefined || this.destroyed || this.#keepAlive === undefined) return;
+      if (this.#info?.kind !== "socket" || this.destroyed || this.#keepAlive === undefined) return;
       const result = io.callSync({ kind: "socket-keepalive", fd: this.#info.fd, ...this.#keepAlive });
       socketOptionResult(result);
     }
@@ -192,7 +197,7 @@ export function createNodeSockets(io: Pick<ProcessIO, "call" | "callSync" | "ret
         try {
           const socket = await this.#ready.promise;
           if (!this.#live()) return;
-          const result = nodeResult(await io.call({ kind: "socket-read", fd: socket.fd, length: ASSISTANCE_LIMITS.chunk }, false));
+          const result = nodeResult(await callSocket({ kind: "socket-read", fd: socket.fd, length: ASSISTANCE_LIMITS.chunk }, false));
           if (result.kind !== "data") throw new VMError("PROTOCOL_ERROR", "Invalid Linux socket read");
           if (!this.#live()) return;
           if (result.bytes.length === 0) { this.#eof = true; await deliver(() => run(() => { this.push(null); this.read(0); })); return; }
@@ -211,7 +216,7 @@ export function createNodeSockets(io: Pick<ProcessIO, "call" | "callSync" | "ret
         const socket = await this.#ready.promise;
         for (let offset = 0; offset < chunk.byteLength;) {
           const bytes = Uint8Array.from(chunk.subarray(offset, offset + ASSISTANCE_LIMITS.chunk));
-          const result = nodeResult(await io.call({ kind: "socket-write", fd: socket.fd, bytes }, false));
+          const result = nodeResult(await callSocket({ kind: "socket-write", fd: socket.fd, bytes }, false));
           if (result.kind !== "written" || result.count < 1 || result.count > bytes.length) throw new VMError("PROTOCOL_ERROR", "Invalid Linux socket write");
           offset += result.count; this.#refreshTimeout();
         }
@@ -225,7 +230,7 @@ export function createNodeSockets(io: Pick<ProcessIO, "call" | "callSync" | "ret
       try {
         if (!this.#connecting && this.#info === undefined) throw socketError("ERR_SOCKET_CLOSED", "Socket is not connected");
         const socket = await this.#ready.promise;
-        nodeResult(await io.call({ kind: "socket-shutdown", fd: socket.fd, direction: "write" }));
+        nodeResult(await callSocket({ kind: "socket-shutdown", fd: socket.fd, direction: "write" }));
         await deliver(() => run(() => done()));
       } catch (error) { await deliver(() => run(() => done(streamError(error)))); }
     }
@@ -236,7 +241,7 @@ export function createNodeSockets(io: Pick<ProcessIO, "call" | "callSync" | "ret
       const run = context.capture();
       try {
         if (this.#connecting) { try { await this.#ready.promise; } catch { /* Connection failure has no descriptor. */ } }
-        if (this.#info !== undefined) nodeResult(await io.call({ kind: "socket-close", fd: this.#info.fd }));
+        if (this.#info !== undefined) nodeResult(await callSocket({ kind: "socket-close", fd: this.#info.fd }));
       } catch (failure) { error ??= streamError(failure); }
       finally {
         this.#info = undefined;

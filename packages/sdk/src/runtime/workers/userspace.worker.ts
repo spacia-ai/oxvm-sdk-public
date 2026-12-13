@@ -16,7 +16,7 @@ import { admitInitialUserspaceProcess, type InitialUserspaceProgram } from "./us
 import { UserspaceCheckpointGate } from "./userspace-checkpoint-gate.js";
 import { UserspaceCheckpointPort } from "./userspace-checkpoint-port.js";
 import { UserspaceAccelerationKnowledge } from "./userspace-acceleration.js";
-import { UserspaceRuntimeProbes } from "./userspace-runtime-probes.js";
+import { androidProbeLaunch, UserspaceRuntimeProbes, type ProbeLaunch } from "./userspace-runtime-probes.js";
 import { runRuntimeProbeProcess } from "./userspace-runtime-probe-process.js";
 import { callUserspaceRecord } from "./userspace-record.js";
 import { accelerationKnowledgeNamespace } from "./acceleration-knowledge.js";
@@ -30,14 +30,17 @@ import { UserspaceWorkerAttachments } from "./userspace-worker-attachments.js";
 import { appendNativeTail, nativeAttachmentCommand } from "./userspace-attachments.js";
 import { decodeNativeCheckpointConnection, type NativeCheckpointConfiguration } from "../protocol/userspace-checkpoints.js";
 import type { NativeSnapshotRuntime } from "./userspace-snapshot-session.js";
-import { newRuntimeState, type RuntimeState, type ProcessState } from "./userspace-worker-state.js";
+import { newRuntimeState, type RuntimeBinding, type RuntimeState, type ProcessState } from "./userspace-worker-state.js";
 import { instantiateRuntime } from "./userspace-runtime.js";
+import { admitLicenseInstance } from "../../license-admission.js";
+import { AndroidArm64Execution, assertAndroidCheckpointSupport, mountAndroidArm64 } from "./userspace-android-arm64.js";
 import { linuxSignalNumber } from "../process-signals.js";
 import { createUserspaceWorkspaceCommit, flushUserspaceFiles } from "./userspace-workspace-commit.js";
 import { UserspaceRootPersistence } from "./userspace-root-persistence.js";
 import { nativeReconcileReads, reconcileWorkspaceStreams } from "./userspace-workspace-reconcile.js";
 import { workspaceBytesInput } from "./workspace-stream.js";
 import { UserspaceWorkspacePersistence } from "./userspace-workspace-persistence.js";
+import { UserspaceVolumePersistence } from "./userspace-volume-persistence.js";
 import { userspaceDurabilityCompletion } from "./userspace-durability.js";
 import { UserspaceHostService } from "./userspace-host-service.js";
 import { UserspaceStdin, writeUserspaceStdin } from "./userspace-stdin.js";
@@ -45,6 +48,7 @@ import { executeNativeFiles, readFileRecord } from "./userspace-files.js";
 import { decodeUserspaceFileRequest, decodeUserspaceFileChanges } from "../userspace-files.js";
 import { filesUnavailable } from "../workspace-files.js";
 import type { FileMount } from "../protocol/userspace-files.js";
+import type { UserspaceCpuProfile } from "../../values.js";
 /// <reference lib="webworker" />
 
 import { assertBrowserSupport } from "../browser-support.js";
@@ -71,7 +75,9 @@ import {
   type UserspaceRootfsRead,
 } from "./userspace-storage-channel.js";
 import { assertUserspaceStatus as assertStatus, callUserspaceU32 as call, callUserspaceU64 } from "./userspace-exports.js";
-import { configureMountedRuntime, mountSettings, UNCONFIGURED_MOUNT, type UserspaceMountSettings } from "./userspace-settings.js";
+import { configureMountedRuntime, mountSettings, resolveUserspaceCpus, UNCONFIGURED_MOUNT, type UserspaceMountSettings } from "./userspace-settings.js";
+import { UserspaceVcpuPool } from "./userspace-vcpu-pool.js";
+import { DeferredWorkerBootstrap } from "./userspace-deferred-workers.js";
 import { readUserspaceListeners } from "./userspace-listener-read.js";
 import { readUserspaceSyscallTrace } from "./userspace-trace-read.js";
 import { acknowledgeUserspaceOutput, readUserspaceOutput } from "./userspace-output.js";
@@ -107,6 +113,7 @@ const managedBytes = new Map<string, Uint8Array<ArrayBuffer>>();
 const rangedReads = new UserspaceRangedReads();
 const managedPathDigests = new Map<string, string>();
 let runtimeState: RuntimeState | undefined;
+let pendingBinding: Promise<RuntimeBinding> | undefined;
 let runtimeMounting: Promise<RuntimeState> | undefined;
 let runtimeMountingCancellation: AbortController | undefined;
 let workspaceFailure: Error | undefined;
@@ -177,22 +184,7 @@ const slicePorts: UserspaceSlicePorts = {
   servicePendingWork, serviceHostRequests, finishResult, scheduleRun: active => { scheduleRun(active); },
 };
 
-function postRuntimeRun(runtime: RuntimeState): void {
-  const scheduler: unknown = Reflect.get(globalThis, "scheduler");
-  const postTask: unknown = typeof scheduler === "object" && scheduler !== null
-    ? Reflect.get(scheduler, "postTask")
-    : undefined;
-  if (typeof postTask === "function") {
-    try {
-      Reflect.apply(postTask, scheduler, [() => {
-        runtimeRunScheduled = false;
-        if (runtimeState === runtime && hasNativeWork(runtime)) run(runtime);
-      }, { priority: "background" }]);
-      return;
-    } catch {
-      // The MessageChannel continuation is the compatible worker fallback.
-    }
-  }
+function postRuntimeRun(): void {
   runtimeRunChannel.port2.postMessage(undefined);
 }
 
@@ -244,7 +236,15 @@ async function receive(value: unknown): Promise<void> {
     if (!canceled.delete(decoded.id) || answeredWhenCancelled(decoded)) {
       self.postMessage({ id: decoded.id, version: PROTOCOL_VERSION, ok: true, value: result }, result instanceof MessagePort ? [result] : []);
     }
-    if (decoded.type === "dispose") self.close();
+    if (decoded.type === "dispose") {
+      self.close();
+    } else if (
+      (decoded.type === "spawn" || decoded.type === "spawn-managed" || decoded.type === "spawn-js" || decoded.type === "spawn-module")
+      && runtimeState !== undefined
+      && hasNativeWork(runtimeState)
+    ) {
+      run(runtimeState);
+    }
   } catch (error) {
     if (!canceled.delete(decoded.id) || answeredWhenCancelled(decoded)) respondError(decoded.id, error);
   }
@@ -253,10 +253,10 @@ async function receive(value: unknown): Promise<void> {
 async function handle(request: UserspaceRequest): Promise<unknown> {
   if (disposing && request.type !== "dispose") throw new VMError("ABORTED", "Userspace VM is disposing");
   switch (request.type) {
-    case "initialize":
+    case "initialize": {
       if (module !== undefined) throw new VMError("PROTOCOL_ERROR", "Userspace worker is initialized");
       if (request.rootPersistence === "persistent" && request.storagePort === undefined) throw new VMError("FEATURE_NOT_AVAILABLE", "Persistent Userspace system files require durable storage");
-      await initialize(request.wasmUrl, request.wasmModule);
+      const compiledModule = await initialize(request.wasmUrl, request.wasmModule);
       mount = mountSettings(request);
       memoryMiB = request.memoryMiB;
       interceptors = request.interceptors;
@@ -266,6 +266,22 @@ async function handle(request: UserspaceRequest): Promise<unknown> {
       if (interceptors !== undefined && (!globalThis.crossOriginIsolated || typeof SharedArrayBuffer !== "function" || new URL(interceptors[0]?.worker ?? "", location.href).origin !== location.origin)) throw new VMError("FEATURE_NOT_AVAILABLE", "Command interception requires cross-origin isolation and a same-origin trusted worker");
       executionTiming = request.executionTiming ?? { kind: "disabled" };
       jitInstall = request.jitInstall ?? DEFAULT_JIT_INSTALL_MODE;
+      let admittedLicense: unknown;
+      const prebuilt = instantiateRuntime(compiledModule, request.wasmUrl, executionTiming, jitInstall, warnJitDegraded, undefined, true, mount.target);
+      pendingBinding = prebuilt;
+      if (request.licenseAdmission !== undefined) {
+        try {
+          const ready = await prebuilt;
+          admittedLicense = admitLicenseInstance(ready.instance, ready.memory, request.licenseAdmission);
+        } catch (error) {
+          if (pendingBinding === prebuilt) pendingBinding = undefined;
+          void prebuilt.then(ready => ready.jitRuntime.dispose(), () => undefined);
+          module = undefined; wasmUrl = undefined;
+          throw error;
+        }
+      } else {
+        void prebuilt.catch(() => undefined);
+      }
       storage = request.storagePort === undefined
         ? undefined
         : new UserspaceStorageClient(request.storagePort);
@@ -281,7 +297,8 @@ async function handle(request: UserspaceRequest): Promise<unknown> {
       // Lowered ES modules of fast-path programs, kept per workspace (transform-store.ts).
       transformStore = nativeExecutionPort === undefined || storage === undefined ? undefined
         : new TransformStore(storage, `${engineReleaseId}-${sdkVersion}`, error => { console.warn("oxidevm: transform cache", { code: error instanceof VMError ? error.code : "STORAGE_ERROR" }); });
-      return undefined;
+      return admittedLicense;
+    }
     case "attach-process": {
       const saved = attachments.adopt(request.attachmentKey);
       const runtime = runtimeState;
@@ -298,11 +315,12 @@ async function handle(request: UserspaceRequest): Promise<unknown> {
       if (mount.initialUser !== "user") throw new VMError("FEATURE_NOT_AVAILABLE", "JS processes require ordinary uid/gid 1000");
       const runtime = await ensureManagedRuntime(request);
       if (isDisposing() || canceled.has(request.id)) throw new VMError("ABORTED", "JS process creation cancelled");
-      const workers = runtime.jsProcesses;
-      if (workers === undefined) throw new VMError("FEATURE_NOT_AVAILABLE", "JS process transport is unavailable");
+      // An explicit same-origin worker uses the Linux bridge even without the optional native execution service.
+      const workers = runtime.jsProcesses ?? createJsProcessWorkers(runtime);
       const token = workers.register(request.worker);
       try {
         const pid = admitJSProcess(runtime, token, request.arguments, request.environment, request.cwd, request.terminal);
+        runtime.jsProcesses = workers;
         const process = connectSpawnedProcess(runtime, pid, request.port, "js-process", request.terminal);
         // Consume the Rust-admitted launch before another control request can cancel it.
         serviceHostRequests(runtime);
@@ -331,6 +349,7 @@ async function handle(request: UserspaceRequest): Promise<unknown> {
         const runtime = await ensureManagedRuntime(request), workers = runtime.jsProcesses;
         if (isDisposing() || canceled.has(request.id)) throw new VMError("ABORTED", "JS process creation cancelled");
         if (workers === undefined) throw new VMError("FEATURE_NOT_AVAILABLE", "JS process transport is unavailable");
+        await runtime.volumePersistence?.ensureDurablePathsMounted(start.durablePaths, cancellation.signal);
         admitted = { runtime, workers, token: workers.registerModule(start.launch, start.lease) };
       } catch (error) { start.lease?.release(); throw error; }
       try {
@@ -359,7 +378,9 @@ async function handle(request: UserspaceRequest): Promise<unknown> {
       if (mutation && workspaceFailure !== undefined) await workspaceCommit.flush();
       if (isDisposing() || canceled.has(request.id) || runtimeState !== runtime) throw new VMError("ABORTED", "workspace file operation canceled");
       const workspace = runtime.workspacePersistence;
-      const response = await executeNativeFiles(runtime, request.request, async (path, sha256) => {
+      const response = await executeNativeFiles(runtime, request.request, async (path, sha256, size) => {
+        const volumeBytes = await runtime.volumePersistence?.readHostVolumeFile(path, 0, size);
+        if (volumeBytes !== undefined) return { bytes: volumeBytes, sha256: null };
         const client = storage;
         if (client === undefined || runtime.rootTreeSha256 === undefined) throw filesUnavailable("no-root-filesystem");
         return readManagedBytes(client, runtime.rootTreeSha256, path, sha256 ?? undefined, false);
@@ -485,6 +506,14 @@ async function handle(request: UserspaceRequest): Promise<unknown> {
       workspaceCommit.reset();
       runtimeState?.runtimeProbes?.dispose();runtimeState?.jsProcesses?.dispose();runtimeState?.hostService?.cancel();
       previewRuntime.close();
+      const unmountedBinding = pendingBinding;
+      pendingBinding = undefined;
+      if (unmountedBinding !== undefined) {
+        await unmountedBinding.then(ready => ready.jitRuntime.dispose(), () => undefined);
+      }
+      runtimeState?.deferredWorkers?.cancel();
+      runtimeState?.vcpuPool?.dispose(runtimeState.instance);
+      runtimeState?.androidExecution?.dispose();
       if (runtimeState !== undefined) await runtimeState.jitRuntime.dispose();
       runtimeState = undefined;
       runtimeMounting = undefined;
@@ -518,14 +547,16 @@ async function persistWorkspace(): Promise<void> {
   workspaceFailure = undefined;
 }
 
-async function initialize(source: string, compiled?: WebAssembly.Module): Promise<void> {
+async function initialize(source: string, compiled?: WebAssembly.Module): Promise<WebAssembly.Module> {
   assertBrowserSupport();
-  if (compiled === undefined) {
+  const loaded = compiled ?? await (async () => {
     const response = await fetch(source);
     if (!response.ok) throw new VMError("CORE_LOAD_FAILED", "Userspace Wasm fetch failed");
-    module = await compileFetchedModule(response);
-  } else module = compiled;
+    return compileFetchedModule(response);
+  })();
+  module = loaded;
   wasmUrl = source;
+  return loaded;
 }
 
 function selectManagedRoot(rootTreeSha256: string): void {
@@ -552,6 +583,10 @@ function readRangedBytes(
       : readManagedBytes(client, active.rootTreeSha256, request.path, expectedSha256, false, signal));
 }
 
+function managedPathKey(rootTreeSha256: string, path: string): string {
+  return `${rootTreeSha256}\0${path}`;
+}
+
 async function readManagedBytes(
   client: UserspaceStorageClient,
   rootTreeSha256: string,
@@ -560,7 +595,7 @@ async function readManagedBytes(
   cacheable: boolean,
   signal?: AbortSignal,
 ): Promise<UserspaceRootfsRead> {
-  const pathKey = `${rootTreeSha256}\0${path}`;
+  const pathKey = managedPathKey(rootTreeSha256, path);
   const digest = expectedSha256 ?? managedPathDigests.get(pathKey);
   if (digest !== undefined) {
     const cached = managedBytes.get(`${rootTreeSha256}:${digest}`);
@@ -609,41 +644,138 @@ function enableNativeAcceleration(binding: Pick<RuntimeState, "instance" | "memo
   assertStatus(call(binding.instance, "oxidevm_userspace_acceleration_enable", nativePromiseCapability | nativeErrorCapability), operation);
 }
 
-function mountRuntimeRootfs(binding:Pick<RuntimeState,"instance"|"memory">, rootfs:Uint8Array, cpuProfile:"x86-64-v2"|"x86-64-v3", workspaceBaseSha256?:string):void {
+function mountRuntimeRootfs(binding:Pick<RuntimeState,"instance"|"memory">, rootfs:Uint8Array, cpuProfile:UserspaceCpuProfile, workspaceBaseSha256?:string):number {
+    const effectiveCpus = resolveUserspaceCpus(mount.cpus, binding.memory.buffer instanceof SharedArrayBuffer);
     assertStatus(call(binding.instance, "oxidevm_userspace_staging_resize", rootfs.byteLength), "mount staging");
     new Uint8Array(binding.memory.buffer, call(binding.instance, "oxidevm_userspace_staging_ptr"), rootfs.byteLength).set(rootfs);
-    assertStatus(call(binding.instance, "oxidevm_userspace_mount_rootfs", rootfs.byteLength, cpuProfile === "x86-64-v2" ? 1 : 2, memoryMiB), "mount rootfs");
-    configureMountedRuntime(binding.instance, mount, networkEnabled);
+    if (cpuProfile === "android-arm64") mountAndroidArm64(binding.instance, rootfs.byteLength, memoryMiB);
+    else assertStatus(call(binding.instance, "oxidevm_userspace_mount_rootfs", rootfs.byteLength, cpuProfile === "x86-64-v2" ? 1 : 2, memoryMiB), "mount rootfs");
+    configureMountedRuntime(binding.instance, mount, networkEnabled, effectiveCpus);
     if (interceptors !== undefined) assertStatus(call(binding.instance, "oxidevm_userspace_command_enable"), "enable command interceptor");
     enableNativeAcceleration(binding, "enable native acceleration");
     if (workspaceBaseSha256 !== undefined && storage !== undefined) assertStatus(call(binding.instance, "oxidevm_userspace_configure_workspace_persistence"), "configure workspace persistence");
+    return effectiveCpus;
 }
 
-async function createMountedRuntime(rootfs: Uint8Array, cpuProfile: "x86-64-v2" | "x86-64-v3", rootTreeSha256?: string, workspaceBaseSha256?: string, startup: "files" | "scaffold" = "files"): Promise<RuntimeState> {
+async function createMountedRuntime(rootfs: Uint8Array, cpuProfile: UserspaceCpuProfile, rootTreeSha256?: string, workspaceBaseSha256?: string, startup: "files" | "scaffold" = "files"): Promise<RuntimeState> {
   if (disposing) throw new VMError("ABORTED", "Userspace mounting cancelled");
   if (module === undefined || wasmUrl === undefined) throw new VMError("CORE_LOAD_FAILED", "Userspace worker is not initialized");
   if (mount.rootPersistence === "persistent" && (rootTreeSha256 === undefined || storage === undefined)) throw new VMError("FEATURE_NOT_AVAILABLE", "Persistent Userspace system files require a managed rootfs and durable storage");
-  const binding = await instantiateRuntime(module, wasmUrl, executionTiming, jitInstall, warnJitDegraded);
+  const prebuilt = pendingBinding;
+  pendingBinding = undefined;
+  const binding = await (prebuilt ?? instantiateRuntime(module, wasmUrl, executionTiming, jitInstall, warnJitDegraded, undefined, true, mount.target));
   const cancellation = new AbortController();
   runtimeMountingCancellation = cancellation;
   try {
     if (isDisposing()) throw new VMError("ABORTED", "Userspace mounting cancelled");
-    mountRuntimeRootfs(binding,rootfs,cpuProfile,workspaceBaseSha256);
+    const effectiveCpus = mountRuntimeRootfs(binding,rootfs,cpuProfile,workspaceBaseSha256);
     const runtime = newRuntimeState(binding, startup === "scaffold" ? "scaffold" : "ready", rootTreeSha256, workspaceBaseSha256);
+    runtime.smpCpus = effectiveCpus;
     bindRuntimeServices(runtime);
     runtime.rootPersistence?.configure();
     if (startup === "files") {
       await runtime.rootPersistence?.initialize(cancellation.signal);
-      await runtime.workspacePersistence?.initialize(cancellation.signal); moduleCommands.reapply(nativeModuleCommandTable(runtime));
+      await runtime.workspacePersistence?.initialize(cancellation.signal); await runtime.volumePersistence?.mountExistingVolumes(cancellation.signal); moduleCommands.reapply(nativeModuleCommandTable(runtime));
     }
     if (isDisposing()) throw new VMError("ABORTED", "Userspace mounting cancelled");
+    if (startup === "files") {
+      attachAndroidExecution(runtime);
+      scheduleDeferredWorkers(runtime);
+    }
     runtimeState = runtime;
     return runtime;
   } catch (error) { await binding.jitRuntime.dispose(); throw error; }
   finally { if (runtimeMountingCancellation === cancellation) runtimeMountingCancellation = undefined; }
 }
 
+function attachAndroidExecution(runtime: RuntimeState): void {
+  if (mount.target === "android-arm64") {
+    runtime.androidExecution = runtime.androidExecution?.restartAfterRestore(module, true) ?? new AndroidArm64Execution(
+      runtime,
+      mount.jitTier === "tier2" ? 2 : 1,
+      jitInstall === "batched",
+      runtime.jitRuntime.takeTranslator(),
+      runtime.smpCpus > 1 ? { vcpu: 0 } : undefined,
+    );
+  }
+}
+
+function scheduleDeferredWorkers(runtime: RuntimeState): void {
+  const bootstrap = runtime.deferredWorkers ?? new DeferredWorkerBootstrap(() => {
+    if (disposing || runtimeState !== runtime || runtime.startup !== "ready") return;
+    if (module !== undefined) {
+      if (runtime.androidExecution !== undefined) runtime.androidExecution.startTranslator(module);
+      else if (runtime.memory.buffer instanceof SharedArrayBuffer && jitInstall !== "immediate") runtime.jitRuntime.startTranslator(module, runtime.memory);
+    }
+    reattachVcpuPool(runtime);
+  });
+  runtime.deferredWorkers = bootstrap;
+  bootstrap.reset();
+  bootstrap.schedule();
+}
+
+function attachVcpuPool(runtime: RuntimeState): void {
+  if (runtime.smpCpus <= 1 || module === undefined || wasmUrl === undefined || !(runtime.memory.buffer instanceof SharedArrayBuffer)) {
+    return;
+  }
+  runtime.vcpuPool = new UserspaceVcpuPool({
+    module,
+    memory: runtime.memory,
+    source: wasmUrl,
+    cpus: runtime.smpCpus,
+    target: mount.target === "android-arm64" ? "android-arm64" : "x86_64",
+    jitTier: mount.jitTier,
+    onWake: () => {
+      if (runtimeState === runtime && !disposing) {
+        servicePendingWork(runtime, false);
+        scheduleRun(runtime);
+      }
+    },
+    onFatal: error => {
+      if (runtimeState === runtime) {
+        runtime.vcpuFatalError ??= error;
+        for (const process of [...processes.values()]) failProcess(process, error);
+      }
+    },
+  });
+}
+
+async function drainVcpuPool(runtime: RuntimeState): Promise<void> {
+  runtime.deferredWorkers?.cancel();
+  const pool = runtime.vcpuPool;
+  if (pool === undefined) return;
+  delete runtime.vcpuPool;
+  await pool.drain(runtime.instance);
+}
+
+function reattachVcpuPool(runtime: RuntimeState): void {
+  if (runtime.smpCpus <= 1 || runtime.vcpuPool !== undefined) return;
+  if (typeof runtime.instance.exports["oxidevm_userspace_configure_cpus"] === "function") {
+    call(runtime.instance, "oxidevm_userspace_configure_cpus", runtime.smpCpus);
+  }
+  attachVcpuPool(runtime);
+}
+
 function configureRuntimeRoot(runtime:RuntimeState):void {runtime.rootPersistence?.configure();}
+
+function createJsProcessWorkers(runtime: RuntimeState): JsProcessWorkers {
+  return new JsProcessWorkers({ runtime, commands: moduleCommands, ...(interceptors?.[0] === undefined ? {} : { interceptor: interceptors[0].worker }),
+    ...(nativeExecutionPort === undefined ? {} : { nativeExecution: nativeExecutionPort }),
+    moduleFrame: () => moduleFrame,
+    attention: { watch: counter => hostAttention.watch("js-process", counter) },
+    knowledge: { remember: (notice, failure) => { void accelerationKnowledge?.remember(notice, failure); } },
+    ...(transformStore === undefined ? {} : { transforms: transformStore }),
+    active: () => runtimeState === runtime && !disposing,
+    wake: outputPid => {
+      // A module can publish output before the next guest slice.
+      if (outputPid !== undefined && checkpointGate.executionAllowed && !disposing && runtimeState === runtime) {
+        const process = processes.get(outputPid);
+        if (process?.runtime === runtime && process.awaitingAck === undefined) sendOutput(process);
+      }
+      scheduleRun(runtime);
+    },
+  });
+}
 
 function bindRuntimeServices(runtime: RuntimeState, previous?: RuntimeState, origin:"restored"|"remounted"="restored", workspace:"now"|"later"="now"): void {
   if (nativeExecutionPort !== undefined) runtime.runtimeProbes = new UserspaceRuntimeProbes({
@@ -668,29 +800,14 @@ function bindRuntimeServices(runtime: RuntimeState, previous?: RuntimeState, ori
         const process = processes.get(pid);
         if (process?.runtime === runtime) failProcess(process, new VMError("ABORTED", "Runtime probe connection retired"));
       },
-    }, sha256, signal),
+    }, sha256, signal, mount.target),
     settled: () => {
       if (runtimeState !== runtime || disposing) return;
       serviceHostRequests(runtime); scheduleRun(runtime);
     },
     failed: error => { console.warn("oxidevm: acceleration probe", { code: error instanceof VMError ? error.code : "PROTOCOL_ERROR" }); },
   });
-  runtime.jsProcesses = new JsProcessWorkers({ runtime, commands: moduleCommands, ...(interceptors?.[0] === undefined ? {} : { interceptor: interceptors[0].worker }),
-    ...(nativeExecutionPort === undefined ? {} : { nativeExecution: nativeExecutionPort }),
-    moduleFrame: () => moduleFrame,
-    attention: { watch: counter => hostAttention.watch("js-process", counter) },
-    knowledge: { remember: (notice, failure) => { void accelerationKnowledge?.remember(notice, failure); } },
-    ...(transformStore === undefined ? {} : { transforms: transformStore }),
-    active: () => runtimeState === runtime && !disposing,
-    wake: outputPid => {
-      // A module can publish output before the next guest slice.
-      if (outputPid !== undefined && checkpointGate.executionAllowed && !disposing && runtimeState === runtime) {
-        const process = processes.get(outputPid);
-        if (process?.runtime === runtime && process.awaitingAck === undefined) sendOutput(process);
-      }
-      scheduleRun(runtime);
-    },
-  });
+  if (mount.target !== "android-arm64" || nativeExecutionPort !== undefined) runtime.jsProcesses = createJsProcessWorkers(runtime);
   runtime.hostService = new UserspaceHostService({
     take: mask => takeHostRequest(runtime, mask), service: (request, signal) => serviceHostRequest(runtime, request, signal),
     active: () => checkpointGate.executionAllowed && !disposing && runtimeState === runtime,
@@ -712,13 +829,14 @@ function bindRuntimeServices(runtime: RuntimeState, previous?: RuntimeState, ori
  * checkpoint candidate is published: before that the native runtime refuses the reset. */
 function bindWorkspacePersistence(runtime: RuntimeState): void {
   if (runtime.workspaceBaseSha256 !== undefined && storage !== undefined) {
-    runtime.workspacePersistence = new UserspaceWorkspacePersistence(runtime, storage, runtime.workspaceBaseSha256, () => scheduleRun(runtime),
-      () => runtime.hostService?.drainStorage() ?? Promise.resolve(false));
+    runtime.workspacePersistence = new UserspaceWorkspacePersistence(runtime, storage, runtime.workspaceBaseSha256, () => scheduleRun(runtime), () => runtime.hostService?.drainStorage() ?? Promise.resolve(false));
+    runtime.volumePersistence = new UserspaceVolumePersistence(runtime, storage, () => { void scheduleWorkspaceCommit(); });
   }
 }
 
 async function flushCheckpointFiles(): Promise<void> {
   if(runtimeState?.startup === "scaffold")return;
+  await runtimeState?.volumePersistence?.flushAll();
   await flushUserspaceFiles(workspaceCommit, runtimeState?.rootPersistence);
   await runtimeState?.hostService?.drainDurability();
 }
@@ -743,26 +861,40 @@ async function configureCheckpoints(configuration: NativeCheckpointConfiguration
     if (runtimeState === undefined) throw new VMError("ABORTED", "Native runtime is unavailable");
     return runtimeState;
   };
+  const checkpointRuntime = (): RuntimeState => {
+    const runtime = current();
+    if (mount.target === "android-arm64") assertAndroidCheckpointSupport(runtime.instance);
+    return runtime;
+  };
+  const suspendTrials = async (signal?: AbortSignal): Promise<void> => {
+    const runtime = checkpointRuntime();
+    runtime.jsProcesses?.assertIdle();
+    if (signal?.aborted === true) throw new VMError("ABORTED", "Native checkpoint cancelled");
+    await runtime.runtimeProbes?.suspend();
+    await runtime.jsProcesses?.suspendTrials(signal);
+    await drainVcpuPool(runtime);
+  };
   const imageBytes = (image: string): Uint8Array => Uint8Array.from({ length: 32 }, (_, index) => Number.parseInt(image.slice(index * 2, index * 2 + 2), 16));
   const currentImage = (): string => current().rootTreeSha256 ?? configuration.mount.rootTreeSha256;
   return {
+    ...(mount.target === undefined ? {} : { target: mount.target }),
     get image() { return currentImage(); }, memoryBytes: memoryMiB * 1024 * 1024, rootPersistence: mount.rootPersistence,
     get workspaceBaseSha256() { return current().workspaceBaseSha256 ?? configuration.mount.workspaceBaseSha256; }, destination: { ...configuration.destination, trusted: { ...configuration.destination.trusted, publicKey: configuration.destination.trusted.publicKey.slice() } },
     discardStartup: async candidate => {
       const previous=current();
       previewRuntime.close();
+      await drainVcpuPool(previous);
       if(candidate===undefined)previous.checkpoints.beginCold(imageBytes(currentImage())).abort();
       else candidate.discardStartup();
       previous.runtimeProbes?.dispose();previous.jsProcesses?.dispose();previous.hostService?.cancel();runtimeWakeTimer.cancel();runtimeRunScheduled=false;
       previous.jitRuntime.invalidate();
       // The native discard retired the sole heap. Remount in the same Wasm instance.
-      mountRuntimeRootfs(previous,configuration.mount.rootfs,configuration.mount.cpuProfile,configuration.mount.workspaceBaseSha256);
-      const replacement:RuntimeState={...previous,startup:"scaffold",rootTreeSha256:configuration.mount.rootTreeSha256,workspaceBaseSha256:configuration.mount.workspaceBaseSha256,pendingResult:undefined,coldInterpreterWork:0};
-      delete replacement.hostService;delete replacement.rootPersistence;delete replacement.workspacePersistence;
+      const effectiveCpus = mountRuntimeRootfs(previous,configuration.mount.rootfs,configuration.mount.cpuProfile,configuration.mount.workspaceBaseSha256);
+      const replacement:RuntimeState={...previous,smpCpus:effectiveCpus,startup:"scaffold",rootTreeSha256:configuration.mount.rootTreeSha256,workspaceBaseSha256:configuration.mount.workspaceBaseSha256,pendingResult:undefined,coldInterpreterWork:0};
+      delete replacement.hostService;delete replacement.rootPersistence;delete replacement.workspacePersistence;delete replacement.vcpuPool;delete replacement.deferredWorkers;
       previous.runtimeProbes?.dispose();previous.jsProcesses?.dispose();
       bindRuntimeServices(replacement,previous,"remounted");configureRuntimeRoot(replacement);
       workspaceCommit.reset();workspaceFailure=undefined;runtimeState=replacement;runtimeMounting=undefined;
-      await Promise.resolve();
     },
     beginCold: async (sourceId, storage, signal) => {
       await checkpointGate.freeze(async () => {
@@ -788,41 +920,62 @@ async function configureCheckpoints(configuration: NativeCheckpointConfiguration
       const runtime = current();
       if (interceptors !== undefined) assertStatus(call(runtime.instance, "oxidevm_userspace_command_enable"), "enable cold command interceptor");
       enableNativeAcceleration(runtime, "enable cold native acceleration");
+      attachAndroidExecution(runtime);
+      scheduleDeferredWorkers(runtime);
       runtime.coldInterpreterWork = COLD_INTERPRETER_WORK;
       runtime.startup="ready";workspaceCommit.reset();workspaceFailure=undefined;resumeCheckpointClock(runtime);checkpointGate.resume();moduleCommands.reapply(nativeModuleCommandTable(runtime));
     },
+    completeDirectCold: async signal => {
+      const checkAborted = (): void => {
+        if (signal.aborted) throw new VMError("ABORTED", "Native cold start cancelled");
+      };
+      checkAborted();
+      const runtime = current();
+      if (runtime.rootPersistence !== undefined) {
+        await runtime.rootPersistence.initialize(signal);
+      }
+      checkAborted();
+      return { state: "in-sync", conflicts: [], omittedConflicts: 0 };
+    },
+    mountVolumes: async signal => { await current().volumePersistence?.mountExistingVolumes(signal); },
     coldFailed: async () => {
       previewRuntime.retire();
       checkpointGate.close();runtimeWakeTimer.cancel();runtimeRunScheduled=false;
       const failed=runtimeState;runtimeState=undefined;runtimeMounting=undefined;
+      failed?.deferredWorkers?.cancel();
+      failed?.vcpuPool?.dispose(failed.instance);
+      failed?.androidExecution?.dispose();
       failed?.runtimeProbes?.dispose();failed?.jsProcesses?.dispose();failed?.hostService?.cancel();await failed?.jitRuntime.dispose();
     },
     get baseline() { return current().checkpoints.baseline; },
     dirty: () => current().checkpoints.dirty !== current().checkpoints.acknowledgedDirty,
-    assertCheckpointAdmission: () => current().jsProcesses?.assertIdle(),
+    assertCheckpointAdmission: () => checkpointRuntime().jsProcesses?.assertIdle(),
+    suspendTrials,
     freeze: async signal => {
-      const jsProcesses = current().jsProcesses;
-      const probes = current().runtimeProbes;
-      jsProcesses?.assertIdle();
-      if (signal?.aborted === true) throw new VMError("ABORTED", "Native freeze cancelled");
-      // Trial loads end without a verdict before the capture; their launches run in Linux (ADR 0026).
-      try { await probes?.suspend(); await jsProcesses?.suspendTrials(signal); }
-      catch (error) { probes?.resume(); jsProcesses?.resumeTrials(); throw error; }
+      const runtime = checkpointRuntime();
+      const { jsProcesses, runtimeProbes: probes } = runtime;
       try {
+        await suspendTrials(signal);
         await checkpointGate.freeze(async () => {
           runtimeWakeTimer.cancel(); runtimeRunScheduled = false;
           try { current().checkpoints.pauseClock(); await flushCheckpointFiles(); previewRuntime.close(); }
           catch (error) { resumeCheckpointClock(current()); throw error; }
         });
-      } catch (error) { probes?.resume(); jsProcesses?.resumeTrials(); throw error; }
+      } catch (error) { probes?.resume(); jsProcesses?.resumeTrials(); scheduleDeferredWorkers(runtime); throw error; }
       runtimeWakeTimer.cancel(); runtimeRunScheduled = false;
     },
-    resume: () => { current().runtimeProbes?.resume(); current().jsProcesses?.resumeTrials(); resumeCheckpointClock(current()); checkpointGate.resume(); const runtime = runtimeState; if (runtime !== undefined) scheduleRun(runtime); },
+    resume: reason => {
+      const runtime = current();
+      if (reason === "finish") { runtime.runtimeProbes?.resume(); runtime.jsProcesses?.resumeTrials(); }
+      resumeCheckpointClock(runtime); checkpointGate.resume();
+      if (reason === "finish") scheduleDeferredWorkers(runtime);
+      scheduleRun(runtime);
+    },
     attachments: () => attachments.capture(processes.values()),
-    beginCapture: () => current().checkpoints.beginCapture(imageBytes(currentImage())),
-    beginPrecopy: baseline => current().checkpoints.beginPrecopy(imageBytes(currentImage()), baseline),
-    beginRestore: image => current().checkpoints.beginRestore(imageBytes(image), imageBytes(currentImage()), mount.rootPersistence === "persistent" ? imageBytes(image) : null),
-    beginRecovery: () => current().checkpoints.beginRecovery(imageBytes(currentImage())),
+    beginCapture: () => checkpointRuntime().checkpoints.beginCapture(imageBytes(currentImage())),
+    beginPrecopy: baseline => checkpointRuntime().checkpoints.beginPrecopy(imageBytes(currentImage()), baseline),
+    beginRestore: image => checkpointRuntime().checkpoints.beginRestore(imageBytes(image), imageBytes(currentImage()), mount.rootPersistence === "persistent" ? imageBytes(image) : null),
+    beginRecovery: () => checkpointRuntime().checkpoints.beginRecovery(imageBytes(currentImage())),
     reconcile: async (candidate, selection, signal) => {
       const client=storage;if(client===undefined)throw filesUnavailable("no-root-filesystem");
       const cancellation=signal??new AbortController().signal;
@@ -834,7 +987,7 @@ async function configureCheckpoints(configuration: NativeCheckpointConfiguration
       const previous = current();
       // Fresh browser adapters bind the restored native state; initialize would replay newer files.
       const replacement: RuntimeState = { ...previous, ...image, startup:"ready", pendingResult: undefined, coldInterpreterWork: 0 };
-      delete replacement.hostService; delete replacement.rootPersistence; delete replacement.workspacePersistence;
+      delete replacement.hostService; delete replacement.rootPersistence; delete replacement.workspacePersistence; delete replacement.volumePersistence; delete replacement.vcpuPool; delete replacement.deferredWorkers;
       bindRuntimeServices(replacement, previous, "restored", "later");
       return { attachments: prepared.attachments, publish: () => {
         bindWorkspacePersistence(replacement);
@@ -842,7 +995,10 @@ async function configureCheckpoints(configuration: NativeCheckpointConfiguration
         // Normal runtime calls require the native checkpoint candidate to be published first.
         if (interceptors?.[0] !== undefined) assertStatus(call(replacement.instance, "oxidevm_userspace_command_enable"), "enable restored command interceptor");
         enableNativeAcceleration(replacement, "enable restored native acceleration");
+        previous.deferredWorkers?.cancel();
+        previous.vcpuPool?.dispose(previous.instance);
         previous.runtimeProbes?.dispose();previous.jsProcesses?.dispose();previous.hostService?.cancel(); runtimeWakeTimer.cancel(); runtimeRunScheduled = false;
+        attachAndroidExecution(replacement);
         if (recovering) {
           for (const process of processes.values()) process.runtime = replacement;
         } else {
@@ -865,6 +1021,7 @@ async function configureCheckpoints(configuration: NativeCheckpointConfiguration
 }
 
 async function ensureManagedRuntime(source: FileMount, startup: "files" | "scaffold" = "files"): Promise<RuntimeState> {
+  if ((source.cpuProfile === "android-arm64") !== (mount.target === "android-arm64")) throw new VMError("INVALID_ARGUMENT", "The rootfs CPU profile does not match the Userspace target");
   if (runtimeState !== undefined && runtimeState.rootTreeSha256 !== source.rootTreeSha256) throw new VMError("INVALID_ARGUMENT", "replace the VM before changing its mounted rootfs");
   selectManagedRoot(source.rootTreeSha256);
   if (runtimeState !== undefined) return runtimeState;
@@ -878,18 +1035,32 @@ async function ensureManagedRuntime(source: FileMount, startup: "files" | "scaff
 
 async function spawn(program: InitialUserspaceProgram, request: Extract<UserspaceRequest, { readonly type: "spawn" | "spawn-managed" }>): Promise<{ readonly pid: number; readonly sessionId: number; readonly identityKey: number }> {
   if (runtimeState === undefined && runtimeMounting === undefined) {
+    if (mount.target === "android-arm64") throw new VMError("FEATURE_NOT_AVAILABLE", "Mount a signed Android rootfs before spawning an ARM64 program");
     const mounting = createMountedRuntime(request.rootfs, "x86-64-v2"); runtimeMounting = mounting;
     void mounting.catch(() => { if (runtimeMounting === mounting) runtimeMounting = undefined; });
   }
   const runtime = runtimeState ?? await runtimeMounting;
   if (runtime === undefined) throw filesUnavailable("no-root-filesystem");
-  if (mount.processLimit !== undefined && processes.size >= mount.processLimit) throw new VMError("QUOTA_EXCEEDED", "Userspace process limit reached");
+  const checkLimit = () => {
+    if (mount.processLimit !== undefined && processes.size >= mount.processLimit) throw new VMError("QUOTA_EXCEEDED", "Userspace process limit reached");
+  };
+  checkLimit();
+  const probeLaunch = () => request.type === "spawn-managed" && mount.target === "android-arm64"
+    ? androidProbeLaunch(request, managedPathDigests.get(managedPathKey(request.rootTreeSha256, request.executable)))
+    : undefined;
   const cancellation = new AbortController();
   admissionReads.set(request.id, cancellation);
   const checkCanceled = (): void => {
     if (cancellation.signal.aborted || isDisposing() || canceled.has(request.id) || runtimeState !== runtime) throw new VMError("ABORTED", "Userspace process admission cancelled");
   };
   try {
+    checkCanceled();
+    const joining = runtime.runtimeProbes?.joinRepeatedLaunch(probeLaunch(), cancellation.signal);
+    if (joining !== undefined) {
+      await joining;
+      checkCanceled();
+      checkLimit();
+    }
     const pid = await admitInitialUserspaceProcess(runtime, program, request, checkCanceled, async () => {
       checkCanceled();
       const read = takeHostRequest(runtime, 1);
@@ -897,21 +1068,22 @@ async function spawn(program: InitialUserspaceProgram, request: Extract<Userspac
       await serviceHostRequest(runtime, read, cancellation.signal);
       return true;
     });
-    const process = connectSpawnedProcess(runtime, pid, request.port, nativeAttachmentCommand(request.arguments[0] ?? ""), request.terminal);
-    serviceHostRequests(runtime);
+    const process = connectSpawnedProcess(runtime, pid, request.port, nativeAttachmentCommand(request.arguments[0] ?? ""), request.terminal, false);
+    // A lazy read during admission may have established the file digest.
+    serviceHostRequests(runtime, probeLaunch());
     return process;
   } finally { admissionReads.delete(request.id); }
 }
 
-function connectSpawnedProcess(runtime: RuntimeState, pid: number, port: MessagePort, command: string, terminal?: { readonly columns: number; readonly rows: number }): { readonly pid: number; readonly sessionId: number; readonly identityKey: number } {
+function connectSpawnedProcess(runtime: RuntimeState, pid: number, port: MessagePort, command: string, terminal?: { readonly columns: number; readonly rows: number }, schedule = true): { readonly pid: number; readonly sessionId: number; readonly identityKey: number } {
   const sessionId = attachments.allocate();
   const active: ProcessState = { runtime, pid, identityKey: sessionId, sessionId, port, command,
     terminal, stdinOpen: true, sequence: 0, acknowledged: 0, awaitingAck: undefined, tail: new Uint8Array(), stopped: false };
-  connectProcess(active);
+  connectProcess(active, schedule);
   return { pid, sessionId: active.sessionId,identityKey:active.identityKey };
 }
 
-function connectProcess(active: ProcessState): void {
+function connectProcess(active: ProcessState, schedule = true): void {
   const { pid, port } = active;
   processes.set(pid, active);
   port.addEventListener("message", (event: MessageEvent<unknown>) => { void checkpointGate.deliver(() => {
@@ -921,7 +1093,7 @@ function connectProcess(active: ProcessState): void {
     void checkpointGate.deliver(() => failProcess(active, new VMError("PROTOCOL_ERROR", "Userspace process acknowledgement is malformed")))
       .catch((error: unknown) => failProcess(active, error));
   });
-  port.start(); scheduleRun(active);
+  port.start(); if (schedule) scheduleRun(active);
 }
 
 function hasNativeWork(runtime: RuntimeState | undefined): boolean {
@@ -937,7 +1109,7 @@ function scheduleRun(_active: ProcessState | RuntimeState, delay = 0): void {
     if (runtimeRunScheduled) return;
     runtimeRunScheduled = true;
     if (runtime.workerRunTurns !== 0) runtime.workerYields += 1;
-    postRuntimeRun(runtime);
+    postRuntimeRun();
     return;
   }
   if (runtimeRunScheduled) return;
@@ -947,6 +1119,7 @@ function scheduleRun(_active: ProcessState | RuntimeState, delay = 0): void {
 
 function run(active: RuntimeState): void {
   if (!checkpointGate.executionAllowed || disposing || runtimeState !== active || !hasNativeWork(active)) return;
+  if (active.workerRunTurns >= 1 || processes.size > 1) active.deferredWorkers?.startNow();
   workspaceCommit.pauseIdle();
   try {
     runUserspaceSlice(active, slicePorts);
@@ -1111,23 +1284,22 @@ function finishResult(active: RuntimeState): void {
   } else if (result?.kind === "step-limit" || result?.kind === "native-yield") {
     if (hasNativeWork(active)) scheduleRun(active);
   } else if (result !== undefined && rearmsWakeTimer(result.kind)) {
-    const hasWork = hasNativeWork(active);
-    if (hasWork && preparesAgainAfter(result.kind)) {
+    const hasGuestWork = userspaceExecutionPending(active, 0);
+    if (hasGuestWork && preparesAgainAfter(result.kind)) {
       scheduleRun(active);
       void active.rootPersistence?.schedule();
     } else {
-      if (hasWork) scheduleNextWake(active);
+      if (hasGuestWork) scheduleNextWake(active);
       void scheduleWorkspaceCommit("idle");
     }
   }
 }
 
 function scheduleWorkspaceCommit(mode: "required" | "idle" = "required"): Promise<void> {
-  const root = runtimeState?.rootPersistence?.schedule();
+  const root = runtimeState?.rootPersistence?.schedule(), volumes = runtimeState?.volumePersistence?.flushAll();
   const workspace = workspaceCommit.schedule(mode);
-  const pending = root === undefined ? workspace : Promise.all([workspace, root]).then(() => undefined);
-  void pending.catch(() => {});
-  return pending;
+  const pending = Promise.all([workspace, root, volumes]).then(() => undefined);
+  void pending.catch(() => {}); return pending;
 }
 function isDisposing(): boolean { return disposing; }
 
@@ -1142,7 +1314,10 @@ function configureNetwork(enabled: boolean): void {
   if (active !== undefined && hasNativeWork(active)) scheduleRun(active);
 }
 
-function serviceHostRequests(active: RuntimeState): void { previewRuntime.pump(); active.jsProcesses?.reconcile(); active.runtimeProbes?.pump(); active.hostService?.pump(); void accelerationKnowledge?.poll(); }
+function serviceHostRequests(active: RuntimeState, launch?: ProbeLaunch): void {
+  previewRuntime.pump(); active.jsProcesses?.reconcile(); active.runtimeProbes?.pump(launch);
+  active.hostService?.pump(); void accelerationKnowledge?.poll();
+}
 
 function takeHostRequest(active: RuntimeState, mask: 1 | 2 | 4 | 8): ReturnType<typeof decodeUserspaceHostRequest> | undefined {
   const loaded = active.instance;
@@ -1170,7 +1345,7 @@ async function serviceHostRequest(
       await active.jsProcesses.run(request, signal); return;
     }
     if (request.kind === "durability") {
-      const record = await userspaceDurabilityCompletion(request, workspaceCommit, active.rootPersistence);
+      const record = await userspaceDurabilityCompletion(request, workspaceCommit, active.rootPersistence, active.volumePersistence);
       if (signal.aborted || runtimeState !== active) return;
       await checkpointGate.deliver(() => {
         if (signal.aborted || runtimeState !== active) return;
@@ -1202,18 +1377,11 @@ async function serviceHostRequest(
       await completeHostRequest(active, request.generation, request.id, { kind: "io" });
     } else {
       try {
-        const response = request.offset !== 0 || request.length !== request.expectedBytes
-          ? await readRangedBytes(active, client, request, signal)
-          : active.rootTreeSha256 === undefined
-            ? await client.readRootfs(request.path, signal)
-            : await readManagedBytes(
-              client,
-              active.rootTreeSha256,
-              request.path,
-              request.expectedSha256,
-              cacheableManagedPath(request.path),
-              signal,
-            );
+        const volumeBytes = await active.volumePersistence?.readHostVolumeFile(request.path, request.offset, request.length, signal);
+        const response = volumeBytes !== undefined ? { bytes: volumeBytes, sha256: "" }
+          : request.offset !== 0 || request.length !== request.expectedBytes ? await readRangedBytes(active, client, request, signal)
+            : active.rootTreeSha256 === undefined ? await client.readRootfs(request.path, signal)
+              : await readManagedBytes(client, active.rootTreeSha256, request.path, request.expectedSha256, cacheableManagedPath(request.path), signal);
         if (runtimeState !== active) return;
         if (response.bytes.byteLength !== request.length) {
           throw new VMError("PROTOCOL_ERROR", "managed rootfs response length does not match its host request");

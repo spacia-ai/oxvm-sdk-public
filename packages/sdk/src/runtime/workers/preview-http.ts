@@ -1,4 +1,4 @@
-import { decodeRequest, decodeWebSocketRequest, encodeHead, encodeUpgradeHead, parseHead, rewriteResponseHeaders, HOP_HEADERS, MAX_HEADER_BYTES, RESPONSE_STRIP_HEADERS, type PreviewRequest, type PreviewWebSocketRequest } from "./preview-http-codec.js";
+import { decodeRequest, decodeWebSocketRequest, encodeHead, encodeUpgradeHead, parseHead, rewriteResponseHeaders, HOP_HEADERS, MAX_HEADER_BYTES, RESPONSE_STRIP_HEADERS, type ForwardingOptions, type PreviewRequest, type PreviewWebSocketRequest } from "./preview-http-codec.js";
 import { exactKeys, integer, record, string } from "../decode.js";
 import { VMError } from "../errors.js";
 import type {
@@ -17,11 +17,8 @@ export interface PreviewRuntimePort {
   request(operation: PreviewRuntimeOperation, signal?: AbortSignal): Promise<PreviewRuntimeCompletion>;
 }
 
-/** A session's forwarding identity and cookie custody. The guest always sees a
- * localhost client (preview-http-codec); without an origin no URL is mapped and
- * cookies pass through untouched. */
-export interface PreviewSessionOptions {
-  readonly origin?: URL;
+/** A session's origin mapping and cookie custody. */
+export interface PreviewSessionOptions extends Pick<ForwardingOptions, "origin" | "guestHostname"> {
   readonly jar?: PreviewCookieJar;
 }
 import type { PreviewCookieJar } from "./preview-cookies.js";
@@ -38,11 +35,13 @@ export function servePreviewSession(session: MessagePort, guestPort: number, run
     const controller = new AbortController();
     controllers.add(controller);
     const operation = "protocols" in request
-      ? proxyWebSocket(request, guestPort, runtime, controller.signal)
+      ? proxyWebSocket(request, guestPort, runtime, controller.signal, options)
       : proxy(request, guestPort, runtime, controller.signal, options);
     void operation.finally(() => controllers.delete(controller));
   };
   session.start();
+  // A separately deployed preview host adds WebSocket client context only after this message.
+  session.postMessage({ kind: "websocket-client-context", version: 1 });
   return () => {
     for (const controller of controllers) controller.abort();
     controllers.clear();
@@ -64,7 +63,7 @@ async function proxy(request: PreviewRequest, guestPort: number, runtime: Previe
     const browserCookie = request.headers.find(([name]) => name === "cookie")?.[1];
     const cookie = options.jar === undefined ? browserCookie : options.jar.cookieHeader(request.path, request.client, browserCookie);
     await writeAll(runtime, target, encodeHead(request, guestPort, {
-      ...(options.origin === undefined ? {} : { origin: options.origin }), ...(cookie === undefined ? {} : { cookie }),
+      ...options, ...(cookie === undefined ? {} : { cookie }),
     }), signal);
     let requestBytes = 0;
     let sequence = 1;
@@ -104,7 +103,7 @@ async function proxy(request: PreviewRequest, guestPort: number, runtime: Previe
   }
 }
 
-async function proxyWebSocket(request: PreviewWebSocketRequest, guestPort: number, runtime: PreviewRuntimePort, signal: AbortSignal): Promise<void> {
+async function proxyWebSocket(request: PreviewWebSocketRequest, guestPort: number, runtime: PreviewRuntimePort, signal: AbortSignal, options: PreviewSessionOptions): Promise<void> {
   const done = new AbortController();
   const operationSignal = AbortSignal.any([signal, done.signal]);
   const inbox = new WebSocketInbox(request.port, operationSignal);
@@ -114,7 +113,11 @@ async function proxyWebSocket(request: PreviewWebSocketRequest, guestPort: numbe
     target = await open(runtime, guestPort, operationSignal);
     const keyBytes = crypto.getRandomValues(new Uint8Array(16));
     const key = btoa(String.fromCharCode(...keyBytes));
-    await writeAll(runtime, target, encodeUpgradeHead(request, guestPort, key), operationSignal);
+    const cookie = request.client === undefined || request.client.frame === "none"
+      ? undefined : options.jar?.cookieHeader(request.path, request.client, undefined);
+    await writeAll(runtime, target, encodeUpgradeHead(request, guestPort, key, {
+      ...options, ...(cookie === undefined ? {} : { cookie }),
+    }), operationSignal);
     const guest = new GuestBytes(runtime, target, operationSignal);
     const response = parseHead(await guest.until(new Uint8Array([13, 10, 13, 10]), MAX_HEADER_BYTES));
     const selected = response.headers.find(([name]) => name === "sec-websocket-protocol")?.[1] ?? "";
@@ -154,7 +157,7 @@ async function receiveWebSocketFrames(
 ): Promise<void> {
   let fragmented: { opcode: number; chunks: Uint8Array[]; bytes: number } | undefined;
   for (;;) {
-    const head = await guest.exact(2);
+    const head = await guest.prefix(2);
     const first = head[0] ?? 0;
     const second = head[1] ?? 0;
     const final = (first & 0x80) !== 0;
@@ -162,11 +165,11 @@ async function receiveWebSocketFrames(
     if ((first & 0x70) !== 0 || (second & 0x80) !== 0) throw new VMError("PROTOCOL_ERROR", "invalid preview WebSocket frame");
     let length = second & 0x7f;
     if (length === 126) {
-      const extended = await guest.exact(2);
+      const extended = await guest.prefix(2);
       length = new DataView(extended.buffer, extended.byteOffset, 2).getUint16(0);
       if (length < 126) throw new VMError("PROTOCOL_ERROR", "noncanonical preview WebSocket frame length");
     } else if (length === 127) {
-      const extended = await guest.exact(8);
+      const extended = await guest.prefix(8);
       const value = new DataView(extended.buffer, extended.byteOffset, 8).getBigUint64(0);
       if (value <= 0xffffn || value > 16n * 1024n * 1024n) throw new VMError("QUOTA_EXCEEDED", "preview WebSocket message length is invalid");
       length = Number(value);
@@ -305,7 +308,10 @@ async function streamResponse(
   let response: ReturnType<typeof parseHead>;
   do {
     setPhase("response-read");
-    const bytes = await guest.until(new Uint8Array([13, 10, 13, 10]), MAX_HEADER_BYTES);
+    const bytes = await guest.until(new Uint8Array([13, 10, 13, 10]), MAX_HEADER_BYTES, () => {
+      setPhase("response-parse");
+      throw new VMError("PROTOCOL_ERROR", "invalid preview response header boundary");
+    });
     setPhase("response-parse");
     response = parseHead(bytes);
   } while (response.status >= 100 && response.status < 200 && response.status !== 101);
@@ -352,7 +358,7 @@ async function streamResponse(
         remaining -= bytes.byteLength;
         await send(bytes);
       }
-      if (!equal(await guest.exact(2), new Uint8Array([13, 10]))) throw new VMError("PROTOCOL_ERROR", "invalid chunk terminator");
+      if (!equal(await guest.prefix(2), new Uint8Array([13, 10]))) throw new VMError("PROTOCOL_ERROR", "invalid chunk terminator");
     }
   } else if (contentLength !== undefined) {
     if (!/^[0-9]+$/.test(contentLength)) throw new VMError("PROTOCOL_ERROR", "invalid response length");
@@ -369,11 +375,13 @@ async function streamResponse(
   port.postMessage({ kind: "end" });
 }
 
+const EMPTY_READ = new Uint8Array();
+
 class GuestBytes implements AsyncIterable<Uint8Array> {
   readonly #runtime: PreviewRuntimePort;
   readonly #target: PreviewTarget;
   readonly #signal: AbortSignal;
-  #buffer = new Uint8Array();
+  #buffer: Uint8Array = EMPTY_READ;
 
   constructor(runtime: PreviewRuntimePort, target: PreviewTarget, signal: AbortSignal) {
     this.#runtime = runtime;
@@ -381,28 +389,75 @@ class GuestBytes implements AsyncIterable<Uint8Array> {
     this.#signal = signal;
   }
 
-  async exact(length: number): Promise<Uint8Array> {
-    while (this.#buffer.byteLength < length) {
-      const next = await this.#read();
-      if (next === null) throw new VMError("PROTOCOL_ERROR", "preview response ended early");
-      this.#append(next);
-    }
-    return this.#take(length);
+  // Frame headers and delimiters stay in this reader's consumer and never cross a port.
+  prefix(length: number): Promise<Uint8Array> {
+    return this.#buffer.byteLength >= length ? Promise.resolve(this.#consume(length)) : this.exact(length);
   }
 
-  async until(marker: Uint8Array, maximum: number): Promise<Uint8Array> {
-    for (;;) {
-      const offset = indexOf(this.#buffer, marker);
-      if (offset >= 0) return this.#take(offset + marker.byteLength);
-      if (this.#buffer.byteLength >= maximum) throw new VMError("QUOTA_EXCEEDED", "preview response headers are too large");
+  async exact(length: number): Promise<Uint8Array> {
+    // All callers bound lengths first (64 KiB for HTTP and 16 MiB for WebSocket).
+    // Wait for input before reserving space. Never transfer an unread buffer.
+    if (length > 0 && this.#buffer.byteLength === 0) {
+      const first = await this.#read();
+      if (first === null) throw new VMError("PROTOCOL_ERROR", "preview response ended early");
+      this.#buffer = first;
+    }
+    if (length <= this.#buffer.byteLength) return this.#take(length);
+
+    const output = new Uint8Array(length);
+    let at = this.#buffer.byteLength;
+    output.set(this.#buffer);
+    this.#buffer = EMPTY_READ;
+    while (at < length) {
+      const next = await this.#read();
+      if (next === null) throw new VMError("PROTOCOL_ERROR", "preview response ended early");
+      const count = Math.min(next.byteLength, length - at);
+      output.set(count === next.byteLength ? next : next.subarray(0, count), at);
+      at += count;
+      if (count < next.byteLength) this.#buffer = next.subarray(count);
+    }
+    return output;
+  }
+
+  async until(marker: Uint8Array, maximum: number, onOversizedHead?: () => never): Promise<Uint8Array> {
+    if (this.#buffer.byteLength === 0) {
+      const first = await this.#read();
+      if (first === null) throw new VMError("PROTOCOL_ERROR", "preview response ended before headers");
+      this.#buffer = first;
+    }
+    const offset = indexOf(this.#buffer, marker);
+    if (offset >= 0 && offset + marker.byteLength <= maximum) return this.#consume(offset + marker.byteLength);
+
+    // Split headers grow geometrically. Search only the new bytes and the marker overlap.
+    let used = this.#buffer.byteLength;
+    let header = this.#buffer;
+    while (used < maximum) {
       const next = await this.#read();
       if (next === null) throw new VMError("PROTOCOL_ERROR", "preview response ended before headers");
-      this.#append(next);
+      const end = used + Math.min(next.byteLength, maximum - used);
+      if (header.byteLength < end) {
+        const grown = new Uint8Array(Math.min(maximum, Math.max(256, end, used * 2)));
+        grown.set(header.subarray(0, used));
+        header = grown;
+      }
+      header.set(next.subarray(0, end - used), used);
+      const found = indexOf(header.subarray(0, end), marker, Math.max(0, used - marker.byteLength + 1));
+      if (found >= 0) {
+        const consumed = found + marker.byteLength;
+        this.#buffer = consumed - used === next.byteLength ? EMPTY_READ : next.subarray(consumed - used);
+        return header.subarray(0, consumed);
+      }
+      // A delimiter already in this read used to reach parseHead. Preserve that
+      // failure phase without growing the header or requesting any more bytes.
+      if (onOversizedHead !== undefined && next.length > end - used
+        && endsInOverflow(header, next.subarray(end - used), marker)) onOversizedHead();
+      used = end;
     }
+    throw new VMError("QUOTA_EXCEEDED", "preview response headers are too large");
   }
 
   line(): Promise<Uint8Array> {
-    return this.until(new Uint8Array([13, 10]), MAX_HEADER_BYTES).then((line) => line.slice(0, -2));
+    return this.until(new Uint8Array([13, 10]), MAX_HEADER_BYTES).then((line) => line.subarray(0, -2));
   }
 
   async *[Symbol.asyncIterator](): AsyncIterator<Uint8Array> {
@@ -410,14 +465,19 @@ class GuestBytes implements AsyncIterable<Uint8Array> {
     for (;;) {
       const next = await this.#read();
       if (next === null) return;
-      yield next;
+      yield next.byteOffset === 0 && next.byteLength === next.buffer.byteLength ? next : next.slice();
     }
   }
 
   async #read(): Promise<Uint8Array | null> {
     for (;;) {
       const result = await this.#runtime.request({ kind: "read", ...this.#target, maxBytes: CHUNK_BYTES }, this.#signal);
-      if (result.kind === "read") return result.bytes;
+      if (result.kind === "read") {
+        if (result.bytes.byteLength === 0 || result.bytes.byteLength > CHUNK_BYTES) {
+          throw new VMError("PROTOCOL_ERROR", "invalid preview socket read length");
+        }
+        return result.bytes;
+      }
       if (result.kind === "eof") return null;
       if (result.kind === "error") throw new PreviewRuntimeFailure(result.code);
       if (result.kind !== "blocked") throw new VMError("RELAY_ERROR", "preview socket read failed");
@@ -425,16 +485,14 @@ class GuestBytes implements AsyncIterable<Uint8Array> {
     }
   }
 
-  #append(bytes: Uint8Array): void {
-    const combined = new Uint8Array(this.#buffer.byteLength + bytes.byteLength);
-    combined.set(this.#buffer);
-    combined.set(bytes, this.#buffer.byteLength);
-    this.#buffer = combined;
+  #take(length: number): Uint8Array {
+    // A view could detach subsequent frames on transfer. Always own the outgoing extent.
+    return new Uint8Array(this.#consume(length));
   }
 
-  #take(length: number): Uint8Array {
-    const result = this.#buffer.slice(0, length);
-    this.#buffer = this.#buffer.slice(length);
+  #consume(length: number): Uint8Array {
+    const result = this.#buffer.subarray(0, length);
+    this.#buffer = length === this.#buffer.byteLength ? EMPTY_READ : this.#buffer.subarray(length);
     return result;
   }
 }
@@ -599,8 +657,15 @@ async function waitReady(runtime: PreviewRuntimePort, target: PreviewTarget, int
   if (result.kind !== "ready") throw new VMError("PROTOCOL_ERROR", "Invalid preview readiness completion");
 }
 
-function indexOf(bytes: Uint8Array, marker: Uint8Array): number {
-  outer: for (let offset = 0; offset <= bytes.byteLength - marker.byteLength; offset++) {
+function endsInOverflow(prefix: Uint8Array, extra: Uint8Array, marker: Uint8Array): boolean {
+  if (indexOf(extra, marker) >= 0) return true;
+  const before = prefix.subarray(1 - marker.length);
+  const after = extra.subarray(0, marker.length - 1);
+  return indexOf(concatBytes([before, after], before.length + after.length), marker) >= 0;
+}
+
+function indexOf(bytes: Uint8Array, marker: Uint8Array, start = 0): number {
+  outer: for (let offset = start; offset <= bytes.byteLength - marker.byteLength; offset++) {
     for (let index = 0; index < marker.byteLength; index++) {
       if (bytes[offset + index] !== marker[index]) continue outer;
     }

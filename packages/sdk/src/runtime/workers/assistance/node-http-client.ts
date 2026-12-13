@@ -59,10 +59,12 @@ function hostOption(value: unknown, name: string): string | undefined {
 }
 
 /** `base` is the http module's Agent, which an https module's Agent extends, as in Node. */
-export function createHttpClients(net: Pick<NodeSockets, "createConnection">, module: WebAssembly.Module, context: AsyncContext, dispatch: (callback: () => void) => void = queueMicrotask, retain: () => () => void = () => () => {}, protocol: "http:" | "https:" = "http:", base?: HttpAgentClass): Clients {
+export function createHttpClients(net: Pick<NodeSockets, "createConnection"> & { readonly unixSockets?: boolean }, module: WebAssembly.Module, context: AsyncContext, dispatch: (callback: () => void) => void = queueMicrotask, retain: () => () => void = () => () => {}, protocol: "http:" | "https:" = "http:", base?: HttpAgentClass): Clients {
   const agents = createHttpAgents(net, context, protocol, base);
   const defaultPort = protocol === "https:" ? 443 : 80;
-  const unsupported: SetTests = { ...UNSUPPORTED_REQUEST_OPTIONS, defaultPort: otherDefaultPort(defaultPort), ...(protocol === "https:" ? UNSUPPORTED_TLS_OPTIONS : UNSUPPORTED_NET_SOCKET_OPTIONS) };
+  const unsupported: SetTests = { ...UNSUPPORTED_REQUEST_OPTIONS, defaultPort: otherDefaultPort(defaultPort),
+    ...(protocol === "https:" ? UNSUPPORTED_TLS_OPTIONS : UNSUPPORTED_NET_SOCKET_OPTIONS),
+    ...(net.unixSockets === true && protocol === "http:" ? { socketPath: () => false } : {}) };
   class ClientRequest extends HttpOutgoing {
     readonly method: string;
     readonly path: string;
@@ -212,6 +214,7 @@ export function createHttpClients(net: Pick<NodeSockets, "createConnection">, mo
     if (options["protocol"] !== undefined && options["protocol"] !== null && options["protocol"] !== protocol) throw failureOf("ERR_INVALID_PROTOCOL", `HTTP request requires ${protocol}`);
     const builtin = protocol === "https:" ? "https.request" : "http.request";
     refuseSetOptions(options, unsupported, "http.request", builtin);
+    if (truthy(options["socketPath"]) && typeof options["socketPath"] !== "string") throw new TypeError("Invalid HTTP socketPath");
     // ClientRequest sets the headers of `if (options.headers)`; an array is its raw header list, which it writes as
     // given and without a Host header of its own.
     const headers = options["headers"];

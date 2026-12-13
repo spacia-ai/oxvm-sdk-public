@@ -517,3 +517,17 @@ it("rejects authenticated gzip with incomplete, excess or incorrect pack bytes",
     });
   }
 });
+
+it("indexes pack blobs and chunks once per pack index instead of linearly scanning on every readBlob", async () => {
+  const f = await fixture(), digest = "8".repeat(64), blob = f.packed.blobs[0];
+  if (blob === undefined || f.packed.packs === undefined) throw new Error("Missing packed fixture");
+  expect(await f.cache.ensure(f.packed, digest)).toBe(true);
+  const findSpy = vi.spyOn(f.packed.packs.index.blobs, "find");
+  const chunkMapSpy = vi.spyOn(f.packed.packs.index.chunks, "map");
+  for (let i = 0; i < 8; i += 1) {
+    const data = await f.cache.readBlob(f.packed, digest, blob);
+    expect(data).toBeDefined();
+  }
+  expect(findSpy).not.toHaveBeenCalled();
+  expect(chunkMapSpy).toHaveBeenCalledTimes(1);
+});

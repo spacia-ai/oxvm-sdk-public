@@ -2,7 +2,7 @@ import { VMError } from "../../errors.ts";
 import { EventEmitter } from "./node-streams.ts";
 import { processMemoryUsage } from "./node-memory.ts";
 import { createWarningEmitter } from "./node-warnings.ts";
-import { decodeForkExecArgv } from "../../protocol/assistance-fork.js";
+import { MAX_EXEC_ARGUMENTS } from "../../protocol/assistance-fork.js";
 import { linuxSignalConstants, listenableEvent, listenableNumber, type ListenableSignal } from "../../process-signals.js";
 import { unavailableNodeApi } from "./node-capability.js";
 import { nodeOptionsTokens, readNodeExecutionOptions, type NodeExecutionOptions } from "../../protocol/node-options.js";
@@ -98,8 +98,13 @@ export function validateNodeEnvironment(env: Readonly<Record<string, string>>, e
   if (environment === undefined || (runtime === "bun" && environment.end !== tokens?.length)) {
     throw new VMError("FEATURE_NOT_AVAILABLE", "NODE_OPTIONS contains an unsupported option", { api: "NODE_OPTIONS", importer: entry, backend: "assisted-node" });
   }
-  const command = readNodeExecutionOptions(decodeForkExecArgv(execArgv), environment.options, runtime);
-  if (command?.end !== execArgv.length) throw new VMError("PROTOCOL_ERROR", "Unqualified Node execution arguments");
+  if (execArgv.length > MAX_EXEC_ARGUMENTS || execArgv.some(argument => typeof argument !== "string")) {
+    throw new VMError("PROTOCOL_ERROR", "Unqualified Node execution arguments");
+  }
+  const command = readNodeExecutionOptions(execArgv, environment.options, runtime, "command-line");
+  if (command === undefined || command.end !== execArgv.length || command.execArgvEnd !== execArgv.length) {
+    throw new VMError("PROTOCOL_ERROR", "Unqualified Node execution arguments");
+  }
   return command.options;
 }
 

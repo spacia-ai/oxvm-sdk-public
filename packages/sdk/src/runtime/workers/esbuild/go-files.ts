@@ -21,8 +21,8 @@ export function goFilesystem(client: LinuxClient, initialCwd: string, failed: (e
   const complete = <T>(promise: Promise<T>, callback: Callback<T>): void => {
     void promise.then(value => callback(null, value), (error: unknown) => fail(error, callback)).catch(failed);
   };
-  const sync = createSyncFiles(request => service.callSync(request), () => cwd);
-  const asynchronous = createAsyncFiles(request => service.call(request), () => cwd, createAsyncContext(), () => () => {});
+  const sync = createSyncFiles(request => service.callSync(request), () => cwd, undefined, undefined, service.compound);
+  const asynchronous = createAsyncFiles(request => service.call(request), () => cwd, createAsyncContext(), () => () => {}, undefined, { compound: service.compound });
   const metadata = (stat: LinuxFileStat & { rdev: bigint; blockSize: bigint; blocks: bigint }) => {
     const number = (value: bigint): number => integer(Number(value), "Go file metadata");
     const time = (ns: bigint) => {

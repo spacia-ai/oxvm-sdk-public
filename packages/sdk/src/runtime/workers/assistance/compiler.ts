@@ -31,6 +31,31 @@ export function initializeCompiler(namespace: unknown, module: WebAssembly.Modul
   return compiler;
 }
 
+/** Validate the compiler boundary eagerly, but defer SWC Wasm instantiation until first use so
+ * scripts that never transform ESM/async syntax skip the Wasm instantiation cost entirely. */
+export function createLazyCompiler(namespace: unknown, module: WebAssembly.Module): AssistanceCompiler {
+  if (!(module instanceof WebAssembly.Module)) throw new TypeError("assistance compiler requires a WebAssembly.Module");
+  if (typeof namespace !== "object" || namespace === null ||
+      !("initSync" in namespace) || typeof namespace.initSync !== "function") {
+    throw new TypeError("assistance compiler is missing its synchronous initializer");
+  }
+  const initSync = namespace.initSync;
+  const compiler = decodeCompiler(namespace);
+  let ready = false;
+  const ensure = (): AssistanceCompiler => {
+    if (!ready) {
+      Reflect.apply(initSync, namespace, [{ module }]);
+      ready = true;
+    }
+    return compiler;
+  };
+  return {
+    transform: (source, options) => ensure().transform(source, options),
+    hasDynamicImport: source => ensure().hasDynamicImport(source),
+    scriptBindings: source => ensure().scriptBindings(source),
+  };
+}
+
 export function decodeCompiler(value: unknown): AssistanceCompiler {
   if (typeof value !== "object" || value === null || !("transformSync" in value)) {
     throw new TypeError("assistance compiler is missing transformSync");

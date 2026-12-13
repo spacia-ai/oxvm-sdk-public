@@ -135,7 +135,7 @@ it.each(["silent", "generation", "reported"])("supervises idle control ownership
   }
   const frame = {
     hidden: false, allow: "", src: "", onload: undefined as (() => void) | null | undefined, onerror: null,
-    sandbox: { add() {} }, remove: vi.fn(),
+    sandbox: { add() {} }, setAttribute() {}, style: { cssText: "" }, remove: vi.fn(),
     contentWindow: { postMessage(value: unknown): void {
       const input = record(value, "bootstrap"); const port = input["port"];
       if (!(port instanceof MessagePort)) throw new Error("missing port");

@@ -23,7 +23,7 @@ describe("trace46 original personality cleanup", () => {
   });
 
   it.each(PERSONALITY_PHASES)("rejects downgraded, early-completed or unclaimed phase %s", phase => {
-    for (const version of [41, 42, 43, 44, 45, USERSPACE_SYSCALL_TRACE_VERSION + 1]) {
+    for (const version of [41, 42, 43, 44, 45, USERSPACE_SYSCALL_TRACE_VERSION + 2]) {
       const bytes = personalityTrace(phase); new DataView(bytes.buffer).setUint16(4, version, true);
       expect(() => decodeUserspaceSyscallTrace(bytes)).toThrow();
     }

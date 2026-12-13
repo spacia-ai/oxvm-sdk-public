@@ -1,5 +1,5 @@
 import type { BootProgress } from "./contracts.js";
-import { fetchPinnedBytes, type PinnedAssetCache } from "./pinned-assets.js";
+import { fetchPinnedBytes, fetchPinnedWasmAsset, type PinnedAssetCache, type PinnedWasmAsset } from "./pinned-assets.js";
 
 /** The downloads of one engine load; see `engineLoad`. */
 export type EngineLoad = ReturnType<typeof engineLoad>;
@@ -31,6 +31,17 @@ export function engineLoad(signal?: AbortSignal, report?: (progress: BootProgres
       const file = { received: 0, bytes };
       files.push(file);
       const verified = fetchPinnedBytes(url, sha256, "engine", downloads, report === undefined ? undefined : progress => {
+        if (progress.phase !== "download") return;
+        file.received = progress.completedBytes; downloading = true; update();
+      }, { expectedBytes: bytes, cache }).then(value => { file.received = bytes; update(); return value; });
+      settled.push(verified.catch(() => undefined));
+      return verified;
+    },
+    /** Fetches one pinned Wasm module, overlapping streaming compilation with SHA-256 verification. */
+    fetchWasm(url: URL, sha256: string, bytes: number): Promise<PinnedWasmAsset> {
+      const file = { received: 0, bytes };
+      files.push(file);
+      const verified = fetchPinnedWasmAsset(url, sha256, downloads, report === undefined ? undefined : progress => {
         if (progress.phase !== "download") return;
         file.received = progress.completedBytes; downloading = true; update();
       }, { expectedBytes: bytes, cache }).then(value => { file.received = bytes; update(); return value; });

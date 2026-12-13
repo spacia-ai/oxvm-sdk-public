@@ -45,6 +45,7 @@ import {
 import {
   jitCompletionFailures,
   jitTraceExit,
+  readJitAddressSpace,
   synchronizeJitDispatchGeneration,
   TraceRecordingCadence,
   validatePreparedJitModuleLength,
@@ -54,6 +55,7 @@ import {
 import { drainJitProfileSamples } from "./jit-profile-samples.js";
 import { drainJitAliasBindings } from "./jit-aliases.js";
 import { installTranslatedJitModule, JitTranslatedInstall } from "./jit-translated-install.js";
+import type { JitTranslatorClient } from "./jit-translator-client.js";
 import { JitDeferredInstall } from "./jit-deferred-install.js";
 import {
   type JitDegradation,
@@ -112,6 +114,7 @@ export class JitRuntime {
   readonly #install: JitDeferredInstall;
   readonly #translated: JitTranslatedInstall;
   readonly #onDegraded: ((degradation: JitDegradation) => void) | undefined;
+  #lastActionInterpreted = false;
 
   /** `onDegraded` hears the JIT leave `active` after a compile or instantiation failure, once
    * per runtime generation. */
@@ -144,6 +147,7 @@ export class JitRuntime {
 
   /** The machine or its JIT state is being replaced: compiles in flight are abandoned. */
   invalidate(): void {
+    this.#lastActionInterpreted = false;
     this.#install.invalidate();
     this.#translated.invalidate();
   }
@@ -151,6 +155,11 @@ export class JitRuntime {
   /** Starts the JIT translator on a shared engine memory (`jit-translated-install.ts`). */
   startTranslator(module: WebAssembly.Module, memory: WebAssembly.Memory): void {
     this.#translated.start(module, memory);
+  }
+
+  /** Hands the shared JIT translator client to `AndroidArm64Execution` so it has one owner. */
+  takeTranslator(): JitTranslatorClient | undefined {
+    return this.#translated.takeClient();
   }
 
   /** Selects how Tier-1 modules are installed (diagnostic A/B switch). */
@@ -162,7 +171,12 @@ export class JitRuntime {
    * or, without a shared ready counter, modules are compiling and the slice has run a while.
    * Counts each such early end. */
   yieldForCompiledModule(loaded: Core, sliceMilliseconds: number): boolean {
-    if (!this.#install.shouldYield(sliceMilliseconds) && !this.#translated.shouldYield()) return false;
+    if (
+      !this.#install.shouldYield(sliceMilliseconds)
+      && !this.#translated.shouldYield(sliceMilliseconds, this.#lastActionInterpreted)
+    ) {
+      return false;
+    }
     loaded.traceProfile.worker.backgroundCompile.earlyYields += 1;
     return true;
   }
@@ -252,6 +266,7 @@ export class JitRuntime {
     }
     const action = prepareJitAction(loaded, remaining, this.timingMode.kind);
     if (action.kind === "interpreted-result") {
+      this.#lastActionInterpreted = true;
       return this.readInterpretedResult(
         loaded,
         action,
@@ -260,6 +275,7 @@ export class JitRuntime {
         this.elapsed(prepareStartedAt),
       );
     }
+    this.#lastActionInterpreted = false;
     const executionBudget = Math.min(remaining, action.maximumInstructions);
     let block: JitBlock;
     let cacheHit: boolean;
@@ -754,11 +770,19 @@ export class JitRuntime {
       }
 
       const dispatchers = jitDispatchers(loaded);
-      const run = this.recordingCadence.takeWindow()
-        ? dispatchers.record
-        : dispatchers.run;
       const contextPointer = callNumber(loaded, "oxidevm_jit_context_ptr");
       memorySlice(loaded.memory, contextPointer, contextLength);
+      const warmupSpace = systemBooted
+        ? undefined
+        : readJitAddressSpace(loaded.memory, contextPointer, contextLength);
+      const run = this.recordingCadence.takeWindow(
+        warmupSpace,
+        warmupSpace === undefined
+          ? undefined
+          : () => this.#install.hasInFlight() || this.#translated.hasOutstanding(loaded),
+      )
+        ? dispatchers.record
+        : dispatchers.run;
       const executionBefore = readSystemJitExecutionDiagnostics(loaded.memory, contextPointer);
       const contextBefore =
         traceBefore === undefined
@@ -828,6 +852,7 @@ export class JitRuntime {
               loaded.memory,
               callNumber(loaded, "oxidevm_jit_context_ptr"),
             );
+      const maxAllowedSteps = systemBooted ? executionBudget : remaining;
       if (isJitGuardExit(rawExit)) {
         loaded.runtimeStats.guardExits += 1n;
         const execution =
@@ -836,9 +861,9 @@ export class JitRuntime {
             : decodeRunResult(readRecord(loaded, "result"));
         if (execution !== undefined) {
           if (residentInterpreted !== 0n) {
-            validateResidentGuardExecution(execution, residentInterpreted, executionBudget);
+            validateResidentGuardExecution(execution, residentInterpreted, maxAllowedSteps);
           }
-          if (execution.kind !== "step-limit" || execution.steps > BigInt(executionBudget)) {
+          if (execution.kind !== "step-limit" || execution.steps > BigInt(maxAllowedSteps)) {
             throw new VMError("VM_FAULT", "compiled JIT block reported an invalid guard execution");
           }
           loaded.runtimeStats.jitInstructions += jitRetiredInstructions(
@@ -879,7 +904,7 @@ export class JitRuntime {
       if (
         (execution.kind !== expectedKind && !residentSystemExit) ||
         execution.steps <= 0n ||
-        execution.steps > BigInt(executionBudget) ||
+        execution.steps > BigInt(maxAllowedSteps) ||
         residentInterpreted > execution.steps
       ) {
         throw new VMError(

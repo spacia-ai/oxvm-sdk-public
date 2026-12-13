@@ -1,5 +1,7 @@
+import type { NativeAddonLoader } from "./node-addon-initializer.js";
 import { VMError } from "../../errors.ts";
 import { moduleIdentity, type LocalModuleFiles, type ModuleDependencyIdentity, type ModulePathInfo, type ModuleSource } from "./module-files.ts";
+import { eraseTypes } from "./node-module-typescript.ts";
 import { hasModuleSyntax } from "./module-detection.ts";
 import { createNodePath } from "./node-path.ts";
 import { fileURLToPath } from "./node-url.ts";
@@ -14,6 +16,26 @@ interface GuestModuleFiles {
   realpathSync(path: string): string;
 }
 
+interface ModuleBuildProperty {
+  readonly value: object;
+}
+
+interface ModuleBuild {
+  readonly nodeVersion: string;
+  readonly processBuild?: { readonly config: ModuleBuildProperty; readonly features: ModuleBuildProperty };
+}
+
+/** Only a Node 24 build with its type stripper compiled in and active can erase image code.
+ * Read the trusted launch metadata before a guest can mutate its process features. */
+function stripsTypes(build: ModuleBuild | undefined): boolean {
+  if (build?.processBuild === undefined || !/^24\.\d+\.\d+$/u.test(build.nodeVersion)) return false;
+  const { config, features } = build.processBuild;
+  const variables: unknown = Object.hasOwn(config.value, "variables") ? Reflect.get(config.value, "variables") : undefined;
+  return typeof variables === "object" && variables !== null && Object.hasOwn(variables, "node_use_amaro")
+    && Reflect.get(variables, "node_use_amaro") === true && Object.hasOwn(features.value, "typescript")
+    && Reflect.get(features.value, "typescript") === "strip";
+}
+
 /** Entries Rust freezes in each root; other dot-entries such as `.vite` or `.cache` stay live. */
 function frozenEntry(name: string): boolean {
   return name !== "" && (!name.startsWith(".") || name === ".pnpm" || name === ".bun" || name === ".bin");
@@ -21,11 +43,12 @@ function frozenEntry(name: string): boolean {
 
 /** Linux owns lookups. Rust publishes the frozen roots (ADR 0026); only metadata inside their
  * frozen entries survives a call, and installed code outside every root is refused. */
-export function createGuestModules(files: GuestModuleFiles, selected?: ModuleDependencyIdentity, loadNative?: (path: string) => unknown, pathInfo?: (path: string) => ModulePathInfo,
-  conditions: readonly string[] = []): LocalModuleFiles & { readonly lookup: ModuleLookup } {
+export function createGuestModules(files: GuestModuleFiles, selected?: ModuleDependencyIdentity, loadNative?: NativeAddonLoader, pathInfo?: (path: string) => ModulePathInfo,
+  conditions: readonly string[] = [], build?: ModuleBuild, stripTypesOption?: boolean): LocalModuleFiles & { readonly lookup: ModuleLookup } {
   const dependencies = selected === undefined ? undefined : Object.freeze({ ...selected });
   const roots = dependencies !== undefined && "profile" in dependencies ? dependencies.roots : undefined;
   const node = dependencies === undefined || !("profile" in dependencies) || dependencies.runtime === "node";
+  const stripTypesEnabled = node && stripsTypes(build) && stripTypesOption !== false;
   const paths = createNodePath(() => "/");
   const canonicalMetadata = new Map<string, ModulePathInfo>();
   const packageMetadata = new Map<string, Record<string, unknown>>();
@@ -271,15 +294,24 @@ export function createGuestModules(files: GuestModuleFiles, selected?: ModuleDep
     resolve,
     read(path, kind) {
       admit(path);
-      refuseTypeScript(path, kind, node);
-      const text = source(path);
+      const typed = typeScriptFile(path, kind, node);
+      if (typed) {
+        if (!stripTypesEnabled || paths.normalize(path) !== path) {
+          throw lateFailureError("unavailable-builtin", "TypeScript type stripping is unavailable in browser-assisted processes", "TypeScript type stripping");
+        }
+        if (path.split("/").includes("node_modules") || canonical(path).split("/").includes("node_modules")) {
+          throw Object.assign(new Error(`Stripping types is currently unsupported for files under node_modules, for "${path}"`),
+            { code: "ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING" });
+        }
+      }
+      const text = typed ? eraseTypes(source(path)) : source(path);
       if (path.endsWith(".json")) return { source: text, format: "json" };
-      if (path.endsWith(".mjs")) return { source: text, format: "module" };
-      if (path.endsWith(".cjs")) return { source: text, format: "commonjs" };
-      // Without a "type", Node 24 detects module syntax in a .js or extensionless file.
+      if (path.endsWith(".mjs") || (typed && path.endsWith(".mts"))) return { source: text, format: "module" };
+      if (path.endsWith(".cjs") || (typed && path.endsWith(".cts"))) return { source: text, format: "commonjs" };
+      // Without a "type", Node 24 detects module syntax in the remaining JavaScript after stripping.
       const detected = (typelessPackage?: string): ModuleSource => {
         const extension = paths.extname(path);
-        if ((extension !== ".js" && extension !== "") || !hasModuleSyntax(text, path)) return { source: text, format: "commonjs" };
+        if ((!typed && extension !== ".js" && extension !== "") || !hasModuleSyntax(text, path)) return { source: text, format: "commonjs" };
         return { source: text, format: "module", ...(typelessPackage === undefined ? {} : { typelessPackage }) };
       };
       for (let directory = paths.dirname(path); ; directory = paths.dirname(directory)) {
@@ -296,21 +328,18 @@ export function createGuestModules(files: GuestModuleFiles, selected?: ModuleDep
   };
 }
 
-/** Node 24 strips the types from a `.ts`, `.mts` or `.cts` module it loads, and Bun transpiles those and `.tsx`.
- * The fast path does neither, and read as JavaScript such a file dies of a SyntaxError on every run; this typed
- * refusal is remembered instead, so the program's next run uses Linux. `.tsx` is not TypeScript to Node: `import`
- * refuses the extension, and `require` reads the file as JavaScript, as this loader goes on to do. */
-function refuseTypeScript(path: string, kind: "require" | "import" | undefined, node: boolean): void {
-  if (!node) {
-    if (/[^/]\.(?:[cm]?ts|tsx)$/u.test(path)) throw lateFailureError("unavailable-builtin", "TypeScript transpilation is unavailable in browser-assisted processes", "TypeScript transpilation");
-    return;
+/** Node treats an imported .tsx as an unknown extension and require reads it as JavaScript.
+ * Bun needs a separate transpiler. A basename consisting only of an extension has no suffix. */
+function typeScriptFile(path: string, kind: "require" | "import" | undefined, node: boolean): boolean {
+  const typed = /[^/]\.[cm]?ts$/u.test(path);
+  const jsx = /[^/]\.tsx$/u.test(path);
+  if (!node && (typed || jsx)) {
+    throw lateFailureError("unavailable-builtin", "TypeScript transpilation is unavailable in browser-assisted processes", "TypeScript transpilation");
   }
-  if (/[^/]\.[cm]?ts$/u.test(path)) {
-    throw lateFailureError("unavailable-builtin", "TypeScript type stripping is unavailable in browser-assisted processes", "TypeScript type stripping");
-  }
-  if (kind === "import" && /[^/]\.tsx$/u.test(path)) {
+  if (kind === "import" && jsx) {
     throw Object.assign(new TypeError(`Unknown file extension ".tsx" for ${path}`), { code: "ERR_UNKNOWN_FILE_EXTENSION" });
   }
+  return typed;
 }
 function missing(error: unknown): boolean {
   return error instanceof Error && "code" in error && (error.code === "ENOENT" || error.code === "ENOTDIR");

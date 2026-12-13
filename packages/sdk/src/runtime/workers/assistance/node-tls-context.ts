@@ -21,6 +21,8 @@
  * IN THE SOFTWARE.
  */
 import { Buffer } from "buffer";
+import { unavailableNodeApi } from "./node-capability.ts";
+import type { TlsCertificatePorts } from "./node-tls-certificates.ts";
 import { inspectValue, invalidInstance, invalidType, invalidValue, named, outOfRange, validateInteger, validateString } from "./node-util-validators.ts";
 
 /** OpenSSL 3.5's cipher names as Node 24.18.1 lists them. The guest's own Node negotiates; this is its catalogue. */
@@ -173,3 +175,18 @@ export const createSecureContext = named(function (options?: unknown): object {
   return context;
 }, "createSecureContext");
 Object.defineProperty(createSecureContext, "length", { value: 1, configurable: true });
+
+export function unavailableTlsContext(api: string): never {
+  return unavailableNodeApi(api, { reason: "tls-context-unqualified" });
+}
+
+/** Android needs its own native context to parse and install certificate material. */
+export function tlsContextFactories(source: TlsCertificatePorts["kind"]) {
+  if (source !== "runtime") return { createSecureContext, SecureContext };
+  const refuse = (native: typeof createSecureContext | typeof SecureContext) => {
+    const name = native.name;
+    const factory = named(function (): never { return unavailableTlsContext(`tls.${name}`); }, name);
+    return Object.defineProperty(factory, "length", { value: native.length, configurable: true });
+  };
+  return { createSecureContext: refuse(createSecureContext), SecureContext: refuse(SecureContext) };
+}

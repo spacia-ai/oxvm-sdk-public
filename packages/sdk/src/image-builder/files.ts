@@ -82,8 +82,8 @@ async function openArtifact(input: FileArtifactInput, recipeDir: string, limit: 
 }
 
 /** Boot files have a bounded byte API; source archives use streamed verification. */
-export async function checkedArtifact(input: FileArtifactInput, recipeDir: string, signal?: AbortSignal): Promise<Uint8Array<ArrayBuffer>> {
-  const { file, metadata } = await openArtifact(input, recipeDir, 128 * 1024 ** 2, signal);
+export async function checkedArtifact(input: FileArtifactInput, recipeDir: string, signal?: AbortSignal, limit = 128 * 1024 ** 2): Promise<Uint8Array<ArrayBuffer>> {
+  const { file, metadata } = await openArtifact(input, recipeDir, limit, signal);
   try {
     const bytes = new Uint8Array(metadata.size); let offset = 0;
     while (offset < bytes.length) {
@@ -155,8 +155,9 @@ export async function stageFileArtifact(bundle: string, servingPath: string, sou
   return { bytes: expected.bytes, sha256: expected.sha256, url: `./${relative}` };
 }
 
-export async function collectRootfs(root: string, bundle: string | undefined, signal?: AbortSignal, original?: ReadonlyMap<string, SourceFileMetadata>, forbidden: readonly Uint8Array[] = []): Promise<{ readonly entries: readonly UserspaceRootfsEntry[]; readonly blobs: readonly UserspaceRootfsBlob[] }> {
+export async function collectRootfs(root: string, bundle: string | undefined, signal?: AbortSignal, original?: ReadonlyMap<string, SourceFileMetadata>, forbidden: readonly Uint8Array[] = [], architecture: "x86_64" | "aarch64" = "x86_64"): Promise<{ readonly entries: readonly UserspaceRootfsEntry[]; readonly blobs: readonly UserspaceRootfsBlob[] }> {
   const entries: UserspaceRootfsEntry[] = []; const blobs = new Map<string, UserspaceRootfsBlob>(); const inodes = new Map<string, string>();
+  const elfMachine = architecture === "aarch64" ? 183 : 62;
   const paths: string[] = [];
   async function enumerate(directory: string): Promise<void> {
     for (const name of await readdir(join(root, directory))) {
@@ -188,7 +189,10 @@ export async function collectRootfs(root: string, bundle: string | undefined, si
       const bytes = read.bytes;
       assertNoBuildSecrets(bytes, forbidden);
       if (containsPrivateKeyMaterial(bytes)) throw new VMError("INVALID_ARGUMENT", "rootfs contains a private key", { path });
-      if (bytes[0] === 0x7f && bytes[1] === 0x45 && bytes[2] === 0x4c && bytes[3] === 0x46 && (bytes[4] !== 2 || bytes[5] !== 1 || bytes[18] !== 62 || bytes[19] !== 0)) throw new VMError("INVALID_ARGUMENT", "rootfs contains an unsupported executable", { path });
+      if (bytes[0] === 0x7f && bytes[1] === 0x45 && bytes[2] === 0x4c && bytes[3] === 0x46
+          && (bytes[4] !== 2 || bytes[5] !== 1 || bytes[18] !== elfMachine || bytes[19] !== 0)) {
+        throw new VMError("INVALID_ARGUMENT", "rootfs contains an unsupported executable", { path });
+      }
       const artifact = bundle === undefined ? { bytes: bytes.byteLength, sha256: hash(bytes), url: `./blobs/${hash(bytes)}` } : await writeArtifact(bundle, "blobs", bytes);
       blobs.set(artifact.sha256, { ...artifact, url: new URL(artifact.url, "https://image.invalid/manifest.json") });
       entries.push({ ...common, type: "file", blob: artifact.sha256 });

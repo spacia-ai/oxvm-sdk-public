@@ -80,6 +80,45 @@ it("writes bundle image locks of schema 2 and refuses schema 1 before reading th
   await writeFile(built.lockPath, JSON.stringify({ ...lock, schemaVersion: 1 }));
   await expect(readImageBundle(built.bundleDir)).rejects.toThrow("unsupported image lock version");
 });
+it("signs Android ARM64 geometry and builds packs for a user-supplied root", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "oxidevm-android-root-")); directories.push(directory);
+  await mkdir(join(directory, "root/system/bin"), { recursive: true });
+  const header = Buffer.alloc(64);
+  header.set([0x7f, 0x45, 0x4c, 0x46, 2, 1]); header.writeUInt16LE(183, 18);
+  await writeFile(join(directory, "root/system/bin/linker64"), header);
+  const key = await generateImageKey(join(directory, "author.pem"));
+  const built = await buildImage({ id: "android", version: "1", mode: "userspace", cpuProfile: "android-arm64",
+    source: { kind: "directory", path: "root" }, smokeTest: { command: "/system/bin/linker64", expectedExitCode: 0 } },
+    { recipeDir: directory, signingKeyFile: key.privateKeyPath });
+  const { manifest } = await readImageBundle(built.bundleDir, key.trust);
+  expect(manifest).toMatchObject({ schemaVersion: 10, architecture: "aarch64", cpuProfile: "android-arm64", androidApi: 37, pageBytes: 4096 });
+  expect(manifest).toHaveProperty("packs");
+  const input = record(JSON.parse(await readFile(built.manifestPath, "utf8")) as unknown, "built manifest");
+  expect(() => decodeUserspaceRootfsManifest({ ...input, pageBytes: 16384 }, new URL("https://images.example/manifest.json"))).toThrow("profile");
+  expect(() => decodeUserspaceRootfsManifest({ ...input, cpuProfile: "x86-64-v2" }, new URL("https://images.example/manifest.json"))).toThrow("profile");
+});
+
+it("signs Android ARM64 images with Rust Toybox nativeUtilities and aarch64 musl loader", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "oxidevm-android-musl-")); directories.push(directory);
+  await mkdir(join(directory, "root/lib"), { recursive: true });
+  await mkdir(join(directory, "root/system/bin"), { recursive: true });
+  const header = Buffer.alloc(64);
+  header.set([0x7f, 0x45, 0x4c, 0x46, 2, 1]); header.writeUInt16LE(183, 18);
+  await writeFile(join(directory, "root/lib/ld-musl-aarch64.so.1"), header);
+  await writeFile(join(directory, "root/system/bin/linker64"), header);
+  const key = await generateImageKey(join(directory, "author.pem"));
+  const nativeUtilities = { identity: "oxidevm-rust-toybox" as const, abi: 1, catalogSha256: "a".repeat(64) };
+  const built = await buildImage({
+    id: "android-alpine", version: "1", mode: "userspace", cpuProfile: "android-arm64", nativeUtilities,
+    source: { kind: "directory", path: "root" }, smokeTest: { command: "/bin/sh", expectedExitCode: 0 },
+  }, { recipeDir: directory, signingKeyFile: key.privateKeyPath });
+  const { manifest } = await readImageBundle(built.bundleDir, key.trust);
+  expect(manifest).toMatchObject({
+    schemaVersion: 10, architecture: "aarch64", cpuProfile: "android-arm64",
+    nativeUtilities, runtimes: { muslLoader: "lib/ld-musl-aarch64.so.1", supportingFiles: [] },
+  });
+});
+
 it("signs the recipe's process recommendation rather than silently dropping it", async () => {
   const directory = await mkdtemp(join(tmpdir(), "oxidevm-process-recommendation-")); directories.push(directory);
   await mkdir(join(directory, "root"));

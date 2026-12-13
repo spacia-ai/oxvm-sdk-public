@@ -1,5 +1,8 @@
 import { nativeGuestFrames, nativeGuestArguments } from "./native-guest.ts";
 
+/** Maximum CA bytes in the client helper's options, within the aggregate spawn limit. */
+export const TLS_CLIENT_CA_BYTES = 64 * 1024;
+
 /** Runs only in the managed guest's original Node. TLS, trust roots and network
  * access remain Linux-owned. Each write is acknowledged after the TLS stream's
  * write callback; both directions stop reading while their destination blocks. */
@@ -23,7 +26,7 @@ function event(value) { return send(1, Buffer.from(JSON.stringify(value))); }
 async function main() {
   const options = object(JSON.parse(process.argv[1]), ['host', 'port'], ['servername', 'ca', 'rejectUnauthorized', 'ALPNProtocols', 'minVersion', 'maxVersion', 'hints', 'resolve']);
   if (typeof options.host !== 'string' || options.host.length > 4096 || options.host.includes('\0') || !Number.isInteger(options.port) || options.port < 1 || options.port > 65535) throw protocol();
-  if (options.ca !== undefined && (typeof options.ca !== 'string' || Buffer.byteLength(options.ca) > 65536)) throw protocol();
+  if (options.ca !== undefined && (typeof options.ca !== 'string' || Buffer.byteLength(options.ca) > ${String(TLS_CLIENT_CA_BYTES)})) throw protocol();
   if (options.servername !== undefined && (typeof options.servername !== 'string' || options.servername.length > 4096 || options.servername.includes('\0'))) throw protocol();
   if (options.rejectUnauthorized !== undefined && typeof options.rejectUnauthorized !== 'boolean') throw protocol();
   if (options.ALPNProtocols !== undefined && (!Array.isArray(options.ALPNProtocols) || options.ALPNProtocols.length > 32 || options.ALPNProtocols.some(value => typeof value !== 'string' || Buffer.byteLength(value) === 0 || Buffer.byteLength(value) > 255))) throw protocol();

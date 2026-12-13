@@ -49,6 +49,7 @@ function setup(workspaceBaseSha256?: string) {
     destination: { manifestUrl: "https://example.com/rootfs.json", trusted: { keyId: "test", publicKey: new Uint8Array(32) } },
     dirty: () => true, get baseline() { return 9n; },
     assertCheckpointAdmission: () => undefined,
+    suspendTrials: () => Promise.resolve(),
     freeze: () => { order.push("freeze"); return Promise.resolve(); }, resume: () => { order.push("resume"); },
     attachments: () => attachment, beginCapture: () => capture,
     beginPrecopy: () => {
@@ -171,12 +172,36 @@ it("returns newly allocated attachment keys and saves running rounds before the 
   await expect(f.session.restore(snapshot)).resolves.toMatchObject({ processes: [{ mode: "userspace", attachmentKey: 30, pid: 7 }] });
 });
 
+it("drains native admission trials before storage or the first live round", async () => {
+  const f = setup();
+  const started = Promise.withResolvers<undefined>(), finish = Promise.withResolvers<undefined>();
+  vi.spyOn(f.host, "suspendTrials").mockImplementation(async () => { started.resolve(undefined); await finish.promise; });
+  const capturing = f.session.capture({ kind: "named" });
+  // When the barrier is missing, capture resolves without ever entering the drain.
+  await expect(Promise.race([started.promise.then(() => "drain"), capturing.then(() => "captured")])).resolves.toBe("drain");
+  expect(f.order).not.toContain("open-native-capture");
+  finish.resolve(undefined);
+  await capturing;
+  expect(f.captureCommitted()).toBe(true);
+});
+
+it("reopens admission after a failed trial drain without publishing a restore point", async () => {
+  const f = setup();
+  const failure = new VMError("FEATURE_NOT_AVAILABLE", "Trial did not stop", { reason: "trial-active" });
+  vi.spyOn(f.host, "suspendTrials").mockRejectedValue(failure);
+  await expect(f.session.capture({ kind: "named" })).rejects.toBe(failure);
+  expect(f.order).not.toContain("open-native-capture");
+  expect(f.order.at(-1)).toBe("resume");
+});
+
 it("discards a failed precopy registrar and retries with an entirely fresh frozen capture", async () => {
   const f = setup();
+  const resumed = vi.spyOn(f.host, "resume");
   vi.spyOn(f.host, "beginPrecopy").mockImplementationOnce(() => { throw new VMError("STORAGE_ERROR", "lost precopy registrar", { discardRounds: true }); });
   await f.session.capture({ kind: "named" });
   expect(f.order.filter(item => item === "open-native-capture")).toHaveLength(2);
   expect(f.order.indexOf("abort")).toBeLessThan(f.order.lastIndexOf("open-native-capture"));
+  expect(resumed.mock.calls).toEqual([["retry-frozen"], ["finish"]]);
   expect(f.captureCommitted()).toBe(true);
 });
 

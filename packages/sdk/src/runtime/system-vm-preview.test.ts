@@ -27,6 +27,7 @@ vi.mock("./preview-session.js", async (importOriginal) => {
     openPreviewSession: (options: PreviewSessionOptions): Promise<PreviewSessionHandle> => {
       preview.opened.push(options);
       const handle: PreviewSessionHandle = { url: new URL("http://0123456789abcdef0123456789abcdef.localhost:5174/"), close: () => preview.close?.() ?? Promise.resolve(),
+        fetch: () => Promise.resolve({ status: 200, statusText: "OK", headers: [], body: new Uint8Array() }),
         setSiteAccess: (access, request) => { preview.granted.push({ access, signal: request?.signal }); return Promise.resolve(); } };
       return Promise.resolve(handle);
     },

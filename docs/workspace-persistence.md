@@ -7,9 +7,26 @@ framework or dependency versions.
 
 After a full publication, Rust captures cumulative changes against the
 acknowledged snapshot baseline. Storage retains the snapshot's existing content
-references and publishes the delta. Rust compares content revisions, inode
-metadata and names. It does not export unchanged file bodies or use editor watch
-events as a durable journal. Metadata enumeration remains part of capture.
+references and publishes the delta. Rust tracks dirty workspace nodes directly
+so ordinary small writes avoid walking unchanged subtrees, falling back to a
+full walk if the dirty set overflows its bound or after a fresh restore. It
+does not export unchanged file bodies or use editor watch events as a durable
+journal.
+
+Module durable paths (`state.durable` under `/workspace/...`) are mounted as
+decoupled per-module OPFS volumes inside the storage worker (`storage.worker`).
+Their subtrees stay visible through `/workspace` and the workspace API, but are
+excluded from the whole-workspace snapshot (`OXRF`) so `fsync`/`fdatasync` on a
+module volume persists only its dirty page writes and reloads lazily on demand
+without streaming the whole volume at boot. The module frame never touches OPFS
+or IndexedDB directly.
+Each volume's index and the per-workspace volume registry are replaced
+crash-safely: a commit writes a new copy beside the last committed one and
+deletes replaced file data only after that copy is durable, so a failed or
+interrupted commit leaves the previously committed files readable. A browser
+without OPFS (the IndexedDB fallback) has no durable volume storage: launching
+a module that declares a `/workspace/...` durable path fails with
+`FEATURE_NOT_AVAILABLE` instead of keeping the volume only in memory.
 
 The delta includes removals, renames, hardlinks, metadata and mapped-file writes.
 It compacts through a full capture when it exceeds 16 MiB or 4,096 changed paths.

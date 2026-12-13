@@ -1,0 +1,915 @@
+import { equalBytes } from "../equal-bytes.js";
+import { VMError } from "../errors.js";
+import type { UserspaceRunResult } from "../userspace-abi.js";
+import { MAX_ARM64_DISPATCHES_PER_ACTION, type AndroidArm64ExecutionProfile } from "../userspace-protocol.js";
+import {
+  ARM64_COMPILATION_FIELDS, ARM64_COMPILATION_PROTECTION_FIELDS, ARM64_COMPILATION_SOURCE_FIELDS,
+  ARM64_SELECTION_MISS_FIELDS,
+  decodeArm64CompilationProfile, type Arm64CompilationProfile, type Arm64CompilerTiming,
+} from "../protocol/userspace-arm64-compilation.js";
+import { JitCompilerClient, browserJitCompilerHost, type JitCompilerHost } from "./control/jit-compiler-client.js";
+import type { JitTranslatorClient } from "./control/jit-translator-client.js";
+import type { Core } from "./control/core.js";
+import { JitModuleFailure, engineJitCall, jitDegradationWarning, recordJitFailure } from "./control/jit-health.js";
+import { jitLinkSignature, linkJitModules, MAX_LINKED_BYTES } from "./control/jit-link.js";
+import { assertUserspaceStatus, callUserspaceU32, callUserspaceU64 } from "./userspace-exports.js";
+import { Arm64CodeReuse, type CompiledArm64Member } from "./userspace-android-arm64-code.js";
+import { Arm64ResidentDispatcher, type ResidentDispatch } from "./userspace-android-arm64-resident.js";
+
+const PROFILE_ABI = 4;
+const PROFILE_CHECKPOINT_ABI = 5;
+const CONTEXT_VERSION = 28;
+const CONTEXT_BYTES = 2_098_256;
+const PROGRAM_COUNTER = 256;
+const RETIRED = 264;
+const FAULT_ADDRESS = 280;
+const INLINE_PENDING = 1_024;
+const MAX_ACTION_STEPS = 16_000_000;
+const FAST_SYSCALL_CHAIN_MIN_STEPS = 100_000;
+const MAX_FAST_SYSCALL_CHAINS = 256;
+const FAST_SYSCALL_CHAIN_MILLISECONDS = 4;
+const BUDGET_RENEWAL_MIN_PERMITTED = 1_000_000;
+const BUDGET_RENEWAL_MILLISECONDS = 8;
+const MAX_INTERPRETER_STEPS = 4_096;
+/** Maximum resident table dispatches before checking `resultReady()` so hot Tier-1 loops install
+ *  newly compiled Tier-2 modules promptly (zero effect on looping Tier-2 blocks, which retire
+ *  millions of instructions in 1 dispatch). */
+const RESIDENT_DISPATCH_SLICE = 2_048;
+const RESULT_READY_YIELD_MILLISECONDS = 1;
+const MAX_COMPILER_MEMBERS = 64;
+const MAX_IN_FLIGHT_REQUESTS = 3;
+const MIN_IDLE_BATCH = 32;
+const MIN_PIPELINED_BATCH = 48;
+const IDLE_SEAL_MILLISECONDS = 0.4;
+const SELECTED_TRANSLATION = 0x8000_0000;
+const CONTINUE = 0;
+const TRACE_EDGE_MISS = 12;
+const SUPERVISOR_CALL = 11;
+const PRCTL = 167;
+const NO_PROCESS = 0;
+const PROCESS_EXIT = 0x100;
+
+interface EngineBinding {
+  readonly instance: WebAssembly.Instance;
+  readonly memory: WebAssembly.Memory;
+}
+
+function enableDirectPageCache(instance: WebAssembly.Instance, direction: "read" | "write"): void {
+  const enable = `oxidevm_userspace_arm64_probe_enable_${direction}_page_cache`;
+  if (instance.exports[enable] !== undefined) {
+    assertUserspaceStatus(callUserspaceU32(instance, enable), `enable ARM64 direct ${direction} TLB`);
+  }
+}
+
+interface CompilerRequest {
+  readonly ids: readonly number[];
+  readonly compilerId: number;
+  readonly estimatedBytes: number;
+  readonly submittedAt: number | undefined;
+  readonly sources: readonly Uint8Array[] | undefined;
+}
+
+function androidProfileVersion(instance: Pick<WebAssembly.Instance, "exports">): number {
+  const version = "oxidevm_userspace_android_arm64_api_version";
+  return typeof instance.exports[version] === "function" ? callUserspaceU32(instance, version) : 0;
+}
+
+export function mountAndroidArm64(instance: Pick<WebAssembly.Instance, "exports">, length: number, memoryMiB: number): void {
+  const profile = androidProfileVersion(instance);
+  if ((profile !== PROFILE_ABI && profile !== PROFILE_CHECKPOINT_ABI)
+    || callUserspaceU32(instance, "oxidevm_userspace_arm64_probe_abi_version") !== CONTEXT_VERSION) {
+    throw new VMError("FEATURE_NOT_AVAILABLE", "This engine does not support the Android ARM64 profile");
+  }
+  assertUserspaceStatus(callUserspaceU32(instance, "oxidevm_userspace_mount_android_arm64",
+    length, memoryMiB, 37, 4096), "mount Android ARM64");
+}
+
+export function assertAndroidCheckpointSupport(instance: Pick<WebAssembly.Instance, "exports">): void {
+  if (androidProfileVersion(instance) !== PROFILE_CHECKPOINT_ABI) {
+    throw new VMError("FEATURE_NOT_AVAILABLE", "This Android ARM64 engine does not include checkpoint support", { reason: "snapshot-incompatible" });
+  }
+}
+
+/** Runs bounded ARM64 actions inside the existing Userspace execution worker. */
+export class AndroidArm64Execution {
+  readonly #compiler: JitCompilerClient;
+  readonly #translator: JitTranslatorClient | undefined;
+  readonly #canOffload: boolean;
+  #offloadEnabled = false;
+  readonly #compiled = new Map<number, CompiledArm64Member>();
+  readonly #reuse: Arm64CodeReuse | undefined;
+  readonly #resident: Arm64ResidentDispatcher | undefined;
+  readonly #binding: EngineBinding & { readonly core: Core };
+  readonly #tier: 1 | 2;
+  readonly #batched: boolean;
+  readonly #smpVcpu: number | undefined;
+  readonly #compilerTiming: { -readonly [Key in keyof Arm64CompilerTiming]: number } | undefined;
+  readonly #retired: [bigint, bigint, bigint] = [0n, 0n, 0n];
+  #linkedBatches = 0;
+  #linkedMembers = 0;
+  readonly #requests = new Map<number, CompilerRequest>();
+  readonly #inFlightIds = new Set<number>();
+  readonly #stagedPending: number[] = [];
+  #lastPolledId = 0;
+  readonly #exports = new Map<string, CallableFunction>();
+  readonly #oneArg: [number] = [0];
+  readonly #twoArgs: [number, number] = [0, 0];
+  #isPendingFn: CallableFunction | undefined;
+  #setPendingBytesFn: CallableFunction | undefined;
+  #importObject: WebAssembly.Imports | undefined;
+  #pendingSince: number | undefined;
+  #scope = 0;
+  #contextView: DataView | undefined;
+
+  constructor(
+    binding: EngineBinding & { readonly core: Core },
+    tier: 1 | 2,
+    batched: boolean,
+    translator?: JitTranslatorClient,
+    smp?: { readonly vcpu?: number; readonly compilerHost?: JitCompilerHost },
+  ) {
+    this.#binding = binding;
+    this.#tier = tier;
+    this.#batched = batched;
+    this.#smpVcpu = smp?.vcpu;
+    this.#translator = batched ? translator : undefined;
+    this.#canOffload = this.#translator !== undefined
+      && typeof binding.instance.exports["oxidevm_userspace_arm64_probe_enable_offload"] === "function"
+      && typeof binding.instance.exports["oxidevm_userspace_arm64_probe_is_pending"] === "function"
+      && typeof binding.instance.exports["oxidevm_userspace_arm64_probe_set_pending_bytes"] === "function";
+    enableDirectPageCache(binding.instance, "read");
+    enableDirectPageCache(binding.instance, "write");
+    this.#compilerTiming = typeof binding.instance.exports["oxidevm_userspace_arm64_probe_diagnostic_resident_limit"] === "function"
+      ? { submittedUnits: 0, settledUnits: 0, compiledUnits: 0, workerMilliseconds: 0,
+        submitToSettlementMilliseconds: 0, instantiationMilliseconds: 0 }
+      : undefined;
+    this.#resident = Arm64ResidentDispatcher.open(binding.instance, binding.memory);
+    this.#reuse = this.#resident === undefined && this.#compilerTiming === undefined
+      ? undefined
+      : new Arm64CodeReuse(binding.core.jitCode, 8 * 1024 * 1024);
+    this.#compiler = new JitCompilerClient(smp?.compilerHost ?? browserJitCompilerHost(true));
+    this.#syncOffload();
+  }
+
+  resultReady(): boolean {
+    return this.#compiler.resultReady() || this.#translator?.resultReady() === true;
+  }
+
+  profile(): AndroidArm64ExecutionProfile {
+    const [interpreter, tier1, tier2] = this.#retired;
+    const compilation = this.#compilationProfile();
+    return {
+      interpreter, tier1, tier2, linkedBatches: this.#linkedBatches, linkedMembers: this.#linkedMembers,
+      ...(this.#resident === undefined ? {} : { residentDispatch: this.#resident.profile() }),
+      ...(compilation === undefined ? {} : { compilation }),
+    };
+  }
+
+  #compilationProfile(): Arm64CompilationProfile | undefined {
+    const name = "oxidevm_userspace_arm64_probe_compilation_metric";
+    const { instance } = this.#binding;
+    if (instance.exports[name] === undefined) return undefined;
+    const metric = (index: number) => callUserspaceU64(instance, name, index);
+    const profile = Object.fromEntries(ARM64_COMPILATION_FIELDS.map((field, index) => [field, Number(metric(index))]));
+    const sourceStart = ARM64_COMPILATION_FIELDS.length;
+    const distinctRoots = metric(sourceStart);
+    const sourceActivity = distinctRoots === 0xffff_ffff_ffff_ffffn ? undefined
+      : Object.fromEntries(ARM64_COMPILATION_SOURCE_FIELDS.map((field, index) => [
+        field, Number(index === 0 ? distinctRoots : metric(sourceStart + index)),
+      ]));
+    const protectionStart = sourceStart + ARM64_COMPILATION_SOURCE_FIELDS.length;
+    const protectedBindings = metric(protectionStart);
+    const protectedRetention = protectedBindings === 0xffff_ffff_ffff_ffffn ? undefined
+      : Object.fromEntries(ARM64_COMPILATION_PROTECTION_FIELDS.map((field, index) => [
+        field, Number(index === 0 ? protectedBindings : metric(protectionStart + index)),
+      ]));
+    const selectionStart = protectionStart + ARM64_COMPILATION_PROTECTION_FIELDS.length;
+    const selectionMisses = profile["version"] === 2 ? Object.fromEntries(
+      ARM64_SELECTION_MISS_FIELDS.map((field, index) => [field, Number(metric(selectionStart + index))]),
+    ) : undefined;
+    const compilerTiming = this.#compilerTiming;
+    return decodeArm64CompilationProfile({
+      ...profile,
+      ...(sourceActivity === undefined ? {} : { sourceActivity }),
+      ...(compilerTiming === undefined ? {} : { compilerTiming }),
+      ...(protectedRetention === undefined ? {} : { protectedRetention }),
+      ...(selectionMisses === undefined ? {} : { selectionMisses }),
+    });
+  }
+
+  startTranslator(module: WebAssembly.Module): void {
+    if (this.#batched) this.#translator?.start(module, this.#binding.memory);
+  }
+
+  restartAfterRestore(module: WebAssembly.Module | undefined, deferTranslator = false): AndroidArm64Execution {
+    this.dispose();
+    if (!deferTranslator && this.#batched && module !== undefined) this.#translator?.start(module, this.#binding.memory);
+    return new AndroidArm64Execution(
+      this.#binding,
+      this.#tier,
+      this.#batched,
+      this.#translator,
+      this.#smpVcpu === undefined ? undefined : { vcpu: this.#smpVcpu },
+    );
+  }
+
+  dispose(): void {
+    if (this.#offloadEnabled) {
+      this.#offloadEnabled = false;
+      this.#call("enable_offload", 0);
+    }
+    this.#translator?.dispose();
+    this.#compiler.dispose();
+    for (const request of this.#requests.values()) {
+      this.#binding.core.jitCode.releaseReservation(request.estimatedBytes);
+    }
+    this.#requests.clear();
+    this.#inFlightIds.clear();
+    this.#clearCompiled();
+  }
+
+  #clearCompiled(): void {
+    this.#resetPendingScan();
+    this.#resident?.clear();
+    for (const { unit } of this.#compiled.values()) this.#binding.core.jitCode.releaseMember(unit);
+    this.#compiled.clear();
+    this.#reuse?.clear();
+  }
+
+  #syncBindingScope(): void {
+    const scope = this.#call("binding_scope");
+    if (this.#scope === scope) return;
+    this.#clearCompiled();
+    this.#scope = scope;
+  }
+
+  run(steps: number): { readonly result: UserspaceRunResult; readonly retired: number } {
+    const targetSteps = Math.min(steps, MAX_ACTION_STEPS);
+    const allowFastSyscallChain = targetSteps >= FAST_SYSCALL_CHAIN_MIN_STEPS;
+    const runStarted = performance.now();
+    let settled = false;
+    let totalRetired = 0;
+    let dispatch = 0;
+    let fastSyscalls = 0;
+    let context = 0;
+    while (totalRetired < targetSteps && dispatch < MAX_ARM64_DISPATCHES_PER_ACTION) {
+      const permitted = this.#call("execution_budget", targetSteps - totalRetired);
+      if (permitted === 0) {
+        const result = this.#processBoundary(this.#call("exit_status"));
+        const retired = result.kind === "native-yield"
+          ? totalRetired + Number(result.work)
+          : totalRetired;
+        return { result, retired };
+      }
+      if (!settled) {
+        this.#settleCompilation();
+        settled = true;
+      }
+
+      if (context === 0) context = this.#call("context_ptr");
+      const start = this.#context(context).getBigUint64(RETIRED, true);
+      let before = start;
+      for (; ; ) {
+        dispatch += 1;
+        const remaining = permitted - Number(before - start);
+        if (this.#smpVcpu !== undefined
+          && callUserspaceU32(this.#binding.instance, "oxidevm_userspace_vcpu_enter_guest", this.#smpVcpu) !== 0) {
+          return { result: { kind: "step-limit" }, retired: totalRetired + Number(before - start) };
+        }
+        let status: number;
+        let prefix: bigint | undefined;
+        let tier: 1 | 2 | undefined;
+        let resident: ResidentDispatch | undefined;
+        try {
+          const selection = this.#call("interpret_until_translation", remaining, this.#tier);
+          status = selection;
+          if (selection >= SELECTED_TRANSLATION) {
+            const id = selection - SELECTED_TRANSLATION;
+            prefix = this.#context(context).getBigUint64(RETIRED, true) - before;
+            if (prefix < 0n || prefix >= BigInt(remaining)) throw new VMError("PROTOCOL_ERROR", "ARM64 dispatch has no remaining instruction budget");
+            const translatedBudget = remaining - Number(prefix);
+            if (this.#resident !== undefined) {
+              const sliceLimit = Math.min(RESIDENT_DISPATCH_SLICE, MAX_ARM64_DISPATCHES_PER_ACTION - dispatch + 1);
+              resident = this.#resident.run(context, translatedBudget, this.#tier, id, sliceLimit);
+              status = resident.status;
+              dispatch += resident.dispatches - 1;
+            } else {
+              const code = this.#compiled.get(id);
+              if (code === undefined) throw new VMError("PROTOCOL_ERROR", "ARM64 dispatch selected an invalid binding", { id });
+              status = callUserspaceU32(code, "run", context, translatedBudget);
+              const finished = this.#call("finish_translation", id, status);
+              if (finished !== 1 && (finished !== 2 || this.#tier !== 2)) {
+                throw new VMError("PROTOCOL_ERROR", "ARM64 dispatch did not settle its translation", { id, tier: finished });
+              }
+              tier = finished;
+            }
+          } else if (status === CONTINUE && this.#context(context).getBigUint64(RETIRED, true) === before) {
+            // Submission retires no work. Advance until a real guest boundary while it compiles.
+            status = this.#call("interpret", Math.min(remaining, MAX_INTERPRETER_STEPS));
+          }
+        } finally {
+          if (this.#smpVcpu !== undefined) {
+            callUserspaceU32(this.#binding.instance, "oxidevm_userspace_vcpu_exit_guest", this.#smpVcpu);
+          }
+        }
+        const isBoundary = status !== CONTINUE && status !== TRACE_EDGE_MISS;
+        const after = this.#context(context).getBigUint64(RETIRED, true);
+        const retired = after - before;
+        if (this.#stagedPending.length > 0 || this.#context(context).getUint32(INLINE_PENDING, true) > 0) {
+          this.#submitCompilation(retired === 0n);
+        } else {
+          this.#pendingSince = undefined;
+        }
+        if (retired < (prefix ?? 0n) || retired > BigInt(remaining)) {
+          throw new VMError("PROTOCOL_ERROR", "ARM64 execution exceeded its instruction budget");
+        }
+        const interpretedPrefix = prefix ?? retired;
+        if (resident !== undefined) {
+          if (resident.tier1 + resident.tier2 + resident.interpreted !== retired - interpretedPrefix) {
+            throw new VMError("PROTOCOL_ERROR", "ARM64 resident dispatch returned inconsistent retirement counts");
+          }
+          this.#retired[0] += interpretedPrefix + resident.interpreted;
+          this.#retired[1] += resident.tier1;
+          this.#retired[2] += resident.tier2;
+        } else {
+          this.#retired[0] += interpretedPrefix;
+          if (tier !== undefined) {
+            this.#retired[tier] += retired - interpretedPrefix;
+          }
+        }
+        const readyYield = this.resultReady()
+          && performance.now() - runStarted >= RESULT_READY_YIELD_MILLISECONDS;
+        // Renew large ADR 0013 resync-capped budgets inside one action while keeping exact
+        // `execution_budget` resync/preemption/signal checks at every segment boundary.
+        if (!isBoundary && Number(retired) === remaining && permitted >= BUDGET_RENEWAL_MIN_PERMITTED
+          && dispatch < MAX_ARM64_DISPATCHES_PER_ACTION && !readyYield) {
+          totalRetired += Number(after - start);
+          if (totalRetired < targetSteps && performance.now() - runStarted < BUDGET_RENEWAL_MILLISECONDS) {
+            break;
+          }
+          return { result: this.#complete(status, context), retired: totalRetired };
+        }
+        // Only dispatch again inside the same engine scheduling budget. Yield once a compiled batch
+        // finishes and this action has run at least `RESULT_READY_YIELD_MILLISECONDS`, matching the
+        // outer slice loop so `resultReady()` does not force rapid early yields on every batch.
+        if (isBoundary || retired === 0n
+          || Number(retired) === remaining || dispatch === MAX_ARM64_DISPATCHES_PER_ACTION
+          || readyYield) {
+          const result = this.#complete(status, context);
+          if (
+            allowFastSyscallChain
+            && status === SUPERVISOR_CALL
+            && result.kind === "step-limit"
+            && fastSyscalls < MAX_FAST_SYSCALL_CHAINS
+            && dispatch < MAX_ARM64_DISPATCHES_PER_ACTION
+            && !readyYield
+            && performance.now() - runStarted < FAST_SYSCALL_CHAIN_MILLISECONDS
+          ) {
+            fastSyscalls += 1;
+            totalRetired += Number(after - start);
+            if (totalRetired < targetSteps) break;
+          }
+          // Keep packing batches across fast synchronous syscalls; flush when blocking or exiting.
+          if (result.kind !== "step-limit"
+            && (this.#stagedPending.length > 0 || this.#context(context).getUint32(INLINE_PENDING, true) > 0)) {
+            this.#submitCompilation(true);
+          }
+          return { result, retired: totalRetired + Number(after - start) };
+        }
+        before = after;
+      }
+    }
+    return { result: { kind: "step-limit" }, retired: totalRetired };
+  }
+
+  #resetPendingScan(): void {
+    this.#stagedPending.length = 0;
+    this.#lastPolledId = 0;
+  }
+
+  #fillStagedPending(limit: number): readonly number[] {
+    if (this.#inFlightIds.size === 0 && this.#stagedPending.length === 0) {
+      this.#lastPolledId = 0;
+    }
+    let cursor = this.#lastPolledId;
+    while (this.#stagedPending.length < limit) {
+      const next = cursor === 0 ? this.#call("pending_translation") : this.#call("pending_after", cursor);
+      if (next === 0) break;
+      if (cursor !== 0 && next <= cursor) throw new VMError("PROTOCOL_ERROR", "ARM64 compilation IDs are out of order");
+      cursor = next;
+      this.#lastPolledId = next;
+      if (!this.#inFlightIds.has(next)) this.#stagedPending.push(next);
+    }
+    return this.#stagedPending;
+  }
+
+  #submitCompilation(forceFlush: boolean): void {
+    while (this.#requests.size < MAX_IN_FLIGHT_REQUESTS) {
+      const scanLimit = this.#batched ? MAX_COMPILER_MEMBERS : 1;
+      const pendingIds = this.#fillStagedPending(scanLimit);
+      const firstId = pendingIds[0];
+      if (firstId === undefined) {
+        this.#pendingSince = undefined;
+        return;
+      }
+      if (this.#binding.core.jitHealth.state !== "active" || !this.#compiler.accepts()) {
+        this.#stagedPending.shift();
+        this.#discard(firstId);
+        return;
+      }
+      if (this.#batched && !forceFlush) {
+        const now = performance.now();
+        this.#pendingSince ??= now;
+        if (this.#requests.size > 0) {
+          if (pendingIds.length < MIN_PIPELINED_BATCH) return;
+        } else if (pendingIds.length < MIN_IDLE_BATCH && now - this.#pendingSince < IDLE_SEAL_MILLISECONDS) {
+          return;
+        }
+      }
+      this.#pendingSince = undefined;
+      if (this.#reuse !== undefined) this.#syncBindingScope();
+      const ids: number[] = [];
+      const modules: Uint8Array<ArrayBuffer>[] = [];
+      const skipped: number[] = [];
+      let signature: string | null = null;
+      let fastFrame: FastArm64ModuleFrame | undefined;
+      let totalBytes = 0;
+      for (const candidateId of pendingIds) {
+        const length = this.#call("module_len", candidateId);
+        if (length === 0) continue; // Abandoned across address-space switch.
+        const view = this.#moduleViewWithLength(candidateId, length);
+        if (this.#tryReuse(candidateId, view)) continue;
+        if (ids.length === 0) {
+          ids.push(candidateId);
+          const copy = view.slice();
+          modules.push(copy);
+          totalBytes = copy.byteLength;
+          signature = this.#batched ? jitLinkSignature(copy) : null;
+          if (signature !== null) fastFrame = extractFastArm64Frame(copy);
+          continue;
+        }
+        if (signature === null || totalBytes + view.byteLength > MAX_LINKED_BYTES) {
+          skipped.push(candidateId);
+          continue;
+        }
+        const sameSig = (fastFrame !== undefined && matchesFastArm64Frame(view, fastFrame))
+          || jitLinkSignature(view) === signature;
+        if (!sameSig) {
+          skipped.push(candidateId);
+          continue;
+        }
+        totalBytes += view.byteLength;
+        ids.push(candidateId);
+        modules.push(view.slice());
+      }
+      this.#stagedPending.length = 0;
+      for (const id of skipped) this.#stagedPending.push(id);
+      const headId = ids[0];
+      const first = modules[0];
+      if (headId === undefined || first === undefined) continue;
+      const linked = ids.length > 1 ? linkJitModules(this.#binding.core, modules) : undefined;
+      if (linked === undefined && ids.length > 1) {
+        for (let index = ids.length - 1; index >= 1; index -= 1) {
+          const remainingId = ids[index];
+          if (remainingId !== undefined) this.#stagedPending.unshift(remainingId);
+        }
+      }
+      const submittedIds = linked === undefined ? [headId] : ids;
+      const bytes = linked ?? first;
+      // The compiler transfer detaches the standalone module's buffer. Skip caching multi-member
+      // linked batches in the 8 MiB standalone LRU so each single member does not pin an entire
+      // linked batch instance and churn eviction across hundreds of MiB of unique PC-bound regions.
+      const sources = this.#reuse === undefined || linked !== undefined ? undefined : [first.slice()];
+      const meter = this.#binding.core.jitCode;
+      const estimatedBytes = meter.estimate(bytes.byteLength);
+      const timing = this.#compilerTiming;
+      const submittedAt = timing === undefined ? undefined : performance.now();
+      this.#reuse?.trimFor(estimatedBytes);
+      if (meter.admit(estimatedBytes) !== null) {
+        for (const rejected of submittedIds) this.#discard(rejected);
+        return;
+      }
+      let compilerId: number;
+      try {
+        compilerId = this.#compiler.submit(bytes);
+      } catch (error) {
+        meter.releaseReservation(estimatedBytes);
+        throw error;
+      }
+      if (linked !== undefined) {
+        this.#linkedBatches += 1;
+        this.#linkedMembers += submittedIds.length;
+      }
+      if (timing !== undefined) timing.submittedUnits += 1;
+      for (const submitted of submittedIds) this.#inFlightIds.add(submitted);
+      this.#requests.set(compilerId, { ids: submittedIds, compilerId, estimatedBytes, submittedAt, sources });
+    }
+  }
+
+  #moduleViewWithLength(id: number, length: number): Uint8Array<ArrayBuffer> {
+    const pointer = this.#call("module_ptr", id);
+    this.#checkRange(pointer, length);
+    return new Uint8Array(this.#binding.memory.buffer, pointer, length);
+  }
+
+  #syncOffload(): void {
+    const translator = this.#translator;
+    if (!this.#canOffload || translator === undefined) return;
+    if (translator.state === "running" && !this.#offloadEnabled) {
+      assertUserspaceStatus(this.#call("enable_offload", 1), "enable ARM64 off-thread emission");
+      this.#offloadEnabled = true;
+    } else if (translator.state === "unavailable" && this.#offloadEnabled) {
+      this.#offloadEnabled = false;
+      this.#call("enable_offload", 0);
+    } else if (translator.state === "failed") {
+      if (this.#offloadEnabled) {
+        this.#offloadEnabled = false;
+        this.#call("enable_offload", 0);
+      }
+      throw new VMError("VM_FAULT", "ARM64 JIT translator worker failed", translator.failure);
+    }
+  }
+
+  #settleOffloaded(): void {
+    this.#syncOffload();
+    const translator = this.#translator;
+    if (translator === undefined || !translator.hasResults()) return;
+    const meter = this.#binding.core.jitCode;
+    const timing = this.#compilerTiming;
+    for (const reply of translator.take()) {
+      if (reply.kind === "untranslated") {
+        const id = Number(reply.id);
+        if (this.#call("is_pending", id) !== 0) this.#discard(id);
+        continue;
+      }
+      const memberCount = reply.members.length;
+      const ids = new Array<number>(memberCount);
+      const live = new Array<boolean>(memberCount);
+      let anyLive = false;
+      for (let index = 0; index < memberCount; index += 1) {
+        const id = Number(reply.members[index]?.id ?? 0n);
+        ids[index] = id;
+        const isLive = this.#isPending(id);
+        live[index] = isLive;
+        if (isLive) anyLive = true;
+      }
+      if (!anyLive) continue;
+      if (this.#binding.core.jitHealth.state !== "active") {
+        for (const [index, id] of ids.entries()) if (live[index] === true) this.#discard(id);
+        continue;
+      }
+      const rawBytes = reply.linkedBytes ?? reply.members[0]?.artifact.moduleLength ?? 0;
+      const estimatedBytes = meter.estimate(rawBytes);
+      this.#reuse?.trimFor(estimatedBytes);
+      if (meter.admit(estimatedBytes) !== null) {
+        for (const [index, id] of ids.entries()) if (live[index] === true) this.#discard(id);
+        continue;
+      }
+      let compiled: { instance: WebAssembly.Instance; members: readonly WebAssembly.Exports[] };
+      try {
+        const startedAt = timing === undefined ? undefined : performance.now();
+        compiled = this.#bind(reply.module, ids.length);
+        if (timing !== undefined && startedAt !== undefined) {
+          timing.submittedUnits += 1;
+          timing.settledUnits += 1;
+          timing.compiledUnits += 1;
+          timing.workerMilliseconds += reply.compileMilliseconds;
+          timing.instantiationMilliseconds += Math.max(0, performance.now() - startedAt);
+        }
+      } catch (error) {
+        meter.releaseReservation(estimatedBytes);
+        if (!(error instanceof JitModuleFailure)) throw error;
+        for (const [index, id] of ids.entries()) if (live[index] === true) this.#discard(id);
+        const { jitHealth, runtimeEpoch } = this.#binding.core;
+        const degradation = recordJitFailure(jitHealth, {
+          phase: error.phase, generation: runtimeEpoch, cacheKey: BigInt(ids[0] ?? 0), error: error.engineError,
+        });
+        if (degradation !== undefined) console.warn("OxideVM JIT degraded", jitDegradationWarning("userspace", degradation));
+        continue;
+      }
+      meter.releaseReservation(estimatedBytes);
+      if (reply.linkedBytes !== null) {
+        this.#linkedBatches += 1;
+        this.#linkedMembers += ids.length;
+      }
+      this.#syncBindingScope();
+      const { instance, members } = compiled;
+      const unit = meter.register(instance, estimatedBytes);
+      for (let index = 0; index < memberCount; index += 1) {
+        const id = ids[index];
+        const exports = members[index];
+        if (id === undefined || exports === undefined || live[index] !== true) continue;
+        const memberBytes = reply.members[index]?.artifact.moduleLength ?? 0;
+        if (memberBytes > 0) this.#setPendingBytes(id, memberBytes);
+        this.#installMember(id, { exports, instance, unit });
+      }
+    }
+  }
+
+  #settleCompilation(): void {
+    this.#settleOffloaded();
+    const meter = this.#binding.core.jitCode;
+    for (const reply of this.#compiler.take()) {
+      const request = this.#requests.get(reply.id);
+      if (request === undefined) continue;
+      this.#requests.delete(reply.id);
+      for (const id of request.ids) this.#inFlightIds.delete(id);
+      meter.releaseReservation(request.estimatedBytes);
+      const timing = this.#compilerTiming;
+      if (timing !== undefined && request.submittedAt !== undefined) {
+        timing.settledUnits += 1;
+        timing.submitToSettlementMilliseconds += Math.max(0, performance.now() - request.submittedAt);
+        if (reply.kind === "compiled") {
+          timing.compiledUnits += 1;
+          timing.workerMilliseconds += reply.compileMilliseconds;
+        }
+      }
+      const live = request.ids.map(id => this.#call("module_len", id) !== 0);
+      if (!live.some(Boolean)) continue;
+      if (reply.kind !== "compiled") {
+        for (const [index, id] of request.ids.entries()) {
+          if (live[index] === true) this.#discard(id);
+        }
+        continue;
+      }
+      let compiled: { instance: WebAssembly.Instance; members: readonly WebAssembly.Exports[] };
+      try {
+        const startedAt = timing === undefined ? undefined : performance.now();
+        compiled = this.#bind(reply.module, request.ids.length);
+        if (timing !== undefined && startedAt !== undefined) {
+          timing.instantiationMilliseconds += Math.max(0, performance.now() - startedAt);
+        }
+      } catch (error) {
+        if (!(error instanceof JitModuleFailure)) throw error;
+        for (const [index, id] of request.ids.entries()) {
+          if (live[index] === true) this.#discard(id);
+        }
+        const { jitHealth, runtimeEpoch } = this.#binding.core;
+        const degradation = recordJitFailure(jitHealth, {
+          phase: error.phase, generation: runtimeEpoch, cacheKey: BigInt(request.ids[0] ?? 0), error: error.engineError,
+        });
+        if (degradation !== undefined) console.warn("OxideVM JIT degraded", jitDegradationWarning("userspace", degradation));
+        continue;
+      }
+      this.#syncBindingScope();
+      const { instance, members } = compiled;
+      const unit = meter.register(instance, request.estimatedBytes);
+      for (const [index, id] of request.ids.entries()) {
+        const exports = members[index];
+        if (exports === undefined || live[index] !== true) continue;
+        const member = { exports, instance, unit };
+        const source = request.sources?.[index];
+        if (this.#installMember(id, member) && source !== undefined) this.#reuse?.remember(source, member);
+      }
+    }
+  }
+
+  #tryReuse(id: number, bytes: Uint8Array): boolean {
+    const member = this.#reuse?.find(bytes);
+    if (member === undefined) return false;
+    this.#installMember(id, member);
+    return true;
+  }
+
+  #installMember(id: number, member: CompiledArm64Member): boolean {
+    let released: number | undefined;
+    if (this.#resident !== undefined) {
+      released = this.#resident.install(id, member.exports);
+    } else if (this.#call("install", id) === 0) {
+      released = this.#call("released_binding");
+    }
+    if (released === undefined) return false;
+    const meter = this.#binding.core.jitCode;
+    const previous = this.#compiled.get(released);
+    if (previous !== undefined) {
+      this.#compiled.delete(released);
+      meter.releaseMember(previous.unit);
+    }
+    this.#compiled.set(id, member);
+    meter.addMember(member.unit);
+    return true;
+  }
+
+  #discard(id: number): void {
+    assertUserspaceStatus(this.#call("discard_translation", id), "discard ARM64 compile");
+  }
+
+  #imports(): WebAssembly.Imports {
+    const cached = this.#importObject;
+    if (cached !== undefined) return cached;
+    const transfer = (name: string) => {
+      const exported = this.#binding.instance.exports[`oxidevm_userspace_arm64_probe_${name}`];
+      if (typeof exported !== "function") throw new VMError("CORE_LOAD_FAILED", "ARM64 memory import is unavailable", { name });
+      return exported;
+    };
+    const imports: WebAssembly.Imports = {
+      env: {
+        memory: this.#binding.memory,
+        table: this.#resident?.table ?? new WebAssembly.Table({ initial: 0, element: "anyfunc" }),
+        aarch64_read: transfer("read"),
+        aarch64_write: transfer("write"),
+        aarch64_atomic_update: transfer("atomic_update"),
+        aarch64_exclusive: transfer("exclusive"),
+        aarch64_fp: transfer("fp"),
+        aarch64_plain_svc: transfer("plain_svc"),
+      },
+    };
+    this.#importObject = imports;
+    return imports;
+  }
+
+  #bind(module: WebAssembly.Module, members: number): {
+    instance: WebAssembly.Instance; members: readonly WebAssembly.Exports[];
+  } {
+    if (members === 1) {
+      const [context, ...extra] = WebAssembly.Module.customSections(module, "oxidevm.aarch64.mapped");
+      if (context === undefined || context.byteLength !== 8 || extra.length !== 0
+        || new DataView(context).getUint32(0, true) !== CONTEXT_VERSION
+        || new DataView(context).getUint32(4, true) !== CONTEXT_BYTES) {
+        throw new VMError("PROTOCOL_ERROR", "Invalid compiled ARM64 context");
+      }
+    }
+    const imports = this.#imports();
+    const instance = engineJitCall("instantiation", () => new WebAssembly.Instance(module, imports));
+    const { exports } = instance;
+    if (members === 1) return { instance, members: [exports] };
+    const table = exports["member_table"];
+    if (!(table instanceof WebAssembly.Table) || table.length !== members) {
+      throw new VMError("PROTOCOL_ERROR", "Invalid compiled ARM64 member table");
+    }
+    const entries = Array.from({ length: members }, (_, index) => {
+      const run: unknown = table.get(index);
+      if (typeof run !== "function") throw new VMError("PROTOCOL_ERROR", "ARM64 compilation omitted a member");
+      return { run };
+    });
+    return { instance, members: entries };
+  }
+
+  #complete(status: number, context: number): UserspaceRunResult {
+    if (status === CONTINUE || status === 1 || status === TRACE_EDGE_MISS) return { kind: "step-limit" };
+    const cpu = this.#context(context);
+    if (status === SUPERVISOR_CALL) {
+      const number = cpu.getUint32(8 * 8, true);
+      const option = number === PRCTL ? cpu.getUint32(0, true) : undefined;
+      const completed = this.#call("complete_syscall");
+      if (completed === 0) return { kind: "step-limit" };
+      if (completed === 2) {
+        const pc = (cpu.getBigUint64(PROGRAM_COUNTER, true) - 4n).toString(16);
+        throw new VMError("UNSUPPORTED_SYSCALL", "Unsupported ARM64 syscall", {
+          pc, number, ...(option === undefined ? {} : { option }),
+        });
+      }
+      return this.#processBoundary(completed);
+    }
+    const pc = cpu.getBigUint64(PROGRAM_COUNTER, true).toString(16);
+    if (status === 8) {
+      throw new VMError("UNSUPPORTED_INSTRUCTION", "Unsupported ARM64 instruction", { pc, status });
+    }
+    const completed = this.#call("complete_fault", status);
+    if (completed === 0) return { kind: "step-limit" };
+    if (completed === 5 || (completed >= PROCESS_EXIT && completed <= PROCESS_EXIT + 255)) {
+      return this.#processBoundary(completed);
+    }
+    const address = cpu.getBigUint64(FAULT_ADDRESS, true).toString(16);
+    throw new VMError("VM_FAULT", "ARM64 guest execution fault", { pc, address, status });
+  }
+
+  #processBoundary(status: number): UserspaceRunResult {
+    if (status === 6) {
+      const work = BigInt(Math.max(1, this.#call("last_builtin_work")));
+      return { kind: "native-yield", work, model: 1 };
+    }
+    if (status === NO_PROCESS || status === 5) return { kind: "blocked" };
+    if (status >= PROCESS_EXIT && status <= PROCESS_EXIT + 255) {
+      return { kind: "exit", code: status - PROCESS_EXIT };
+    }
+    throw new VMError("PROTOCOL_ERROR", "Invalid ARM64 process boundary", { status });
+  }
+
+  #context(pointer: number): DataView {
+    const buffer = this.#binding.memory.buffer;
+    const existing = this.#contextView;
+    if (existing?.buffer === buffer && existing.byteOffset === pointer) return existing;
+    this.#checkRange(pointer, CONTEXT_BYTES);
+    const view = new DataView(buffer, pointer, CONTEXT_BYTES);
+    this.#contextView = view;
+    return view;
+  }
+
+  #checkRange(pointer: number, length: number): void {
+    if (pointer === 0 || length === 0 || pointer + length > this.#binding.memory.buffer.byteLength) {
+      throw new VMError("PROTOCOL_ERROR", "ARM64 engine returned an out-of-range record");
+    }
+  }
+
+  #isPending(id: number): boolean {
+    let fn = this.#isPendingFn;
+    if (fn === undefined) {
+      fn = this.#resolveExport("is_pending");
+      this.#isPendingFn = fn;
+    }
+    this.#oneArg[0] = id;
+    return this.#invokeU32(fn, this.#oneArg, "is_pending") !== 0;
+  }
+
+  #setPendingBytes(id: number, bytes: number): void {
+    let fn = this.#setPendingBytesFn;
+    if (fn === undefined) {
+      fn = this.#resolveExport("set_pending_bytes");
+      this.#setPendingBytesFn = fn;
+    }
+    this.#twoArgs[0] = id;
+    this.#twoArgs[1] = bytes;
+    this.#invokeU32(fn, this.#twoArgs, "set_pending_bytes");
+  }
+
+  #resolveExport(name: string): CallableFunction {
+    let operation = this.#exports.get(name);
+    if (operation === undefined) {
+      const fullName = `oxidevm_userspace_arm64_probe_${name}`;
+      const candidate = this.#binding.instance.exports[fullName];
+      if (typeof candidate !== "function") {
+        throw new VMError("CORE_LOAD_FAILED", `Userspace export ${fullName} is missing`);
+      }
+      operation = candidate;
+      this.#exports.set(name, operation);
+    }
+    return operation;
+  }
+
+  #invokeU32(operation: CallableFunction, args: readonly (number | bigint)[], name: string): number {
+    const result: unknown = Reflect.apply(operation, undefined, args);
+    if (
+      typeof result !== "number"
+      || !Number.isInteger(result)
+      || result < -0x8000_0000
+      || result > 0xffff_ffff
+    ) {
+      throw new VMError("PROTOCOL_ERROR", `Userspace export oxidevm_userspace_arm64_probe_${name} returned an invalid value`);
+    }
+    return result >>> 0;
+  }
+
+  #call(name: string, ...args: readonly (number | bigint)[]): number {
+    return this.#invokeU32(this.#resolveExport(name), args, name);
+  }
+}
+
+interface FastArm64ModuleFrame {
+  readonly header: Uint8Array;
+  readonly bodyCount: number;
+  readonly codeTailBytes: number;
+  readonly tail: Uint8Array;
+}
+
+function readLebU32(bytes: Uint8Array, start: number): { readonly value: number; readonly next: number } | undefined {
+  let value = 0;
+  for (let shift = 0; shift <= 28; shift += 7) {
+    const byte = bytes[start + shift / 7];
+    if (byte === undefined) return undefined;
+    value |= (byte & 0x7f) << shift;
+    if ((byte & 0x80) === 0) return { value: value >>> 0, next: start + shift / 7 + 1 };
+  }
+  return undefined;
+}
+
+function extractFastArm64Frame(module: Uint8Array): FastArm64ModuleFrame | undefined {
+  let offset = 8;
+  while (offset < module.byteLength) {
+    const id = module[offset];
+    const size = readLebU32(module, offset + 1);
+    if (id === undefined || size === undefined || size.next + size.value > module.byteLength) return undefined;
+    if (id === 10) {
+      const codeEnd = size.next + size.value;
+      const count = readLebU32(module, size.next);
+      if (count === undefined || count.value === 0) return undefined;
+      const runLength = readLebU32(module, count.next);
+      if (runLength === undefined || runLength.next + runLength.value > codeEnd) return undefined;
+      const afterRun = runLength.next + runLength.value;
+      return {
+        header: module.subarray(0, offset),
+        bodyCount: count.value,
+        codeTailBytes: codeEnd - afterRun,
+        tail: module.subarray(afterRun),
+      };
+    }
+    offset = size.next + size.value;
+  }
+  return undefined;
+}
+
+function matchesFastArm64Frame(candidate: Uint8Array, frame: FastArm64ModuleFrame): boolean {
+  const codeAt = frame.header.byteLength;
+  if (candidate.byteLength < codeAt + frame.tail.byteLength + 3 || candidate[codeAt] !== 10) return false;
+  if (!equalBytes(candidate.subarray(0, codeAt), frame.header)) return false;
+  const size = readLebU32(candidate, codeAt + 1);
+  if (size === undefined || size.next + size.value > candidate.byteLength) return false;
+  const codeEnd = size.next + size.value;
+  const count = readLebU32(candidate, size.next);
+  if (count === undefined || count.value !== frame.bodyCount) return false;
+  const runLength = readLebU32(candidate, count.next);
+  if (runLength === undefined) return false;
+  const afterRun = runLength.next + runLength.value;
+  if (codeEnd - afterRun !== frame.codeTailBytes) return false;
+  return equalBytes(candidate.subarray(afterRun), frame.tail);
+}

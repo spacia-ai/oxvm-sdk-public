@@ -57,9 +57,7 @@ it("preserves the managed Node 24 deep-comparison rules for opaque and nonenumer
 
 it("attributes assertion APIs outside the admitted package contract", () => {
   for (const [api, invoke] of [
-    ["assert.Assert", () => nodeAssert.Assert()],
     ["assert.CallTracker", () => nodeAssert.CallTracker()],
-    ["assert.partialDeepStrictEqual", () => nodeAssert.partialDeepStrictEqual({}, {})],
   ] as const) {
     let failure: unknown;
     try { invoke(); } catch (error) { failure = error; }

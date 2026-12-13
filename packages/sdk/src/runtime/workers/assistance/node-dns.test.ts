@@ -84,3 +84,20 @@ it("bounds helper output and waits for retirement after quota or native failure"
     await f.children.idle(); expect(f.children.hasPending).toBe(false);
   }
 });
+
+it("resolves numeric IP literals on nextTick without spawning a guest resolver and preserves AsyncLocalStorage", () => {
+  const f = fixture(); const store = new f.context.AsyncLocalStorage<string>();
+  const ticks: (() => void)[] = [];
+  const dns = createNodeDns(f.children, f.context, new PassThrough(), queueMicrotask, { nextTick: callback => { ticks.push(callback); } });
+  const seen: unknown[] = [];
+  store.run("literal", () => {
+    dns.lookup("127.0.0.1", 4, (error: unknown, address: unknown, family: unknown) => {
+      seen.push([error, address, family, store.getStore()]);
+    });
+  });
+  expect(seen).toEqual([]);
+  expect(ticks).toHaveLength(1);
+  expect(f.operations).toEqual([]);
+  ticks[0]?.();
+  expect(seen).toEqual([[null, "127.0.0.1", 4, "literal"]]);
+});

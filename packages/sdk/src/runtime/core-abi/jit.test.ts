@@ -40,11 +40,13 @@ describe("committed JIT retirement", () => {
     expect(decodeJitRetiredInstructions(padded.subarray(8))).toBe(0xffff_ffff_ffff_ffffn);
   });
   it("rejects the previous context even when its retirement prefix is readable", () => {
-    const old = context().slice(0, 6_316_072);
-    const view = new DataView(old.buffer);
-    view.setUint16(4, 42, true);
-    view.setUint32(8, old.length - 12, true);
-    expect(() => decodeJitRetiredInstructions(old)).toThrow();
+    for (const [version, length] of [[42, 6_316_072], [48, 6_450_880]] as const) {
+      const old = context().slice(0, length);
+      const view = new DataView(old.buffer);
+      view.setUint16(4, version, true);
+      view.setUint32(8, old.length - 12, true);
+      expect(() => decodeJitRetiredInstructions(old)).toThrow();
+    }
   });
   it("rejects incomplete, stale or malformed context records", () => {
     expect(() => decodeJitRetiredInstructions(context().subarray(1))).toThrow();

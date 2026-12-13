@@ -105,6 +105,20 @@ it("prints warning codes and detail once per event and retains trace and listene
   expect(output).toHaveLength(3);
 });
 
+it("suppresses disabled warning names and codes in the default printer while still emitting warning events", () => {
+  const process = new NodeProcess(() => { throw new Error("terminated"); }, "24.18.1");
+  const output: string[] = [], events: unknown[] = [];
+  const print = createWarningPrinter(process, text => { output.push(text); }, () => 42, new Set(["ExperimentalWarning", "DEP0001"]));
+  process.on("warning", warning => { events.push(warning); });
+  process.on("warning", print);
+  process.emit("warning", Object.assign(new Error("exp"), { name: "ExperimentalWarning" }));
+  process.emit("warning", Object.assign(new Error("dep"), { name: "DeprecationWarning", code: "DEP0001" }));
+  process.emit("warning", Object.assign(new Error("kept"), { name: "CustomWarning", code: "DEP9999" }));
+  expect(events).toHaveLength(3);
+  expect(output).toHaveLength(1);
+  expect(output[0]).toContain("CustomWarning: kept");
+});
+
 
 it("rejects unsupported engine options before executing an assisted entrypoint", () => {
   for (const value of [undefined, "", " \t\n"]) {
@@ -126,7 +140,7 @@ it("reads the implemented options from NODE_OPTIONS, then the command line, as N
   expect(options({ NODE_OPTIONS: '"--enable-source-maps" --no-enable-source-maps' }).sourceMaps).toBe(false);
   expect(options({ NODE_OPTIONS: "--enable-source-maps" }, ["--no-enable-source-maps"]).sourceMaps).toBe(false);
   expect(options({ NODE_OPTIONS: '--no-warnings -r "./a b.cjs" -C dev' }, ["-r", "second", "--no-deprecation"]))
-    .toEqual({ sourceMaps: false, warnings: false, deprecation: false, require: ["./a b.cjs", "second"], conditions: ["dev"] });
+    .toEqual({ ...DEFAULT_NODE_EXECUTION_OPTIONS, sourceMaps: false, warnings: false, deprecation: false, require: ["./a b.cjs", "second"], import: [], conditions: ["dev"] });
   // Node reads options up to the first token that is not one and ignores the rest.
   expect(options({ NODE_OPTIONS: "--no-warnings main.js --max-old-space-size=4096 -r ./missing" })).toEqual({ ...DEFAULT_NODE_EXECUTION_OPTIONS, warnings: false });
   expect(options({ NODE_OPTIONS: "\t--no-warnings" })).toEqual(DEFAULT_NODE_EXECUTION_OPTIONS);

@@ -5,8 +5,12 @@ import {
   decodeJitCacheIndex,
   encodeJitCacheIndex,
   findContiguousJitSlots,
+  growJitDispatchTables,
   JIT_CACHE_BYTES,
   JIT_DISPATCH_TABLE_ENTRIES,
+  JIT_DISPATCH_TABLE_GROW_CHUNK,
+  JIT_DISPATCH_TABLE_INITIAL_ENTRIES,
+  jitDispatchTableCapacity,
   USERSPACE_JIT_CACHE_BYTES,
 } from "./jit-cache.js";
 
@@ -16,8 +20,49 @@ describe("persistent JIT cache codec", () => {
     expect(USERSPACE_JIT_CACHE_BYTES).toBe(JIT_CACHE_BYTES);
   });
 
-  it("holds a dispatch slot for every translation the byte cache keeps", () => {
-    expect(JIT_DISPATCH_TABLE_ENTRIES).toBe(65_536);
+  it("starts at 64K dispatch slots and grows lazily up to 256K", () => {
+    expect(JIT_DISPATCH_TABLE_INITIAL_ENTRIES).toBe(65_536);
+    expect(JIT_DISPATCH_TABLE_GROW_CHUNK).toBe(65_536);
+    expect(JIT_DISPATCH_TABLE_ENTRIES).toBe(262_144);
+  });
+
+  it("grows symmetric dispatch tables in 64K chunks up to the 256K cap", () => {
+    const dispatch = new WebAssembly.Table({
+      element: "anyfunc",
+      initial: JIT_DISPATCH_TABLE_INITIAL_ENTRIES,
+      maximum: JIT_DISPATCH_TABLE_ENTRIES,
+    });
+    const recording = new WebAssembly.Table({
+      element: "anyfunc",
+      initial: JIT_DISPATCH_TABLE_INITIAL_ENTRIES,
+      maximum: JIT_DISPATCH_TABLE_ENTRIES,
+    });
+    expect(jitDispatchTableCapacity(dispatch, recording)).toBe(65_536);
+    expect(growJitDispatchTables(dispatch, recording)).toBe(131_072);
+    expect(growJitDispatchTables(dispatch, recording)).toBe(196_608);
+    expect(growJitDispatchTables(dispatch, recording)).toBe(262_144);
+    expect(growJitDispatchTables(dispatch, recording)).toBe(262_144);
+    expect(dispatch.length).toBe(262_144);
+    expect(recording.length).toBe(262_144);
+  });
+
+  it("falls back cleanly to live capacity when table growth hits RangeError", () => {
+    const dispatch = {
+      length: JIT_DISPATCH_TABLE_INITIAL_ENTRIES,
+      grow(delta: number): number {
+        const previous = this.length;
+        this.length += delta;
+        return previous;
+      },
+    };
+    const recording = {
+      length: JIT_DISPATCH_TABLE_INITIAL_ENTRIES,
+      grow(): number {
+        throw new RangeError("table growth denied");
+      },
+    };
+    expect(growJitDispatchTables(dispatch, recording)).toBe(JIT_DISPATCH_TABLE_INITIAL_ENTRIES);
+    expect(jitDispatchTableCapacity(dispatch, recording)).toBe(JIT_DISPATCH_TABLE_INITIAL_ENTRIES);
   });
 
   it("round-trips ordered entries and compares exact module bytes", () => {

@@ -25,6 +25,19 @@ targetRules = ["private-key", "generic-api-key"]
 paths = ['''packages/sdk/src/runtime/workers/assistance/node-crypto-(cipher|dh|ecdh|keys|keygen|sign)\.controls\.json$''']
 
 [[allowlists]]
+description = "Recorded crypto.X509Certificate golden vectors from Node 24: the CA, leaf and Ed25519 certificates and the keys generated only to issue them; they protect nothing"
+targetRules = ["private-key"]
+paths = ['''packages/sdk/src/runtime/workers/assistance/node-crypto-x509\.controls\.json$''']
+
+[[allowlists]]
+description = "The X509 tests destructure the identifiers keys and X509Certificate (keys, X509Certificate), not a literal secret"
+targetRules = ["generic-api-key"]
+condition = "AND"
+regexTarget = "match"
+paths = ['''packages/sdk/src/runtime/workers/assistance/node-crypto-x509\.test\.ts$''']
+regexes = ['''^keys, X509Certificate''']
+
+[[allowlists]]
 description = "Recorded tls.createServer control vectors: the self-signed localhost and client identities the recorder generated for the comparison run"
 targetRules = ["private-key"]
 paths = ['''packages/sdk/src/runtime/workers/assistance/node-tls-server\.controls\.json$''']

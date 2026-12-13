@@ -115,10 +115,10 @@ export function createDgramHandles(ports: DgramPorts): { create(family: "ipv4" |
         return errno === EAFNOSUPPORT ? EINVAL : errno;
       }
     };
-    /** Runs a receive callback in the process's queue, and resolves a turn of that queue later: as after each libuv
-     * callback, what the program does in reaction (its ticks and promise jobs) runs before the next datagram is heard. */
+    /** Runs a receive callback in the process's queue; ProcessScheduler drains ticks before `finally`,
+     * and the next receive crosses a fresh queue turn before invoking the listener again. */
     const delivered = (signal: AbortSignal, run: () => void): Promise<void> => new Promise(resolve => {
-      dispatch(() => { try { if (!signal.aborted) run(); } finally { dispatch(resolve); } });
+      dispatch(() => { try { if (!signal.aborted) run(); } finally { resolve(); } });
     });
     const receiveLoop = async (fd: number, signal: AbortSignal, message: (bytes: Uint8Array, source: DgramName | null) => void, failed: (errno: number) => void): Promise<void> => {
       const stopped = (): boolean => signal.aborted;

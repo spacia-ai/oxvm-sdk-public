@@ -1,3 +1,4 @@
+import { initializeNativeAddon } from "./node-addon-initializer.js";
 import { record, string } from "../../decode.ts";
 import { VMError } from "../../errors.ts";
 import { createNodePath } from "./node-path.ts";
@@ -82,10 +83,10 @@ export function createCommonJSLoader(
     filename: string | undefined;
     loaded = false;
     readonly children: Module[] = [];
-    readonly parent: Module | null;
+    readonly parent: Module | null | undefined;
     paths: string[] = [];
 
-    constructor(id = "", parent: Module | null = null) {
+    constructor(id = "", parent?: Module | null) {
       this.id = id;
       this.path = paths.dirname(id);
       this.parent = parent;
@@ -171,20 +172,7 @@ export function createCommonJSLoader(
       const cached: unknown = Module._cache[filename];
       if (cached !== undefined) return cachedExports(cached, parent);
       if (builtin !== undefined) return builtin;
-      const module = new Module(isMain ? "." : filename, parent ?? null);
-      Module._cache[filename] = module;
-      if (isMain) main = module;
-      try { module.load(filename); return module.exports; }
-      catch (error) {
-        Reflect.deleteProperty(Module._cache, filename);
-        if (key !== undefined) loadedRequests.delete(key);
-        if (parent !== undefined && parent !== null) {
-          const index = parent.children.indexOf(module);
-          if (index !== -1) parent.children.splice(index, 1);
-        }
-        if (main === module) main = undefined;
-        throw error;
-      }
+      return loadFile(filename, new Module(isMain ? "." : filename, parent ?? null), isMain, key);
     }
 
     static createRequire(filename: string | URL) {
@@ -227,6 +215,23 @@ export function createCommonJSLoader(
   }
   const defaultResolve: unknown = Reflect.get(Module, "_resolveFilename");
   const defaultFindPath: unknown = Reflect.get(Module, "_findPath"), defaultLookupPaths: unknown = Reflect.get(Module, "_resolveLookupPaths");
+
+  function loadFile(filename: string, module: Module, isMain: boolean, key?: string): unknown {
+    Module._cache[filename] = module;
+    if (isMain) main = module;
+    try { module.load(filename); return module.exports; }
+    catch (error) {
+      Reflect.deleteProperty(Module._cache, filename);
+      if (key !== undefined) loadedRequests.delete(key);
+      const parent = module.parent;
+      if (parent != null) {
+        const index = parent.children.indexOf(module);
+        if (index !== -1) parent.children.splice(index, 1);
+      }
+      if (main === module) main = undefined;
+      throw error;
+    }
+  }
 
   function cachedExports(cached: unknown, parent: Module | null | undefined): unknown {
     if (cached instanceof Module && parent !== undefined && parent !== null && !parent.children.includes(cached)) parent.children.push(cached);
@@ -282,7 +287,7 @@ export function createCommonJSLoader(
   };
   Module._extensions[".node"] = (module: Module, filename: string) => {
     if (files.loadNative === undefined) throw unsupported("native addons");
-    module.exports = files.loadNative(filename);
+    initializeNativeAddon(module, filename, files.loadNative);
   };
   // Named builtin ESM exports are derived from enumerable properties, just as
   // for the other owned builtin adapters. Class methods default to hidden.
@@ -299,8 +304,12 @@ export function createCommonJSLoader(
   builtins["module"] = Module;
   return {
     Module,
-    createEvalEntry() {
-      const name = "[worker eval]";
+    /** Node's ESM loader gives a CommonJS entry its filename as id and leaves its parent undefined. */
+    importMain(filename: string): unknown {
+      const cached = Module._cache[filename];
+      return cached === undefined ? loadFile(filename, new Module(filename), true) : cachedExports(cached, undefined);
+    },
+    createEvalEntry(name = "[worker eval]") {
       const module = new Module(name);
       module.filename = paths.join(context.cwd(), name);
       module.paths = Module._nodeModulePaths(context.cwd());

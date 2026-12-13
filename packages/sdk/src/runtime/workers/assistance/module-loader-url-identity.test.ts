@@ -7,6 +7,7 @@ import * as compilerNamespace from "@swc/wasm-web";
 import { initializeCompiler, type AssistanceCompiler } from "./compiler.js";
 import { createLocalModuleLoader } from "./module-loader.js";
 import { moduleIdentity } from "./module-files.js";
+import { loaderOver, tree } from "./node-module.test-support.js";
 
 let compiler: AssistanceCompiler | undefined, system = "";
 beforeAll(async () => {
@@ -85,4 +86,44 @@ it("does not take an identity a program wrote for one the resolver issued", asyn
   expect(() => made.require("/workspace/eslint.config.js\0?forged")).toThrow();
   expect(reads).toEqual([]);
   await expect(made.import("file:///workspace/missing.js?x=1")).rejects.toMatchObject({ code: "ERR_MODULE_NOT_FOUND" });
+});
+
+it("uses the data URL as the ESM identity and resolves dynamic imports through the guest loader", async () => {
+  const { loader: made, reads } = loader(SOURCES);
+  const data = (body: string) => "data:text/javascript," + encodeURIComponent(body);
+  const child = data("export default 'π+%#?';");
+  const entry = data("export const url = import.meta.url, main = import.meta.main, file = import.meta.filename; export const get = s => import(s);");
+  const ns = await made.import(entry);
+  expect(ns).toMatchObject({ url: entry, main: false, file: undefined });
+  expect(await made.import(entry)).toBe(ns);
+  expect(await made.import(entry.replace("export", "%65xport"))).not.toBe(ns);
+  const get = ns["get"];
+  if (typeof get !== "function") throw new Error("Missing guest export");
+  const dynamicImport = (name: string): unknown => Reflect.apply(get, undefined, [name]);
+  expect(await dynamicImport(child)).toBe(await made.import(child));
+  expect(await dynamicImport(child)).toMatchObject({ default: "π+%#?" });
+  expect(await dynamicImport("file:///workspace/shared.js")).toBe(await made.import("/workspace/shared.js"));
+  for (const specifier of ["./shared.js", "/workspace/shared.js", "some-package", "#internal"]) {
+    await expect(dynamicImport(specifier)).rejects.toMatchObject({ code: "ERR_UNSUPPORTED_RESOLVE_REQUEST" });
+  }
+  await expect(dynamicImport("https://example.invalid/module")).rejects.toMatchObject({ code: "ERR_UNSUPPORTED_ESM_URL_SCHEME" });
+  await expect(dynamicImport("node:no-such-built-in")).rejects.toMatchObject({ code: "ERR_UNKNOWN_BUILTIN_MODULE" });
+  await expect(made.import(entry, undefined, { with: { type: "json" } })).rejects.toMatchObject({ code: "ERR_IMPORT_ATTRIBUTE_TYPE_INCOMPATIBLE" });
+  expect(() => made.require(entry)).toThrow();
+  expect(reads).toEqual(["/workspace/shared.js"]);
+});
+
+it("preserves Node's import.meta on a data module and canonicalizes its guest file URLs", async () => {
+  const { loader: made } = await loaderOver(tree({
+    files: { "/workspace/app/source.mjs": "export {};" },
+    links: { "/workspace/app/link.mjs": "/workspace/app/source.mjs" },
+  }));
+  const text = `export const shape = [Object.getPrototypeOf(import.meta) === null, ...Object.keys(import.meta)];
+    export const link = import.meta.resolve('file:///workspace/app/link.mjs?v=1');
+    export const missing = import.meta.resolve('file:///workspace/app/missing.mjs');
+    export const builtin = import.meta.resolve('node:fs');`;
+  expect(await made.import("data:text/javascript," + encodeURIComponent(text))).toMatchObject({
+    shape: [true, "main", "resolve", "url"], link: "file:///workspace/app/source.mjs?v=1",
+    missing: "file:///workspace/app/missing.mjs", builtin: "node:fs",
+  });
 });

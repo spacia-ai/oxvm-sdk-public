@@ -8,6 +8,7 @@ import {
   nextActionSteps,
   INLINE_SERVICE_MILLISECONDS,
   INTERACTIVE_SLICE_MILLISECONDS,
+  NON_INTERACTIVE_ACTION_MILLISECONDS,
   interactiveWindowEnd,
   newOutputEndsSlice,
   RUN_SLICE_MILLISECONDS,
@@ -67,21 +68,21 @@ describe("the length of a Userspace action", () => {
   });
 
   it("lasts about one inline-service interval at the rate of the action before it", () => {
-    // 400,000 instructions in 0.2 ms: 2,000 per microsecond, so 0.25 ms hold 500,000.
-    expect(actionSteps({ instructions: 400_000, milliseconds: 0.2 })).toBe(500_000);
+    // 400,000 instructions in 1.6 ms: 250 per microsecond, so 2 ms hold 500,000.
+    expect(actionSteps({ instructions: 400_000, milliseconds: INLINE_SERVICE_MILLISECONDS * 0.8 })).toBe(500_000);
     expect(actionSteps({ instructions: 500_000, milliseconds: INLINE_SERVICE_MILLISECONDS })).toBe(500_000);
   });
 
   it("shrinks at once when the guest slows down, and never below the shortest action", () => {
-    expect(actionSteps({ instructions: 2_000_000, milliseconds: 2 })).toBe(250_000);
+    expect(actionSteps({ instructions: 2_000_000, milliseconds: INLINE_SERVICE_MILLISECONDS * 8 })).toBe(250_000);
     expect(actionSteps({ instructions: 100_000, milliseconds: 5 })).toBe(ACTION_STEPS_MIN);
     expect(actionSteps({ instructions: 4_000_000, milliseconds: 400 })).toBe(ACTION_STEPS_MIN);
   });
 
   it("at most doubles from one action to the next, up to the longest action", () => {
     expect(actionSteps({ instructions: 100_000, milliseconds: 0.01 })).toBe(200_000);
-    expect(actionSteps({ instructions: 3_000_000, milliseconds: 0.1 })).toBe(ACTION_STEPS_MAX);
-    expect(ACTION_STEPS_MAX).toBe(4_000_000);
+    expect(actionSteps({ instructions: 12_000_000, milliseconds: 0.1 })).toBe(ACTION_STEPS_MAX);
+    expect(ACTION_STEPS_MAX).toBe(16_000_000);
   });
 
   it("doubles when the clock saw no time pass", () => {
@@ -105,15 +106,28 @@ describe("the length of a Userspace action", () => {
 
 describe("the budget after an action", () => {
   it("is sized by an action that used up its budget", () => {
-    expect(nextActionSteps(1_000_000, { instructions: 1_000_000, milliseconds: 0.25 })).toBe(1_000_000);
+    expect(nextActionSteps(1_000_000, { instructions: 1_000_000, milliseconds: INLINE_SERVICE_MILLISECONDS })).toBe(1_000_000);
     expect(nextActionSteps(ACTION_STEPS_MAX, { instructions: ACTION_STEPS_MAX, milliseconds: 400 })).toBe(ACTION_STEPS_MIN);
   });
 
+  it("scales up to a longer target duration when non-interactive", () => {
+    expect(NON_INTERACTIVE_ACTION_MILLISECONDS).toBeGreaterThan(INLINE_SERVICE_MILLISECONDS);
+    expect(actionSteps(
+      { instructions: 1_000_000, milliseconds: 1 },
+      NON_INTERACTIVE_ACTION_MILLISECONDS,
+    )).toBe(2_000_000);
+    expect(nextActionSteps(
+      4_000_000,
+      { instructions: 4_000_000, milliseconds: 2 },
+      NON_INTERACTIVE_ACTION_MILLISECONDS,
+    )).toBe(8_000_000);
+  });
+
   it("halves after an action a system call or a fault ended, so a budget grown on fast code does not outlive it", () => {
-    expect(nextActionSteps(ACTION_STEPS_MAX, undefined)).toBe(2_000_000);
+    expect(nextActionSteps(ACTION_STEPS_MAX, undefined)).toBe(8_000_000);
     expect(nextActionSteps(150_000, undefined)).toBe(ACTION_STEPS_MIN);
     let budget = ACTION_STEPS_MAX;
-    for (let action = 0; action < 6; action += 1) budget = nextActionSteps(budget, undefined);
+    for (let action = 0; action < 8; action += 1) budget = nextActionSteps(budget, undefined);
     expect(budget).toBe(ACTION_STEPS_MIN);
   });
 });

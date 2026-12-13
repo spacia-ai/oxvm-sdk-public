@@ -264,20 +264,20 @@ export function isSnapshotCatalogType(type: string): type is SnapshotCatalogType
     || type === "snapshot-delete" || type === "snapshot-rename";
 }
 
-/** A capture the page names: a restore point it keeps, or a safety point before a change. */
-export type NamedSnapshotKind = "named" | "safety";
+/** These are the kinds the page can capture directly. Import and installation own the other kinds. */
+export type SnapshotCaptureKind = Extract<SnapshotKind, "named" | "safety" | "automatic">;
 
 /**
- * A capture request's fields: none for an automatic save, a label for a named restore point, or a
- * kind with a name for a named or safety point.
+ * An empty request saves automatically. A legacy label alone creates a named point.
+ * An explicit kind preserves the caller's retention policy for a labeled capture.
  */
 export function decodeCaptureFields(
   message: Readonly<Record<string, unknown>>,
-): { readonly label?: string; readonly kind?: NamedSnapshotKind } {
+): { readonly label?: string; readonly kind?: SnapshotCaptureKind } {
   exactKeys(message, ["id", "version", "type"], ["label", "kind"]);
   const kind = message["kind"];
   if (kind === undefined) return message["label"] === undefined ? {} : { label: validateSnapshotLabel(message["label"]) };
-  if (kind !== "named" && kind !== "safety") throw new VMError("PROTOCOL_ERROR", "snapshot kind is invalid");
+  if (kind !== "named" && kind !== "safety" && kind !== "automatic") throw new VMError("PROTOCOL_ERROR", "snapshot kind is invalid");
   return { label: validateRestorePointName(message["label"]), kind };
 }
 

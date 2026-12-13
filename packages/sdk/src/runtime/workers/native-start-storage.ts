@@ -1,11 +1,12 @@
 import { VMError } from "../errors.js";
+import type { SelectedNativeFiles } from "../protocol/native-start-files.js";
 import type { NativeColdFiles, NativeColdRequest, NativeColdSelection, NativeRootRead } from "./native-cold-files.js";
 import type { SnapshotStorageRequest } from "./snapshot-channel.js";
 import type { SnapshotStore } from "./snapshot-store.js";
 
 /** A Userspace cold start's storage requests, whichever owner serves them in this storage session. */
 export interface NativeColdStarts {
-  select(request: NativeColdSelection, signal: AbortSignal): Promise<{ readonly sourceId: string; readonly replaced?: string }>;
+  select(request: NativeColdSelection, signal: AbortSignal): Promise<SelectedNativeFiles>;
   abort(sourceId: string): Promise<void>;
   handle(request: NativeColdRequest, signal: AbortSignal): Promise<unknown>;
   rootRead(selection: NativeRootRead, base: string, signal: AbortSignal): ReturnType<NativeColdFiles["rootRead"]>;

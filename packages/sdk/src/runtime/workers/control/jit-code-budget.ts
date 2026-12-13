@@ -143,8 +143,13 @@ export class JitCodeBudget {
         return refusal;
       }
     }
-    this.#reservedBytes += incoming;
+    this.reserve(incoming);
     return null;
+  }
+
+  /** Records a pending compilation for a store that applies its own admission policy. */
+  reserve(bytes: number): void {
+    this.#reservedBytes += bytes;
   }
 
   /** Ends an admitted compile's reservation, whatever became of it. */

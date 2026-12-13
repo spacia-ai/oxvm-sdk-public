@@ -1,5 +1,5 @@
 import type { CommandInterceptorRecord } from "../command-interceptors.js";
-import type { BlockedPreviewSite, PreviewSiteAccess } from "../contracts.js";
+import type { BlockedPreviewSite, PreviewFetchOptions, PreviewFetchResponse, PreviewSiteAccess } from "../contracts.js";
 import type {ShippedSnapshotRef} from "../shipped-snapshot.js";
 import type {PreparedImageIdentity} from "./protocol/storage.js";
 import type { UserspaceWorkspaceStart } from "./protocol/workspace-start.js";
@@ -120,6 +120,9 @@ export type RuntimeVMOptions =
     })
   | (CommonOptions & {
       mode: "userspace";
+      readonly target?: "android-arm64";
+      /** Guest CPU count (1..=8) for parallel Userspace execution (ADR 0032). */
+      readonly cpus?: number;
       readonly interceptors?: readonly CommandInterceptorRecord[];
       readonly nativeExecutionPort?: MessagePort;
       /** The highest Node-API operation set the execution origin serves (ADR 0026, 2.8). */
@@ -154,6 +157,7 @@ export interface DependencyInstallHandle extends ProcessHandle {
 
 export interface PreviewHandle {
   readonly url: URL;
+  fetch(path: string, options?: PreviewFetchOptions): Promise<PreviewFetchResponse>;
   /**
    * Sets the sites the session's pages may reach besides their own origin (ADR 0030), for pages
    * loaded after it resolves: once the session origin's Service Worker applied it. Rejects with

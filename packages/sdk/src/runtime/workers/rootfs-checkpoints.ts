@@ -19,7 +19,8 @@ import { managedImageUrl } from "../managed-image.js";
 import { decodeSnapshotRef } from "../protocol/snapshots.js";
 import type { UserspaceSnapshotManifest } from "./snapshot-manifest.js";
 import type { RootfsNetworkClient } from "./rootfs-network-channel.js";
-import { activate, MAX_ROOTFS_MANIFEST_BYTES as MAX_MANIFEST, names, openVerifiedReader, read, remove, sha256, verifiedBytes, write, type Backend, type Scope } from "./rootfs-store-backend.js";
+import { activate, manifestExists, MAX_ROOTFS_MANIFEST_BYTES as MAX_MANIFEST, names, openVerifiedReader, read, remove, sha256, verifiedBytes, write, type Backend, type Scope } from "./rootfs-store-backend.js";
+import { readVerifiedOxrfCache, type VerifiedOxrfCacheHit } from "./rootfs-oxrf-cache.js";
 import { readStorageObjects } from "./storage-read-batch.js";
 
 export interface RootfsCheckpointOwner { readonly workspaceId: string; readonly snapshotId: string }
@@ -45,6 +46,7 @@ export class RootfsCheckpoints {
   #verification: { readonly reads: Map<string, Promise<void>>; readonly sources: Map<string,Promise<UserspaceRootfsManifest>>; readonly lock: RootfsReadLock; readonly signal?: AbortSignal } | undefined;
   #repairTurn: Promise<void> = Promise.resolve();
   readonly #retaining = new Map<string, Set<{ retired: boolean }>>();
+  readonly #persistedManifests = new Set<string>();
   readonly packs: RootfsPackCache;
   readonly #preparation: RootfsImagePreparation;
   #localOnly = false;
@@ -129,12 +131,31 @@ export class RootfsCheckpoints {
     return sourceRecord(source);
   }
 
-  async activate(source: RootfsCheckpointSource, signal?: AbortSignal, guard?: RootfsReadLock): Promise<void> {
+  async isImagePinned(
+    owner: RootfsCheckpointOwner,
+    expected: { readonly digest: string; readonly manifestBytes: number; readonly url: URL },
+  ): Promise<boolean> {
+    try {
+      const encoded = await read(this.#backend, "pins", await pinName(owner));
+      if (encoded === undefined) return false;
+      const pin = decodePin(encoded);
+      return pin.owner.workspaceId === owner.workspaceId
+        && pin.owner.snapshotId === owner.snapshotId
+        && pin.sha256 === expected.digest
+        && pin.bytes === expected.manifestBytes
+        && pin.manifestUrl === expected.url.href;
+    } catch {
+      return false;
+    }
+  }
+
+  async activate(source: RootfsCheckpointSource, signal?: AbortSignal, guard?: RootfsReadLock, alreadyStored = false, deferManifestPack = false): Promise<void> {
     const release = await this.retainRead(source, signal, guard);
     try {
-      await this.#serialize(() => {
+      await this.#serialize(async () => {
         signal?.throwIfAborted();
-        return activate(this.#backend, source.url, source.digest, source.manifest.rootTreeSha256, source.bytes);
+        await activate(this.#backend, source.url, source.digest, source.manifest.rootTreeSha256, source.bytes, alreadyStored, deferManifestPack);
+        this.#persistedManifests.add(`${source.digest}:${String(source.bytes.length)}`);
       });
     } finally { release(); }
   }
@@ -180,12 +201,15 @@ export class RootfsCheckpoints {
   }
 
   async #persistManifest(source:RootfsCheckpointSource):Promise<void> {
-    const key=`manifest:${source.digest}:${String(source.bytes.length)}`,memo=this.#verification?.reads;
+    const manifestKey = `${source.digest}:${String(source.bytes.length)}`;
+    const key=`manifest:${manifestKey}`,memo=this.#verification?.reads;
     const previous=memo?.get(key);if(previous!==undefined){await previous;return;}
     // Metadata writes are serialized by the caller, and the transaction's read lock prevents GC.
     const saving=(async()=>{
+      if (this.#persistedManifests.has(manifestKey) && await manifestExists(this.#backend, source.digest)) return;
       if(await verifiedBytes(this.#backend,"manifests",`${source.digest}.json`,source.bytes.length,source.digest)===undefined)
         await write(this.#backend,"manifests",`${source.digest}.json`,source.bytes);
+      this.#persistedManifests.add(manifestKey);
     })();
     memo?.set(key,saving);void saving.catch(()=>memo?.delete(key));await saving;
   }
@@ -203,6 +227,28 @@ export class RootfsCheckpoints {
   /** Cold files retain signed image authority without promising a complete offline checkpoint. */
   static inspectCachedImage(backend:Backend,owner:RootfsCheckpointOwner,trusted:TrustedRootfsKey,installedDigest?:string):Promise<RootfsCheckpointSource|undefined> {
     return inspectSignedSource(backend,owner,trusted,installedDigest);
+  }
+
+  /** Fast warm-boot pin lookup using the verified OPFS OXRF cache; falls back to undefined on any mismatch. */
+  static async inspectCachedImageFast(
+    backend: Backend,
+    owner: RootfsCheckpointOwner,
+    trusted: TrustedRootfsKey,
+  ): Promise<VerifiedOxrfCacheHit | undefined> {
+    try {
+      const encoded = await read(backend, "pins", await pinName(owner));
+      if (encoded === undefined) return undefined;
+      const pin = decodePin(encoded);
+      if (pin.owner.workspaceId !== owner.workspaceId || pin.owner.snapshotId !== owner.snapshotId) return undefined;
+      const url = managedImageUrl(pin.manifestUrl);
+      const [hit, hasManifest] = await Promise.all([
+        readVerifiedOxrfCache(backend, url, pin.sha256, trusted, pin.bytes),
+        manifestExists(backend, pin.sha256),
+      ]);
+      return hasManifest ? hit : undefined;
+    } catch {
+      return undefined;
+    }
   }
 
   async release(owner: RootfsCheckpointOwner): Promise<void> {
@@ -297,7 +343,17 @@ export class RootfsCheckpoints {
     }
     for (const name of await names(this.#backend, "manifests")) {
       if (revision !== this.#revision) return;
-      if (!manifests.has(name)) await remove(this.#backend, "manifests", name);
+      if (!manifests.has(name)) {
+        await remove(this.#backend, "manifests", name);
+        this.#persistedManifests.clear();
+      }
+    }
+    for (const name of await names(this.#backend, "oxrf-cache-v1")) {
+      if (revision !== this.#revision) return;
+      const digest = name.endsWith(".oxrf") ? name.slice(0, -5)
+        : name.endsWith(".json") ? name.slice(0, -5)
+        : name.endsWith(".packs") ? name.slice(0, -6) : "";
+      if (digest === "" || !manifests.has(`${digest}.json`)) await remove(this.#backend, "oxrf-cache-v1", name);
     }
     for (const name of await names(this.#backend,"pack-layouts")) {if(revision!==this.#revision)return;if(!layouts.has(name))await remove(this.#backend,"pack-layouts",name);}
     for (const name of await names(this.#backend,"packs")) {if(revision!==this.#revision)return;if(!packs.has(name))await remove(this.#backend,"packs",name);}
@@ -331,7 +387,10 @@ export class RootfsCheckpoints {
     const { closure = "verify", progress, signal, background = false, imageProgress } = options;
     return this.#owned(owner,signal,async assertActive=>{
     const name = await pinName(owner);
-    const digest = await sha256(source.bytes);
+    const manifestKey = `${source.digest}:${String(source.bytes.length)}`;
+    const digest = closure === "image" && this.#persistedManifests.has(manifestKey)
+      ? source.digest
+      : await sha256(source.bytes);
     if(digest!==source.digest)invalid("rootfs source manifest identity changed");
     // A caller cannot repurpose a retained checkpoint owner for another immutable image.
     const previous = await read(this.#backend, "pins", name);
@@ -571,8 +630,8 @@ function blobIdentity(blob: { readonly sha256: string; readonly bytes: number })
 function completePin(pin:Pin):boolean {return pin.version===3 || pin.version===2&&pin.closure==="complete";}
 function active(signal?:AbortSignal):void {if(signal?.aborted===true)throw new VMError("ABORTED","Installed image inspection cancelled");}
 
-async function sourceRecord(source:RootfsCheckpointSource):Promise<{readonly rootfs:UserspaceSnapshotManifest["rootfs"];readonly manifest:Uint8Array<ArrayBuffer>}> {
- return {rootfs:{origin:"managed",image:{id:source.manifest.id,version:source.manifest.version},rootTreeSha256:source.manifest.rootTreeSha256,manifest:{sha256:await sha256(source.bytes),bytes:source.bytes.length}},manifest:source.bytes};
+function sourceRecord(source:RootfsCheckpointSource):Promise<{readonly rootfs:UserspaceSnapshotManifest["rootfs"];readonly manifest:Uint8Array<ArrayBuffer>}> {
+ return Promise.resolve({rootfs:{origin:"managed",image:{id:source.manifest.id,version:source.manifest.version},rootTreeSha256:source.manifest.rootTreeSha256,manifest:{sha256:source.digest,bytes:source.bytes.length}},manifest:source.bytes});
 }
 
 async function inspectSignedSource(backend:Backend,owner:RootfsCheckpointOwner,trusted:TrustedRootfsKey,installedDigest?:string):Promise<RootfsCheckpointSource|undefined> {

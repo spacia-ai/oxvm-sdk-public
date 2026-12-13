@@ -1,5 +1,5 @@
 import { VMError } from "../../errors.js";
-import { SNAPSHOT_CHUNK_BYTES, USERSPACE_SNAPSHOT_SCHEMA, type SnapshotManifest } from "../snapshot-manifest.js";
+import { SNAPSHOT_CHUNK_BYTES, isUserspaceManifest, type SnapshotManifest } from "../snapshot-manifest.js";
 import { gzip } from "./gzip.js";
 import { readBackup } from "./reader.js";
 import { backupObjectsOf } from "./manifest.js";
@@ -93,7 +93,7 @@ export async function publishShippedTo(
   if (snapshot === undefined) throw new VMError("INVALID_ARGUMENT", "the backup holds no restore point", { reason: "backup-damaged" });
 
   let transport: ShippedTransport | undefined;
-  if (snapshot.schema === USERSPACE_SNAPSHOT_SCHEMA && held !== undefined && options.imageFiles !== undefined) {
+  if (isUserspaceManifest(snapshot) && held !== undefined && options.imageFiles !== undefined) {
     const stream = new Uint8Array(snapshot.payloads.bytes);
     for (const chunk of snapshot.payloads.chunks) {
       const content = payloads.get(chunk.sha256);
@@ -126,7 +126,7 @@ export async function publishShippedTo(
 /** The payload chunks no other part of a Userspace start names, when image files may be left out. */
 function payloadOnlyObjects(snapshot: SnapshotManifest, imageFiles: ReadonlyMap<string, number> | undefined): Set<string> | undefined {
   // An empty payload stream (no header at all) has nothing to leave out.
-  if (snapshot.schema !== USERSPACE_SNAPSHOT_SCHEMA || imageFiles === undefined || imageFiles.size === 0 || snapshot.payloads.bytes === 0 || snapshot.payloads.bytes > MAX_TRANSPORTED_PAYLOAD_BYTES) return undefined;
+  if (!isUserspaceManifest(snapshot) || imageFiles === undefined || imageFiles.size === 0 || snapshot.payloads.bytes === 0 || snapshot.payloads.bytes > MAX_TRANSPORTED_PAYLOAD_BYTES) return undefined;
   const others = new Set(backupObjectsOf({ ...snapshot, payloads: { bytes: 0, chunks: [] } }).map(object => object.sha256));
   return new Set(snapshot.payloads.chunks.map(chunk => chunk.sha256).filter(sha256 => !others.has(sha256)));
 }

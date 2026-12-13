@@ -1,14 +1,26 @@
 import { parse } from "@babel/parser";
 import * as t from "@babel/types";
 import { traverseModule, printModule } from "./module-syntax.ts";
-import { applyNextMemoryException } from "./next-memory.ts";
+import { applyNextMemoryException, mayApplyNextMemoryException } from "./next-memory.ts";
 import type { LocalModuleFiles } from "./module-files.ts";
 import { lowerAsyncSuper } from "./async-super.js";
+
+const DEFAULT_IMPORT_NAME = "__oxidevm_importLocal";
 
 /** CommonJS import() must never invoke the browser's native module loader. */
 /** `lowerEvaluated` receives the literal source of each direct `eval` call and returns its replacement, or undefined to
  * keep it: the source such a call runs never crosses the loader on its own. */
-export function lowerScriptImports(source: string, filename: string, files?: LocalModuleFiles, lowerEvaluated?: (code: string) => string | undefined) {
+export function lowerScriptImports(source: string, filename: string, files?: LocalModuleFiles, lowerEvaluated?: (code: string) => string | undefined, forceParse = false) {
+  // JS keywords (`import`, `super`, `async`) cannot use unicode escapes in valid syntax; skip
+  // Babel parsing and AST traversal whenever none of the rewrite triggers can occur.
+  const canBypass = !forceParse
+    && !mayApplyNextMemoryException(filename)
+    && !source.includes(DEFAULT_IMPORT_NAME)
+    && !/\b(?:import|super|async)\b/u.test(source)
+    && (lowerEvaluated === undefined || !/\beval\b/u.test(source));
+  if (canBypass) {
+    return { importName: DEFAULT_IMPORT_NAME, memoryException: false, requiresAsyncLowering: false, bypassed: true, code: source, map: undefined };
+  }
   const tree = parse(source, { sourceType: "script", sourceFilename: filename, allowReturnOutsideFunction: true });
   const memoryException = applyNextMemoryException(tree, source, filename, files);
   const asyncSuper = lowerAsyncSuper(tree);
@@ -37,11 +49,11 @@ export function lowerScriptImports(source: string, filename: string, files?: Loc
       edits.rewritten = true;
     },
   });
-  if (edits.rewritten || memoryException || asyncSuper) return { importName, memoryException, requiresAsyncLowering, ...printModule(tree, source, filename) };
+  if (edits.rewritten || memoryException || asyncSuper) return { importName, memoryException, requiresAsyncLowering, bypassed: false, ...printModule(tree, source, filename) };
   // Only evaluated literals changed: they are replaced in place, each on its own line, so every other byte and every
   // line number of the script stays. Reprinting it would send it through the compiler, which renames bindings the
   // evaluated source reaches by name (webpack's `exports` parameter).
   let code = source;
   for (const edit of evaluated.sort((left, right) => right.start - left.start)) code = code.slice(0, edit.start) + edit.text + code.slice(edit.end);
-  return { importName, memoryException, requiresAsyncLowering, code, map: undefined };
+  return { importName, memoryException, requiresAsyncLowering, bypassed: false, code, map: undefined };
 }

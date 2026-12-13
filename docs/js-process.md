@@ -106,7 +106,7 @@ Call `serveProcess(handler)` once in a dedicated module worker. Its
 
 | Owner | Methods |
 | --- | --- |
-| `files`, `filesSync` | `open`, `read`, `write`, `seek`, `close`, `dup`, `pipe`, `stat`, `lstat`, `fstat`, `readdir`, `realpath`, `mkdir`, `rename`, `unlink`, `fsync`, `chmod`, `fchmod`, `truncate`, `ftruncate`, `utimes`, `link`, `symlink`, `readlink`, `readFile`, `writeFile`, `writeAll` |
+| `files`, `filesSync` | `open`, `read`, `write`, `pread`, `pwrite`, `seek`, `close`, `dup`, `pipe`, `stat`, `lstat`, `fstat`, `readdir`, `realpath`, `mkdir`, `rename`, `unlink`, `fsync`, `fdatasync`, `batch`, `chmod`, `fchmod`, `truncate`, `ftruncate`, `utimes`, `link`, `symlink`, `readlink`, `readFile`, `writeFile`, `writeAll` |
 | `sockets` | `socket`, `connect`, `bind`, `listen`, `accept`, `address`, `read`, `write`, `shutdown`, `close` |
 | `process` | `info`, `cwd`, `chdir`, `spawn`, `wait`, `signal` |
 | Inherited descriptors | `stdin`, `stdout`, `stderr` |

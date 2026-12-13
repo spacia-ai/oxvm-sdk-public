@@ -1,18 +1,39 @@
 import { PROTOCOL_VERSION } from "./common.ts";
 import { USERSPACE_API_VERSION } from "../userspace-abi.js";
 import { expect, it } from "vitest";
-import { decodeNativeGraphVersion, NATIVE_LOGICAL_CHECKPOINT_VERSION, supportsNativeCheckpointVersion } from "./native-capture.js";
+import { decodeNativeGraphHeader, decodeNativeGraphVersion, NATIVE_LOGICAL_CHECKPOINT_VERSION, supportsNativeCheckpointVersion } from "./native-capture.js";
 
 function graph(version: number): Uint8Array {
-  const bytes = new Uint8Array(85);
+  const bytes = new Uint8Array(version >= 1858 ? 119 : 85);
   const view = new DataView(bytes.buffer);
   const tag = (offset: number, value: string) => bytes.set(new TextEncoder().encode(value), offset);
   tag(0, "OXUG"); view.setUint32(4, 1, true); view.setUint32(8, 2, true);
   view.setUint32(16, 49, true); tag(20, "OXWA"); view.setUint32(24, 1, true);
-  view.setUint32(69, 1, true); view.setUint32(73, 8, true); tag(77, "OXUC");
+  view.setUint32(69, 1, true); view.setUint32(73, bytes.length - 77, true); tag(77, "OXUC");
   view.setUint16(81, version, true);
   return bytes;
 }
+
+it("reads the guest target from the native graph and bounds it to the metadata frame", () => {
+  expect(decodeNativeGraphHeader(graph(1857))).toEqual({ version: 1857, target: "x86-64" });
+  const arm = graph(1858);
+  expect(decodeNativeGraphHeader(arm)).toEqual({ version: 1858, target: "x86-64" });
+  arm[118] = 1;
+  expect(decodeNativeGraphHeader(arm)).toEqual({ version: 1858, target: "android-arm64" });
+  const namedMappings = graph(1859);
+  namedMappings[118] = 1;
+  expect(decodeNativeGraphHeader(namedMappings)).toEqual({ version: 1859, target: "android-arm64" });
+  for (const version of [1858, 1859]) {
+    const managedCommands = graph(version);
+    managedCommands[118] = 2;
+    expect(decodeNativeGraphHeader(managedCommands)).toEqual({ version, target: "android-arm64" });
+  }
+  arm[118] = 3;
+  expect(() => decodeNativeGraphHeader(arm)).toThrow(/header is invalid/u);
+  arm[118] = 1;
+  new DataView(arm.buffer).setUint32(73, 41, true);
+  expect(() => decodeNativeGraphHeader(arm)).toThrow(/header is invalid/u);
+});
 
 it("admits native209 number demo state and retains affinity checkpoints", () => {
   expect(decodeNativeGraphVersion(graph(209))).toBe(209);
@@ -20,7 +41,7 @@ it("admits native209 number demo state and retains affinity checkpoints", () => 
 });
 
 it("admits current graph records and retains earlier native continuations", () => {
-  expect(NATIVE_LOGICAL_CHECKPOINT_VERSION).toBe(1857);
+  expect(NATIVE_LOGICAL_CHECKPOINT_VERSION).toBe(1859);
   for (let version = 219; version <= NATIVE_LOGICAL_CHECKPOINT_VERSION; version += 1) {
     expect(decodeNativeGraphVersion(graph(version))).toBe(version);
     expect(supportsNativeCheckpointVersion(version)).toBe(true);
@@ -716,28 +737,28 @@ it("admits tagged fixed-buffer native64 headers and rejects unknown future heade
 
 
 it("preserves native94 combined resource records with the current worker", () => {
-  expect(PROTOCOL_VERSION).toBe(187);
+  expect(PROTOCOL_VERSION).toBe(194);
   expect(decodeNativeGraphVersion(graph(94))).toBe(94);
   expect(() => decodeNativeGraphVersion(graph(NATIVE_LOGICAL_CHECKPOINT_VERSION + 1))).toThrow(/header is invalid/u);
 });
 
 it("admits retained TCP urgent marks in native95 and rejects newer socket graphs", () => {
-  expect(PROTOCOL_VERSION).toBe(187);
+  expect(PROTOCOL_VERSION).toBe(194);
   expect(decodeNativeGraphVersion(graph(95))).toBe(95);
   expect(decodeNativeGraphVersion(graph(94))).toBe(94);
   expect(() => decodeNativeGraphVersion(graph(NATIVE_LOGICAL_CHECKPOINT_VERSION + 1))).toThrow(/header is invalid/u);
 });
 
 it("admits captured urgent notifications in native96 and rejects newer graphs", () => {
-  expect(USERSPACE_API_VERSION).toBe(155);
-  expect(PROTOCOL_VERSION).toBe(187);
+  expect(USERSPACE_API_VERSION).toBe(163);
+  expect(PROTOCOL_VERSION).toBe(194);
   expect(decodeNativeGraphVersion(graph(96))).toBe(96);
   expect(() => decodeNativeGraphVersion(graph(NATIVE_LOGICAL_CHECKPOINT_VERSION + 1))).toThrow(/header is invalid/u);
 });
 
 it("pairs retained urgent-pointer announcements with native97 and rejects future peers", () => {
-  expect(USERSPACE_API_VERSION).toBe(155);
-  expect(PROTOCOL_VERSION).toBe(187);
+  expect(USERSPACE_API_VERSION).toBe(163);
+  expect(PROTOCOL_VERSION).toBe(194);
   expect(decodeNativeGraphVersion(graph(97))).toBe(97);
   expect(decodeNativeGraphVersion(graph(96))).toBe(96);
   expect(() => decodeNativeGraphVersion(graph(NATIVE_LOGICAL_CHECKPOINT_VERSION + 1))).toThrow(/header is invalid/u);

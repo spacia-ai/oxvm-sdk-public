@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { UserspaceVM, BackupDestination, BlockedPreviewSite, SystemSnapshots, SystemStart, ListeningPort, PreviewSiteAccess, VM } from "../contracts.js";
 import { PROCESS_STREAM_CREDIT } from "./protocol/process-io.js";
 import { frameRequest } from "./protocol/requests.js";
+import { FRAME_PROTOCOL_VERSION } from "./protocol/version.js";
 import { closeChannels, connect, fakeProcess, fakeVM, readAll, rejection, snapshot } from "./frame-vm.test-support.js";
 import { blockedSiteReport, stubPageWindow } from "../preview-blocked-sites.test-support.js";
 
@@ -240,6 +241,7 @@ describe("hosted previews", () => {
       exposed.push({ port, siteAccess: options?.siteAccess });
       return Promise.resolve({
         port, url: new URL(`https://${String(port).padStart(32, "0")}.preview.test/`), isolation: "per-session",
+        fetch: path => Promise.resolve({ status: 200, statusText: "OK", headers: [["x-path", path]], body: new TextEncoder().encode(`port:${String(port)}`) }),
         setSiteAccess: access => { changes.push({ port, access }); return Promise.resolve(); },
         watchBlockedSites: () => Promise.reject(new VMError("PROTOCOL_ERROR", "reports reach the page, never the frame")),
         close: () => { closed.push(port); return Promise.resolve(); },
@@ -259,14 +261,14 @@ describe("hosted previews", () => {
     const second = await client.exposePort(4000, { siteAccess: { kind: "sites", sites: ["API.example.com"] } });
     expect(previews.exposed).toEqual([{ port: 3000, siteAccess: undefined }, { port: 4000, siteAccess: { kind: "sites", sites: ["api.example.com"] } }]);
     expect(sentOf(sent, "exposePort")).toEqual([
-      { v: 19, id: expect.any(Number) as unknown, type: "exposePort", port: 3000 },
-      { v: 19, id: expect.any(Number) as unknown, type: "exposePort", port: 4000, siteAccess: { kind: "sites", sites: ["api.example.com"] } },
+      { v: FRAME_PROTOCOL_VERSION, id: expect.any(Number) as unknown, type: "exposePort", port: 3000 },
+      { v: FRAME_PROTOCOL_VERSION, id: expect.any(Number) as unknown, type: "exposePort", port: 4000, siteAccess: { kind: "sites", sites: ["api.example.com"] } },
     ]);
     await second.setSiteAccess({ kind: "any" });
     await first.setSiteAccess({ kind: "sites", sites: ["b.example.com", "A.example.com"] }, { signal: new AbortController().signal });
     expect(sentOf(sent, "preview.sites")).toEqual([
-      { v: 19, id: expect.any(Number) as unknown, type: "preview.sites", preview: 2, access: { kind: "any" } },
-      { v: 19, id: expect.any(Number) as unknown, type: "preview.sites", preview: 1, access: { kind: "sites", sites: ["a.example.com", "b.example.com"] } },
+      { v: FRAME_PROTOCOL_VERSION, id: expect.any(Number) as unknown, type: "preview.sites", preview: 2, access: { kind: "any" } },
+      { v: FRAME_PROTOCOL_VERSION, id: expect.any(Number) as unknown, type: "preview.sites", preview: 1, access: { kind: "sites", sites: ["a.example.com", "b.example.com"] } },
     ]);
     expect(previews.changes).toEqual([{ port: 4000, access: { kind: "any" } }, { port: 3000, access: { kind: "sites", sites: ["a.example.com", "b.example.com"] } }]);
     // A closed handle refuses changes in the page; closing twice sends one preview.close.

@@ -7,8 +7,12 @@ interface Posted { readonly message: unknown; readonly targetOrigin: string }
 
 /** The iframe as `openExecutionFrame` uses it. `deliver` decides what the framed document does with the bootstrap. */
 function fakeFrame(deliver: (posted: Posted) => void) {
+  const attributes = new Map<string, string>();
   return {
-    hidden: false, allow: "", src: "", sandbox: { add: vi.fn<(...tokens: string[]) => void>() },
+    hidden: false, allow: "", src: "", tabIndex: 0, style: { cssText: "" },
+    attributes,
+    setAttribute: vi.fn<(name: string, value: string) => void>((name, value) => { attributes.set(name, value); }),
+    sandbox: { add: vi.fn<(...tokens: string[]) => void>() },
     onload: null as (() => void) | null, onerror: null as (() => void) | null,
     contentWindow: { postMessage: (message: unknown, targetOrigin: string) => { deliver({ message, targetOrigin }); } },
     remove: vi.fn<() => void>(),
@@ -39,6 +43,12 @@ it("opens once the framed document answers its bootstrap", async () => {
   const connection = await opening;
 
   expect(connection.receipt).toBe("ready");
+  expect(frame.hidden).toBe(false);
+  expect(frame.tabIndex).toBe(-1);
+  expect(frame.attributes.get("aria-hidden")).toBe("true");
+  expect(frame.style.cssText).toContain("width:2px;height:2px");
+  expect(frame.style.cssText).toContain("pointer-events:none");
+  expect(frame.style.cssText).not.toContain("opacity:0;");
   connection.dispose();
   expect(frame.remove).toHaveBeenCalledOnce();
 });

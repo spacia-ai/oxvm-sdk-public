@@ -1,9 +1,10 @@
-import type { LinuxDirectoryEntry, LinuxFileStat, LinuxPath, LinuxTimestamp, SeekOrigin } from "../../js-process-types.js";
+import type { LinuxDirectoryEntry, LinuxFileBatchOp, LinuxFileStat, LinuxPath, LinuxTimestamp, SeekOrigin } from "../../js-process-types.js";
 import { VMError } from "../errors.js";
-import { descriptor, type LinuxOperation, type LinuxResult, noValue, operation, protocol, Reader, value, Writer } from "./codec.js";
+import { descriptor, JS_MAX_IO_BYTES, type LinuxOperation, type LinuxResult, noValue, operation, protocol, Reader, value, Writer } from "./codec.js";
+import { fileBatchOperation } from "./file-batch.js";
 import { integer } from "../decode.js";
 
-const BigInt = globalThis.BigInt, DataView = globalThis.DataView;
+const BigInt = globalThis.BigInt, DataView = globalThis.DataView, utf8Decoder = new TextDecoder();
 export const files = {
   pollPipes: (entries: readonly { readonly fd: number; readonly events: 1 | 4 }[]) => {
     if (entries.length === 0 || entries.length > 16 || new Set(entries.map(entry => entry.fd)).size !== entries.length) protocol("Invalid ordered pipe descriptor count");
@@ -47,6 +48,21 @@ export const files = {
   read: (fd: number, count: number) => operation(0, new Writer().u64(fd).u64(count), result => { if (result.value !== BigInt(result.bytes.byteLength) || result.bytes.byteLength > count) protocol("Invalid Linux read result"); return result.bytes; }),
   /** `noSignal` sends with MSG_NOSIGNAL (sendto, 44) so that a closed socket peer is an EPIPE error, not SIGPIPE for the whole worker. */
   write: (fd: number, bytes: Uint8Array, noSignal = false) => operation(noSignal ? 44 : 1, noSignal ? new Writer().u64(fd).blob(bytes).u64(MSG_NOSIGNAL) : new Writer().u64(fd).blob(bytes), result => { const count = value(result); if (count > bytes.byteLength) protocol("Invalid Linux write result"); return count; }),
+  /** OXJR 17: positional pread without mutating the descriptor's seek cursor. */
+  pread: (fd: number, count: number, offset: bigint) => {
+    const bounded = integer(count, "Linux pread count", 0, JS_MAX_IO_BYTES);
+    return operation(17, new Writer().u64(fd).u64(bounded).u64(fileLength(offset)), result => {
+      if (result.value !== BigInt(result.bytes.byteLength) || result.bytes.byteLength > bounded) protocol("Invalid Linux pread result");
+      return result.bytes.slice();
+    });
+  },
+  /** OXJR 18: positional pwrite without mutating the descriptor's seek cursor. */
+  pwrite: (fd: number, bytes: Uint8Array, offset: bigint) =>
+    operation(18, new Writer().u64(fd).blob(bytes).u64(fileLength(offset)), result => {
+      const count = value(result);
+      if (count > bytes.byteLength) protocol("Invalid Linux pwrite result");
+      return count;
+    }),
   seek: (fd: number, offset: bigint, origin: SeekOrigin = "start") => {
     if (offset < -0x8000_0000_0000_0000n || offset > 0x7fff_ffff_ffff_ffffn) protocol("Linux seek offset is out of range");
     return operation(8, new Writer().u64(fd).u64(BigInt.asUintN(64, offset)).u8(origin === "start" ? 0 : origin === "current" ? 1 : 2), result => { if (result.bytes.byteLength !== 0) protocol("Invalid Linux seek result"); return BigInt.asIntN(64, result.value); });
@@ -56,7 +72,7 @@ export const files = {
   pipe: () => operation(22, new Writer(), result => { if (result.value !== 0n || result.bytes.byteLength !== 8) protocol("Invalid Linux pipe result"); const r = new Reader(result.bytes); return [descriptor(r.u32()), descriptor(r.u32())] as const; }),
   stat: (path: LinuxPath, follow = true) => operation(follow ? 4 : 6, new Writer().path(path), decodeStat),
   fstat: (fd: number) => operation(5, new Writer().u64(fd), decodeStat),
-  realpath: (path: LinuxPath) => operation(65536, new Writer().path(path), result => new TextDecoder().decode(result.bytes)),
+  realpath: (path: LinuxPath) => operation(65536, new Writer().path(path), result => utf8Decoder.decode(result.bytes)),
   pathInfo: (path: LinuxPath) => operation(65545, new Writer().path(path), result => {
     if (result.value !== 0n) protocol("Invalid canonical metadata result");
     const reader = new Reader(result.bytes);
@@ -69,6 +85,8 @@ export const files = {
   rename: (from: LinuxPath, to: LinuxPath) => operation(82, new Writer().path(from).path(to), noValue),
   unlink: (path: LinuxPath, directory = false) => operation(directory ? 84 : 87, new Writer().path(path), noValue),
   fsync: (fd: number) => operation(74, new Writer().u64(fd), noValue),
+  fdatasync: (fd: number) => operation(75, new Writer().u64(fd), noValue),
+  batch: (ops: readonly LinuxFileBatchOp[]) => fileBatchOperation(ops),
   chmod: (path: LinuxPath, mode: number) => operation(90, new Writer().path(path).u64(permissionBits(mode)), noValue),
   fchmod: (fd: number, mode: number) => operation(91, new Writer().u64(fd).u64(permissionBits(mode)), noValue),
   truncate: (path: LinuxPath, length: bigint | number) => operation(76, new Writer().path(path).u64(fileLength(length)), noValue),
@@ -100,7 +118,7 @@ function fileLength(length: bigint | number): bigint {
 }
 function decodeLinkTarget(result: LinuxResult): string {
   if (result.bytes.byteLength === 0 || result.bytes.byteLength > 4095 || result.value !== BigInt(result.bytes.byteLength)) protocol("Invalid Linux readlink result");
-  return new TextDecoder().decode(result.bytes);
+  return utf8Decoder.decode(result.bytes);
 }
 export function decodeStat(result: LinuxResult): LinuxFileStat & { readonly rdev: bigint; readonly blockSize: bigint; readonly blocks: bigint } {
   if (result.value !== 0n || result.bytes.byteLength !== 144) protocol("Invalid Linux stat result");
@@ -128,5 +146,5 @@ export function decodeDirents(result: LinuxResult, maxBytes: number): readonly D
 }
 const GETDENTS_BYTES = 64 * 1024;
 function decodeEntries(result: LinuxResult): readonly LinuxDirectoryEntry[] {
-  return decodeDirents(result, GETDENTS_BYTES).map(record => ({ nameBytes: record.nameBytes, name: new TextDecoder().decode(record.nameBytes), type: record.type }));
+  return decodeDirents(result, GETDENTS_BYTES).map(record => ({ nameBytes: record.nameBytes, name: utf8Decoder.decode(record.nameBytes), type: record.type }));
 }

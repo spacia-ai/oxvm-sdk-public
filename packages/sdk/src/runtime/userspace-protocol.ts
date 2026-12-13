@@ -1,10 +1,14 @@
 import { decodeCommandInterceptors } from "../command-interceptors.js";
+import type { LicenseStatus } from "../contracts.js";
+import type { AdmissionInput } from "../license-admission.js";
+import { isUserspaceCpuProfile, type UserspaceCpuProfile } from "../values.js";
 import { decodeUserspaceJitProfile, type UserspaceJitProfile } from "./protocol/userspace-jit-profile.js";
 import { decodeMessagePort } from "./protocol/request-base.js";
 import { decodeFileMount, decodeFileRequestBytes, decodeFileResponseBytes, decodeChangeCursor, type FileMount } from "./protocol/userspace-files.js";
 import { exactKeys, integer, record, string } from "./decode.js";
 import { decodeMissingKeys, decodeModuleDescriptor, decodeModulePins, decodeSuppliedFiles, type CopyKey, type ModulePin } from "./protocol/userspace-module-files.js";
 import { decodeUserspaceJitTier, type UserspaceJitTier } from "./jit-tier-option.js";
+import { decodeArm64CompilationProfile, type Arm64CompilationProfile } from "./protocol/userspace-arm64-compilation.js";
 import { VMError } from "./errors.js";
 import { decodeAgentSpawnResult, decodeStringArray, type AgentSpawnResult } from "./protocol/agent.js";
 import {
@@ -53,7 +57,26 @@ export interface UserspaceTerminalSize {
   readonly rows: number;
 }
 
+export const MAX_ARM64_DISPATCHES_PER_ACTION = 16_384;
+
+export interface Arm64ResidentDispatchProfile {
+  readonly workerCalls: number;
+  readonly memberDispatches: number;
+}
+
+/** Retirement in the Android ARM64 EL0 engine, across the VM. */
+export interface AndroidArm64ExecutionProfile {
+  readonly interpreter: bigint;
+  readonly tier1: bigint;
+  readonly tier2: bigint;
+  readonly linkedBatches: number;
+  readonly linkedMembers: number;
+  readonly residentDispatch?: Arm64ResidentDispatchProfile;
+  readonly compilation?: Arm64CompilationProfile;
+}
+
 export interface UserspaceExecutionProfile {
+  readonly androidArm64?: AndroidArm64ExecutionProfile;
   /** Live diagnostic reads include VM-scoped native maps. Archived exit profiles can omit them. */
   readonly jit?: UserspaceJitProfile;
   readonly pid: number;
@@ -194,8 +217,8 @@ export interface UserspaceOperations {
   readonly files: Operation<{ readonly request: Uint8Array; readonly mount?: FileMount }, Uint8Array>;
   readonly "file-changes": Operation<{ readonly cursor: bigint }, Uint8Array>;
   readonly initialize: Operation<
-    { readonly wasmUrl: string; readonly wasmModule?: WebAssembly.Module; readonly memoryMiB: number; readonly storagePort?: MessagePort; readonly networkPort?: MessagePort; readonly nativeExecutionPort?: MessagePort; readonly nativeOperationSet?: number; readonly maxProcesses?: number; readonly syscallTraceCapacity?: number; readonly executionTiming?: ExecutionTimingMode; readonly jitInstall?: SystemJitInstallMode; readonly jitTier?: UserspaceJitTier } & Pick<Extract<RuntimeVMOptions, { mode: "userspace" }>, "initialUser" | "rootPersistence" | "interceptors">,
-    undefined
+    { readonly wasmUrl: string; readonly wasmModule?: WebAssembly.Module; readonly licenseAdmission?: AdmissionInput; readonly memoryMiB: number; readonly storagePort?: MessagePort; readonly networkPort?: MessagePort; readonly nativeExecutionPort?: MessagePort; readonly nativeOperationSet?: number; readonly maxProcesses?: number; readonly syscallTraceCapacity?: number; readonly executionTiming?: ExecutionTimingMode; readonly jitInstall?: SystemJitInstallMode; readonly jitTier?: UserspaceJitTier; readonly cpus?: number } & Pick<Extract<RuntimeVMOptions, { mode: "userspace" }>, "initialUser" | "rootPersistence" | "interceptors" | "target">,
+    LicenseStatus | undefined
   >;
   readonly spawn: Operation<
     {
@@ -213,7 +236,7 @@ export interface UserspaceOperations {
     {
       readonly rootTreeSha256: string;
       readonly workspaceBaseSha256: string;
-      readonly cpuProfile: "x86-64-v2" | "x86-64-v3";
+      readonly cpuProfile: UserspaceCpuProfile;
       readonly executable: string;
       readonly arguments: readonly string[];
       readonly environment: readonly string[];
@@ -254,7 +277,7 @@ export const userspaceResponseDecoders: OperationDecoders<UserspaceOperations> =
   "module-commands": decodeModuleCommandsResult,
   files: decodeFileResponseBytes,
   "file-changes": decodeFileResponseBytes,
-  initialize: decodeUndefined,
+  initialize: decodeInitializeLicenseResponse,
   spawn: decodeNativeSpawnResult,
   "spawn-managed": decodeNativeSpawnResult,
   "attach-process": decodeNativeSpawnResult,
@@ -305,7 +328,7 @@ export type UserspaceRequest =
       readonly type: "spawn-managed";
       readonly rootTreeSha256: string;
       readonly workspaceBaseSha256: string;
-      readonly cpuProfile: "x86-64-v2" | "x86-64-v3";
+      readonly cpuProfile: UserspaceCpuProfile;
       readonly executable: string;
       readonly arguments: readonly string[];
       readonly environment: readonly string[];
@@ -394,7 +417,9 @@ export function decodeUserspaceRequest(value: unknown): UserspaceRequest | Users
       exactKeys(request, ["id", "version", "type", "cursor"]);
       return { ...base, type, cursor: decodeChangeCursor(request["cursor"]) };
     case "initialize": {
-      exactKeys(request, ["id", "version", "type", "wasmUrl", "memoryMiB"], ["wasmModule", "storagePort", "networkPort", "nativeExecutionPort", "nativeOperationSet", "maxProcesses", "syscallTraceCapacity", "executionTiming", "jitInstall", "jitTier", "initialUser", "rootPersistence", "interceptors"]);
+      exactKeys(request, ["id", "version", "type", "wasmUrl", "memoryMiB"], ["wasmModule", "licenseAdmission", "storagePort", "networkPort", "nativeExecutionPort", "nativeOperationSet", "maxProcesses", "syscallTraceCapacity", "executionTiming", "jitInstall", "jitTier", "cpus", "initialUser", "rootPersistence", "interceptors", "target"]);
+      const target = request["target"];
+      if (target !== undefined && target !== "android-arm64") throw new VMError("PROTOCOL_ERROR", "Invalid Userspace target");
       const wasmModule = request["wasmModule"];
       if (wasmModule !== undefined && !(wasmModule instanceof WebAssembly.Module)) throw new VMError("PROTOCOL_ERROR", "Userspace engine module is invalid");
       const initialUser = request["initialUser"];
@@ -409,11 +434,16 @@ export function decodeUserspaceRequest(value: unknown): UserspaceRequest | Users
       }
       if (request["nativeExecutionPort"] !== undefined && !(request["nativeExecutionPort"] instanceof MessagePort)) throw new VMError("PROTOCOL_ERROR", "Invalid native execution port");
       if (request["nativeOperationSet"] !== undefined && request["nativeExecutionPort"] === undefined) throw new VMError("PROTOCOL_ERROR", "A native operation set needs a native execution port");
+      if (target === "android-arm64" && (initialUser === "root" || request["interceptors"] !== undefined)) {
+        throw new VMError("PROTOCOL_ERROR", "Android ARM64 requires ordinary guest credentials and supports only the native execution port");
+      }
       return {
         ...base,
         type,
         wasmUrl: string(request["wasmUrl"], "Userspace Wasm URL"),
+        ...(target === undefined ? {} : { target }),
         ...(wasmModule === undefined ? {} : { wasmModule }),
+        ...(request["licenseAdmission"] === undefined ? {} : { licenseAdmission: decodeLicenseAdmissionInput(request["licenseAdmission"]) }),
         memoryMiB: integer(request["memoryMiB"], "Userspace memory", 64, 3072),
         ...(request["interceptors"] === undefined ? {} : { interceptors: decodeCommandInterceptors(request["interceptors"]) }),
         ...(initialUser === undefined ? {} : { initialUser }),
@@ -435,6 +465,7 @@ export function decodeUserspaceRequest(value: unknown): UserspaceRequest | Users
           ? {}
           : { jitInstall: decodeJitInstallMode(request["jitInstall"]) }),
         ...(request["jitTier"] === undefined ? {} : { jitTier: decodeUserspaceJitTier(request["jitTier"]) }),
+        ...(request["cpus"] === undefined ? {} : { cpus: integer(request["cpus"], "Userspace CPUs", 1, 8) }),
       };
     }
     case "spawn": {
@@ -467,7 +498,7 @@ export function decodeUserspaceRequest(value: unknown): UserspaceRequest | Users
         throw new VMError("PROTOCOL_ERROR", "Userspace workspace base SHA-256 is invalid");
       }
       const cpuProfile = string(request["cpuProfile"], "Userspace CPU profile");
-      if (cpuProfile !== "x86-64-v2" && cpuProfile !== "x86-64-v3") {
+      if (!isUserspaceCpuProfile(cpuProfile)) {
         throw new VMError("PROTOCOL_ERROR", "Userspace CPU profile is invalid");
       }
       const executable = string(request["executable"], "Userspace executable");
@@ -557,6 +588,51 @@ export function decodeUserspaceRequest(value: unknown): UserspaceRequest | Users
   }
 }
 
+function decodeLicenseAdmissionInput(value: unknown): AdmissionInput {
+  const input = record(value, "Userspace license admission");
+  exactKeys(input, ["runtimeOrigin", "embedderOrigin", "nowSeconds"], ["token"]);
+  const token = input["token"];
+  return {
+    runtimeOrigin: string(input["runtimeOrigin"], "license runtimeOrigin"),
+    embedderOrigin: string(input["embedderOrigin"], "license embedderOrigin"),
+    nowSeconds: finiteNonnegativeNumber(input["nowSeconds"], "license nowSeconds"),
+    ...(token === undefined ? {} : { token: string(token, "license token") }),
+  };
+}
+
+function decodeInitializeLicenseResponse(value: unknown): LicenseStatus | undefined {
+  if (value === undefined) return undefined;
+  const status = record(value, "Userspace license status");
+  const tier = string(status["tier"], "Userspace license tier");
+  if (tier === "development") {
+    exactKeys(status, ["tier"]);
+    return { tier };
+  }
+  if (tier === "licensed") {
+    exactKeys(status, ["tier", "licenseId", "licensee", "expiresAt", "validUntil", "commercial", "validity", "selfHost", "telemetry"]);
+    const validity = string(status["validity"], "license validity");
+    if (validity !== "active" && validity !== "grace") throw new VMError("PROTOCOL_ERROR", "license validity is invalid");
+    const commercial = status["commercial"];
+    const selfHost = status["selfHost"];
+    const telemetry = status["telemetry"];
+    if (typeof commercial !== "boolean" || typeof selfHost !== "boolean" || typeof telemetry !== "boolean") {
+      throw new VMError("PROTOCOL_ERROR", "license flags are invalid");
+    }
+    return {
+      tier,
+      licenseId: string(status["licenseId"], "licenseId"),
+      licensee: string(status["licensee"], "licensee"),
+      expiresAt: integer(status["expiresAt"], "license expiresAt", 0),
+      validUntil: integer(status["validUntil"], "license validUntil", 0),
+      commercial,
+      validity,
+      selfHost,
+      telemetry,
+    };
+  }
+  throw new VMError("PROTOCOL_ERROR", "Userspace license tier is invalid");
+}
+
 function decodeTerminalSize(value: unknown): UserspaceTerminalSize {
   const terminal = record(value, "Userspace terminal");
   exactKeys(terminal, ["columns", "rows"]);
@@ -568,6 +644,31 @@ function decodeTerminalSize(value: unknown): UserspaceTerminalSize {
 
 function decodeUserspaceSyscallTraceSnapshot(value: unknown): UserspaceSyscallTraceSnapshot {
   return decodeUserspaceSyscallTrace(boundedBytes(value, "Userspace syscall trace"));
+}
+
+function decodeAndroidArm64ExecutionProfile(value: unknown): AndroidArm64ExecutionProfile {
+  const profile = record(value, "Android ARM64 retirement");
+  exactKeys(profile, ["interpreter", "tier1", "tier2", "linkedBatches", "linkedMembers"], ["residentDispatch", "compilation"]);
+  const linkedBatches = integer(profile["linkedBatches"], "ARM64 linked batches", 0);
+  const linkedMembers = integer(profile["linkedMembers"], "ARM64 linked members", 2 * linkedBatches);
+  if (linkedBatches === 0 && linkedMembers !== 0) throw new VMError("PROTOCOL_ERROR", "ARM64 linked member counts do not reconcile");
+  return {
+    interpreter: nonnegativeBigint(profile["interpreter"], "ARM64 interpreter retirement"),
+    tier1: nonnegativeBigint(profile["tier1"], "ARM64 Tier 1 retirement"),
+    tier2: nonnegativeBigint(profile["tier2"], "ARM64 Tier 2 retirement"),
+    linkedBatches, linkedMembers,
+    ...(profile["residentDispatch"] === undefined ? {} : { residentDispatch: decodeArm64ResidentDispatch(profile["residentDispatch"]) }),
+    ...(profile["compilation"] === undefined ? {} : { compilation: decodeArm64CompilationProfile(profile["compilation"]) }),
+  };
+}
+
+function decodeArm64ResidentDispatch(value: unknown): Arm64ResidentDispatchProfile {
+  const profile = record(value, "ARM64 resident dispatch");
+  exactKeys(profile, ["workerCalls", "memberDispatches"]);
+  const workerCalls = integer(profile["workerCalls"], "ARM64 resident worker calls", 0);
+  const memberDispatches = integer(profile["memberDispatches"], "ARM64 resident member dispatches",
+    workerCalls, workerCalls * MAX_ARM64_DISPATCHES_PER_ACTION);
+  return { workerCalls, memberDispatches };
 }
 
 export function decodeUserspaceExecutionProfile(value: unknown, format: "current" | "archive" = "current"): UserspaceExecutionProfile {
@@ -610,7 +711,7 @@ export function decodeUserspaceExecutionProfile(value: unknown, format: "current
     profile,
     ["pid", ...bigintFields, "lastException", "timing", ...integerFields, "prepareMilliseconds", "coreProfile",
       ...(format === "current" ? ["guestClockKernelTicks", "kernelAccountingModel", "guestClockNativeTicks", "nativeAccountingModel"] : [])],
-    ["backgroundCompile", "jitHealth", "jitCode", "jitTier", "jit", "slices", "storageFailures",
+    ["backgroundCompile", "jitHealth", "jitCode", "jitTier", "jit", "slices", "storageFailures", "androidArm64",
       ...(format === "archive" ? ["guestClockKernelTicks", "kernelAccountingModel", "guestClockNativeTicks", "nativeAccountingModel"] : [])],
   );
   const legacy = format === "archive" && (
@@ -630,6 +731,7 @@ export function decodeUserspaceExecutionProfile(value: unknown, format: "current
   const metric = (field: typeof bigintFields[number]) =>
     nonnegativeBigint(profile[field], `Userspace execution profile ${field}`);
   const result: UserspaceExecutionProfile = {
+    ...(profile["androidArm64"] === undefined ? {} : { androidArm64: decodeAndroidArm64ExecutionProfile(profile["androidArm64"]) }),
     ...(profile["jit"] === undefined ? {} : { jit: decodeUserspaceJitProfile(profile["jit"]) }),
     pid: integer(profile["pid"], "Userspace execution profile pid", 1, 0xffff_ffff),
     jitTier: profile["jitTier"] === undefined || profile["jitTier"] === null ? null : decodeUserspaceJitTier(profile["jitTier"]),
@@ -756,8 +858,9 @@ export function decodeUserspaceExecutionProfile(value: unknown, format: "current
       : decodeJitCodeProfile(profile["jitCode"]),
   };
   if (
+    (result.androidArm64 !== undefined && (result.retiredInstructions !== 0n || result.jitTier === null)) ||
     result.retiredInstructions !== result.jitInstructions + result.interpretedInstructions ||
-    (result.jitTier === "tier1" && result.jitTier2Retired !== 0n) ||
+    (result.jitTier === "tier1" && (result.jitTier2Retired !== 0n || (result.androidArm64?.tier2 ?? 0n) !== 0n)) ||
     result.jitInstructions !== result.jitTier1Retired + result.jitTier2Retired ||
     result.jitTier1Retired !== result.jitTier1Ring0Retired + result.jitTier1Ring3Retired ||
     result.jitTier2Retired !== result.jitTier2Ring0Retired + result.jitTier2Ring3Retired

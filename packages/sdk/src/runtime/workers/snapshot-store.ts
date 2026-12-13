@@ -1,4 +1,5 @@
 import type { NativeRootRead } from "./native-cold-files.js";
+import type { SelectedNativeFiles } from "../protocol/native-start-files.js";
 import type {ManagedBoot} from "../protocol/storage.js";
 import { VMError } from "../errors.js";
 import type { SnapshotCompatibility, SnapshotInfo, SnapshotMachine, SnapshotRef, SnapshotUsage } from "../protocol.js";
@@ -50,7 +51,7 @@ import { isNotFound, SnapshotObjects } from "./snapshot-objects.js";
 import type { RestoreStreamChunk } from "./snapshot-restore-stream.js";
 import { importBootAssets, importedManifest, SnapshotImport, type SnapshotImportOptions } from "./snapshot-import.js";
 import {sameShippedIdentity, type ShippedInstallIdentity} from "../protocol/shipped-source.js";
-import { compatibility, describeSnapshots } from "./snapshot-listing.js";
+import { compatibility, describeSnapshots, type ListingContext } from "./snapshot-listing.js";
 import { type RetentionClock, retainedSnapshots } from "./snapshot-retention.js";
 import { NativeSnapshotStore, type NativeSnapshotEnvironment } from "./snapshot-native-store.js";
 import type { NativeSnapshotStorageRequest } from "./snapshot-native-channel.js";
@@ -94,7 +95,7 @@ export interface SnapshotEnvironment {
   /** The full-system VM whose restore points these are; a listing compares them with it. */
   readonly machine?: SnapshotMachine;
   /** The managed profile the VM runs, once its image is prepared. */
-  readonly image?: () => { readonly id: string } | undefined;
+  readonly image?: () => ListingContext["image"];
   /** The browser's storage estimate and persistence for this origin, where it reports them. */
   readonly quota?: () => Promise<Pick<SnapshotUsage, "estimate" | "persisted">>;
   readonly native?: Omit<NativeSnapshotEnvironment, "workspaceId"> & {
@@ -171,7 +172,7 @@ export class SnapshotStore {
 
   abortNativeFiles(sourceId:string):Promise<void> {if(this.#native===undefined)throw new VMError("FEATURE_NOT_AVAILABLE","Native checkpoint storage is unavailable");return this.#native.abortCold(sourceId);}
 
-  selectNativeFiles(request:{readonly boot:ManagedBoot;readonly rootTreeSha256:string;readonly rootPersistence:"ephemeral"|"persistent"},signal:AbortSignal):Promise<{readonly sourceId:string;readonly replaced?:string}> {
+  selectNativeFiles(request:{readonly boot:ManagedBoot;readonly rootTreeSha256:string;readonly rootPersistence:"ephemeral"|"persistent"},signal:AbortSignal):Promise<SelectedNativeFiles> {
     this.#assertIdle();if(this.#native===undefined)throw new VMError("FEATURE_NOT_AVAILABLE","Native checkpoint storage is unavailable");
     return this.#native.selectFiles(request,signal);
   }

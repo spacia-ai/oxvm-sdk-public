@@ -119,3 +119,38 @@ it("reports a refused file time by Node's syscall name, with the path the caller
   expect(await service.call({ kind: "futime", fd: 999, atime: 0n, mtime: 0n })).toEqual({ kind: "error", errno: 9, code: "EBADF", syscall: "futime", path: null, destination: null });
 });
 
+it("serves readdir via compound ReadDir (65562) and streams fallback getdents + close when partial", async () => {
+  const dirent = (name: string, type: number): Uint8Array => {
+    const encoded = new TextEncoder().encode(name);
+    const length = Math.ceil((19 + encoded.byteLength + 1) / 8) * 8;
+    const record = new Uint8Array(length);
+    const view = new DataView(record.buffer);
+    view.setBigUint64(0, 1n, true); view.setBigUint64(8, 1n, true); view.setUint16(16, length, true); view.setUint8(18, type);
+    record.set(encoded, 19);
+    return record;
+  };
+  const d1 = dirent("a.txt", 8), d2 = dirent("b.txt", 8), dot = dirent(".", 4);
+  const first = new Uint8Array(1 + dot.byteLength + d1.byteLength);
+  first[0] = 1; first.set(dot, 1); first.set(d1, 1 + dot.byteLength);
+  const submitted: number[] = [];
+  let getdentsCalls = 0;
+  function reply<Result>(operation: LinuxOperation<Result>): Result {
+    submitted.push(operation.number);
+    if (operation.number === 65562) return operation.decode({ value: 5n, bytes: first });
+    if (operation.number === 217) {
+      return operation.decode(getdentsCalls++ === 0 ? { value: BigInt(d2.byteLength), bytes: d2 } : { value: 0n, bytes: new Uint8Array() });
+    }
+    if (operation.number === 3) return operation.decode({ value: 0n, bytes: new Uint8Array() });
+    throw new Error(`Unexpected operation ${operation.number}`);
+  }
+  const service = createNativeFileService({ sync: reply, call: operation => Promise.resolve().then(() => reply(operation)) });
+  expect(service.callSync({ kind: "readdir", path: "/tmp/dir" })).toEqual({ kind: "names", names: ["a.txt", "b.txt"] });
+  expect(submitted).toEqual([65562, 217, 217, 3]);
+  getdentsCalls = 0; submitted.length = 0;
+  expect(await service.call({ kind: "readdir-entries", path: "/tmp/dir" })).toEqual({
+    kind: "entries",
+    entries: [{ name: "a.txt", mode: 8 << 12 }, { name: "b.txt", mode: 8 << 12 }],
+  });
+  expect(submitted).toEqual([65562, 217, 217, 3]);
+});
+

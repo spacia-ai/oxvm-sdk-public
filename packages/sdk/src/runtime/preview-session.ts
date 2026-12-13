@@ -1,6 +1,7 @@
-import type { PreviewSiteAccess } from "../contracts.js";
+import type { PreviewFetchOptions, PreviewFetchResponse, PreviewSiteAccess } from "../contracts.js";
 import { decodePreviewSiteAccess, sameSiteAccess } from "../preview-site-access.js";
 import { VMError } from "./errors.js";
+import { decodePreviewFetchRequest, fetchPreviewSession } from "./preview-fetch.js";
 import { PROTOCOL_VERSION } from "./protocol/common.js";
 import { encodeExposePreviewPort, PREVIEW_SESSION_PATTERN } from "./protocol/preview.js";
 import { exactKeys, integer, record, string } from "./decode.js";
@@ -14,7 +15,7 @@ export function previewSessionId(): string {
 }
 
 /** What an open session gives the VM that opened it; the VM's preview handle adds the blocked-site watch. */
-export type PreviewSessionHandle = Pick<PreviewHandle, "url" | "setSiteAccess" | "close">;
+export type PreviewSessionHandle = Pick<PreviewHandle, "url" | "fetch" | "setSiteAccess" | "close">;
 
 export interface PreviewSessionOptions {
   readonly previewOrigin: URL;
@@ -110,6 +111,7 @@ function start(options: PreviewSessionOptions): Promise<PreviewSessionHandle> {
     void close();
   };
   let keeper: PreviewKeeper | undefined;
+  let localTransport: MessagePort | undefined;
   let unlisten = (): void => {};
   const close = (): Promise<void> => {
     if (phase === "closed") return Promise.resolve();
@@ -119,13 +121,34 @@ function start(options: PreviewSessionOptions): Promise<PreviewSessionHandle> {
     options.signal?.removeEventListener("abort", abort);
     clearTimeout(timer);
     sites.close();
+    localTransport?.close();
+    localTransport = undefined;
     keeper?.retire(session);
     keeper?.close();
     options.network.postMessage({ version: PROTOCOL_VERSION, type: "close-preview-session", session });
     if (!opened) settled.reject(new VMError("ABORTED", "Preview session closed before it was ready"));
     return Promise.resolve();
   };
-  const handle: PreviewSessionHandle = { url: new URL("/", origin), setSiteAccess: (access, request) => sites.set(access, request?.signal), close };
+  const openLocalTransport = (): MessagePort => {
+    if (localTransport !== undefined) return localTransport;
+    const channel = new MessageChannel();
+    options.network.postMessage(encodeExposePreviewPort({
+      runtime: options.runtime, isolation: options.isolation, session,
+      port: options.port, sessionPort: channel.port1, sessionOrigin: origin.origin,
+    }), [channel.port1]);
+    channel.port2.start();
+    localTransport = channel.port2;
+    return channel.port2;
+  };
+  const fetch = async (path: string, request?: PreviewFetchOptions): Promise<PreviewFetchResponse> => {
+    const decoded = decodePreviewFetchRequest(path, request, "INVALID_ARGUMENT");
+    if (phase === "closed") throw new VMError("ABORTED", "Preview session closed");
+    const combined = decoded.signal === undefined
+      ? options.signal
+      : options.signal === undefined ? decoded.signal : AbortSignal.any([options.signal, decoded.signal]);
+    return fetchPreviewSession(openLocalTransport(), { ...decoded, ...(combined === undefined ? {} : { signal: combined }) });
+  };
+  const handle: PreviewSessionHandle = { url: new URL("/", origin), fetch, setSiteAccess: (access, request) => sites.set(access, request?.signal), close };
   const abort = (): void => { void close(); };
   const timer = setTimeout(() => {
     if (phase !== "bootstrap") return;

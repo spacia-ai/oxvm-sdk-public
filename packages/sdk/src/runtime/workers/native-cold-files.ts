@@ -1,4 +1,5 @@
 import { VMError } from "../errors.js";
+import type { SelectedNativeFiles } from "../protocol/native-start-files.js";
 import type { ManagedBoot } from "../protocol/storage.js";
 import type { WorkspacePublicationResult } from "../protocol/workspace-publication.js";
 import { stageNativeWorkspace } from "./native-workspace-stage.js";
@@ -18,7 +19,8 @@ import { decodeWorkspaceOverlayManifest, WorkspaceStore } from "./workspace-stor
 export interface NativeColdEnvironment {
   readonly workspaceId: string;
   readonly selections: WorkspaceSelections;
-  readonly rootfs: Pick<RootfsStore, "pinImage" | "releaseCheckpoint" | "currentRootfs" | "beginCheckpointVerification" | "previousRootfs">;
+  readonly rootfs: Pick<RootfsStore, "pinImage" | "releaseCheckpoint" | "currentRootfs" | "beginCheckpointVerification" | "previousRootfs">
+    & { readonly isImagePinned?: (owner: RootfsCheckpointOwner, rootTreeSha256: string) => Promise<boolean> };
 }
 export interface NativeColdSelection { readonly boot: ManagedBoot; readonly rootTreeSha256: string; readonly rootPersistence: "ephemeral" | "persistent" }
 export type NativeColdRequest = Extract<NativeSnapshotStorageRequest, { readonly type:
@@ -63,10 +65,12 @@ export class NativeColdFiles {
   }
 
   /** Retains the boot files. An image update pins the candidate when it publishes the selection. */
-  async select(request: NativeColdSelection, signal: AbortSignal): Promise<{ readonly sourceId: string; readonly replaced?: string }> {
+  async select(request: NativeColdSelection, signal: AbortSignal): Promise<SelectedNativeFiles> {
     if (this.busy) invalid(); active(signal); this.#selecting = true;
-    const { selections, rootfs } = this.#environment, image = crypto.randomUUID();
+    const { selections, rootfs } = this.#environment;
     const update = request.boot === "update-image";
+    let image: string = crypto.randomUUID();
+    let reusedPreviousPin = false;
     let retainPin = false;
     try {
       const previous = await selections.session();
@@ -74,10 +78,26 @@ export class NativeColdFiles {
       if (candidate.rootTreeSha256 !== request.rootTreeSha256) throw new VMError("STORAGE_ERROR", "Cold-start image differs from its verified source");
       let result: { readonly replaced?: string } = {};
       if (!update) {
-        await this.#pinImage(image, request.rootTreeSha256, signal);
+        if (request.boot === "live" && previous?.resume === null && previous.image !== undefined
+          && await rootfs.isImagePinned?.(this.#owner(previous.image), request.rootTreeSha256) === true) {
+          image = previous.image;
+          reusedPreviousPin = true;
+        } else {
+          await this.#pinImage(image, request.rootTreeSha256, signal);
+        }
         result = await selections.selectBoot(request.boot, request.rootTreeSha256, image, signal);
         retainPin = true;
-        if (previous?.image !== undefined) await rootfs.releaseCheckpoint(this.#owner(previous.image)).catch(() => {});
+        if (!reusedPreviousPin && previous?.image !== undefined) {
+          await rootfs.releaseCheckpoint(this.#owner(previous.image)).catch(() => {});
+        }
+        const activeFiles = await selections.hasActiveFiles(request.rootTreeSha256);
+        const canDirectReady = request.boot !== "pre-resume"
+          && !activeFiles.hasWorkspace
+          && (request.rootPersistence !== "persistent" || !activeFiles.hasRoot);
+        if (canDirectReady) {
+          active(signal);
+          return { sourceId: image, directReady: true, ...(result.replaced === undefined ? {} : { replaced: result.replaced }) };
+        }
       }
       const root = request.rootPersistence === "persistent" ? request.rootTreeSha256 : undefined;
       const oldRoot = update && root !== undefined && previous?.image !== undefined
@@ -86,10 +106,10 @@ export class NativeColdFiles {
       this.#selecting = false;
       const sourceId = await this.begin(root, candidate.workspaceBaseSha256 ?? request.rootTreeSha256, signal, oldRoot);
       if (update) this.#require(sourceId).imageUpdate = { image, previous: previous?.image, rootTreeSha256: candidate.rootTreeSha256 };
-      return { ...result, sourceId };
+      return { ...(result.replaced === undefined ? {} : { replaced: result.replaced }), sourceId };
     } finally {
       this.#selecting = false;
-      if (!update && !retainPin) await rootfs.releaseCheckpoint(this.#owner(image));
+      if (!update && !retainPin && !reusedPreviousPin) await rootfs.releaseCheckpoint(this.#owner(image));
     }
   }
 

@@ -1,6 +1,24 @@
 import { expect, it } from "vitest";
 import { decodePublicVMOptions } from "../../vm-options.js";
 import { decodeFrameOptions, encodeFrameOptions } from "./options.js";
+import { defineImage } from "../../image.js";
+
+it("carries an explicit Android ARM64 image and each JIT tier option across the frame", () => {
+  const image = defineImage({ mode: "userspace", manifestUrl: "/android/manifest.json", manifestSHA256: "a".repeat(64),
+    trust: { algorithm: "Ed25519", keyId: "test", publicKey: "MCowBQYDK2VwAyEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" } });
+  const input = { mode: "userspace", target: "android-arm64", image };
+  const automatic = decodePublicVMOptions({ ...input, commandInterceptors: "auto" });
+  expect(decodeFrameOptions(encodeFrameOptions(automatic, "https://page.test/"), "/engine/")).toMatchObject({ target: "android-arm64", acceleration: "auto" });
+  const base = encodeFrameOptions(decodePublicVMOptions(input), "https://page.test/");
+  expect(decodeFrameOptions(base, "/engine/")).not.toHaveProperty("jitTier");
+  for (const jitTier of ["tier1", "tier2"]) {
+    const wire = encodeFrameOptions(decodePublicVMOptions({ ...input, jitTier }), "https://page.test/");
+    expect(decodeFrameOptions(wire, "/engine/")).toMatchObject({ target: "android-arm64", jitTier, acceleration: "off", resume: "none" });
+  }
+  expect(() => decodePublicVMOptions({ ...input, image: undefined })).toThrow("requires an explicit image");
+  expect(decodeFrameOptions({ ...base, restorePoint: "latest" }, "/engine/")).toMatchObject({ target: "android-arm64", resume: "latest" });
+  expect(() => decodeFrameOptions({ ...base, jitTier: "tier3" }, "/engine/")).toThrow(expect.objectContaining({ code: "INVALID_ARGUMENT" }));
+});
 
 it("carries explicit Userspace credentials and root persistence across the validated frame boundary", () => {
   const options = decodePublicVMOptions({ mode: "userspace", commandInterceptors: "off", workspaceId: "example", initialUser: "root", rootPersistence: "persistent" });

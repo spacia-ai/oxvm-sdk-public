@@ -1,6 +1,6 @@
-import { LinuxError, noValue, operation, protocol, value, Writer } from "../../js-process/codec.js";
+import { LinuxError, operation, protocol, value, Writer } from "../../js-process/codec.js";
 import { files } from "../../js-process/file-operations.js";
-import { decodeSpawn, searchPathOperation, spawnPayload } from "../../js-process/process.js";
+import { decodeSpawn, processOperations, searchPathOperation, spawnPayload } from "../../js-process/process.js";
 import { VMError } from "../../errors.js";
 import type { LinuxClient } from "../../js-process/transport.js";
 import type { CapturedProcess, ProcessRuntimeIO } from "../assistance/process-io.js";
@@ -24,7 +24,7 @@ export function captureNativeChild(client: Pick<LinuxClient, "sync">, ...[input,
   const streams = [child.stdout, child.stderr].map(fd => ({ fd, size: 0, chunks: [] as Uint8Array[] }));
   let stdin = child.stdin, offset = 0, reaped = false, exceeded = false;
   const close = (fd: number): void => { client.sync(files.close(fd)); open.delete(fd); };
-  const signal = (number: number): void => { client.sync(operation(62, new Writer().u32(child.pid).u8(number), noValue)); };
+  const signal = (number: number): void => { client.sync(processOperations.signal(child.pid, number)); };
   try {
     for (const fd of open) client.sync(files.statusFlags(fd, client.sync(files.statusFlags(fd)) | 2048));
     while (open.size !== 0) {

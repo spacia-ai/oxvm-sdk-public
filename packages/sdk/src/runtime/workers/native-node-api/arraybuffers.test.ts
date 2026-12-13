@@ -1,3 +1,4 @@
+import { Buffer } from "buffer";
 import { expect, it } from "vitest";
 import { NativeValues } from "./values.js";
 
@@ -111,5 +112,53 @@ for (const operation of ["napi_get_arraybuffer_info", "napi_get_dataview_info", 
     // An earlier host forwards the bare name (its unserved stub).
     try { values.dispatch(operation, [], empty); } catch (error) { thrown = error; }
     expect(thrown).toMatchObject({ code: "FEATURE_NOT_AVAILABLE", detail: { lateFailure: "unsupported-node-api", subject: operation } });
+  }
+});
+
+it("creates a zero-copy Buffer window over an ArrayBuffer in operation set 3 and shares backing identity", () => {
+  const values = owner(3), buffer = new ArrayBuffer(12), bytes = new Uint8Array(buffer);
+  bytes.set([10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21]);
+  const handle = values.add(buffer);
+  const created = values.dispatch("node_api_create_buffer_from_arraybuffer", [handle, 3n, 5n], empty);
+  const view = value(values, created);
+  expect(Buffer.isBuffer(view)).toBe(true);
+  expect(view).toMatchObject({ buffer, byteOffset: 3, byteLength: 5 });
+  if (!(view instanceof Uint8Array)) throw new Error("Expected Buffer view");
+  expect([...view]).toEqual([13, 14, 15, 16, 17]);
+  // Mutating through the Buffer reflects in the backing ArrayBuffer and vice versa.
+  view[1] = 0x7f;
+  expect(bytes[4]).toBe(0x7f);
+  const info = values.dispatch("napi_get_buffer_info", [created.args[0] ?? 0n], empty);
+  expect(info.status).toBe(0);
+  expect(info.args.slice(0, 4)).toEqual([1n, 1n, 5n, 3n]);
+  expect(values.get(info.args[4] ?? 0n)).toBe(buffer);
+  // Zero-length slice at the exact end of the buffer succeeds.
+  const tail = value(values, values.dispatch("node_api_create_buffer_from_arraybuffer", [handle, 12n, 0n], empty));
+  expect(Buffer.isBuffer(tail)).toBe(true);
+  expect(tail).toMatchObject({ buffer, byteOffset: 12, byteLength: 0 });
+  // Out-of-bounds offset or length leaves Node's ERR_OUT_OF_RANGE RangeError pending.
+  expect(values.dispatch("node_api_create_buffer_from_arraybuffer", [handle, 10n, 4n], empty).status).toBe(10);
+  expect(pending(values)).toMatchObject({ name: "RangeError", code: "ERR_OUT_OF_RANGE" });
+  expect(values.dispatch("node_api_create_buffer_from_arraybuffer", [handle, 1n, 0xffff_ffff_ffff_ffffn], empty).status).toBe(10);
+  expect(pending(values)).toMatchObject({ name: "RangeError", code: "ERR_OUT_OF_RANGE" });
+  // Detached ArrayBuffer leaves RangeError pending.
+  const detachable = new ArrayBuffer(8);
+  detachable.transfer();
+  expect(values.dispatch("node_api_create_buffer_from_arraybuffer", [values.add(detachable), 0n, 0n], empty).status).toBe(10);
+  expect(pending(values)).toMatchObject({ name: "RangeError", code: "ERR_OUT_OF_RANGE" });
+  // Non-ArrayBuffer returns napi_invalid_arg (1); SharedArrayBuffer fails explicitly.
+  for (const invalid of [{}, new Uint8Array(4), new DataView(buffer)]) {
+    expect(values.dispatch("node_api_create_buffer_from_arraybuffer", [values.add(invalid), 0n, 1n], empty).status).toBe(1);
+  }
+  expect(() => values.dispatch("node_api_create_buffer_from_arraybuffer", [values.add(new SharedArrayBuffer(8)), 0n, 4n], empty))
+    .toThrow(expect.objectContaining({ code: "FEATURE_NOT_AVAILABLE", detail: { lateFailure: "unsupported-node-api", subject: "node_api_create_buffer_from_arraybuffer" } }));
+  // NAPI_PREAMBLE: pending exception refuses the call immediately.
+  values.dispatch("napi_throw", [values.add(new Error("earlier"))], empty);
+  expect(values.dispatch("node_api_create_buffer_from_arraybuffer", [handle, 0n, 1n], empty).status).toBe(10);
+  pending(values);
+  // Earlier operation sets (0, 1, 2) and Bun remain explicitly refused.
+  for (const refused of [owner(0), owner(1), owner(2), owner(3, "bun")]) {
+    expect(() => refused.dispatch("node_api_create_buffer_from_arraybuffer", [], empty))
+      .toThrow(expect.objectContaining({ code: "FEATURE_NOT_AVAILABLE", detail: { lateFailure: "unsupported-node-api", subject: "node_api_create_buffer_from_arraybuffer" } }));
   }
 });

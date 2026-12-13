@@ -3,7 +3,7 @@ import { decodeNativeReady, nativeExecutionURL, openNativeExecution } from "./na
 import { sdkVersion } from "./sdk-version.js";
 
 const frame = vi.hoisted(() => ({
-  open: vi.fn<(url: URL) => Promise<{ readonly port: MessagePort; readonly receipt: { readonly operationSet: number }; dispose(): void }>>(),
+  open: vi.fn<(url: URL) => Promise<{ readonly port: MessagePort; readonly receipt: { readonly operationSet: number; readonly target?: "android-arm64" }; dispose(): void }>>(),
 }));
 vi.mock("./runtime/execution-frame.js", () => ({ openExecutionFrame: frame.open }));
 
@@ -46,6 +46,20 @@ it("reads a missing descriptor as a runtime without native execution, not as a f
   expect(String(fetchMock.mock.calls[0]?.[0])).toBe(DESCRIPTOR_URL);
   expect(fetchMock.mock.calls[0]?.[1]).toMatchObject({ credentials: "omit" });
   expect(frame.open).not.toHaveBeenCalled();
+});
+
+it("negotiates Android execution with the origin and releases older execution frames", async () => {
+  for (const supportsAndroid of [false, true]) {
+    fetchMock.mockResolvedValueOnce(descriptor({ version: 1, origin: "https://js.test" }));
+    const channel = new MessageChannel();
+    const dispose = vi.fn(() => { channel.port1.close(); channel.port2.close(); });
+    frame.open.mockResolvedValueOnce({ port: channel.port1, receipt: { operationSet: 2, ...(supportsAndroid ? { target: "android-arm64" as const } : {}) }, dispose });
+    const native = await openNativeExecution(RUNTIME_BASE, undefined, "android-arm64");
+    expect(frame.open.mock.lastCall?.[0].searchParams.get("target")).toBe("android-arm64");
+    if (supportsAndroid) { expect(native.status).toBe("open"); if (native.status === "open") native.dispose(); }
+    else expect(native).toEqual({ status: "absent", reason: "target-unsupported" });
+    expect(dispose).toHaveBeenCalledOnce();
+  }
 });
 
 it.each([403, 410, 500])("fails closed on HTTP %i, because only 404 means no native execution", async status => {
@@ -157,6 +171,9 @@ it("reads the highest operation set the execution origin serves, set 0 when it n
   for (const operationSet of [-1, 0x1_0000, 0.5, "1", null]) expect(() => decodeNativeReady({ ...ready, operationSet }, "fixture")).toThrow();
   expect(() => decodeNativeReady({ ...ready, operationSet: 1 }, "other")).toThrow();
   expect(() => decodeNativeReady({ ...ready, extra: true }, "fixture")).toThrow();
+  expect(decodeNativeReady({ ...ready, operationSet: 2, target: "android-arm64" }, "fixture", "android-arm64")).toEqual({ operationSet: 2, target: "android-arm64" });
+  expect(decodeNativeReady(ready, "fixture", "android-arm64")).toEqual({ operationSet: 0 });
+  expect(() => decodeNativeReady({ ...ready, target: "x64" }, "fixture", "android-arm64")).toThrow();
 });
 
 /** A 200 answer whose body is an HTML app shell, which self-hosted hosts serve for unknown paths. */

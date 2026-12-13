@@ -14,7 +14,7 @@ describe("original worker binding ownership", () => {
         ...(metadata ? { metadata: { allocationId: 57n, allocationCgroupId: 92n, references: 1n } } : {}),
       } },
     }] });
-    for (const version of [41, 42, 43, 44, 45, 46, 47, USERSPACE_SYSCALL_TRACE_VERSION + 1]) {
+    for (const version of [41, 42, 43, 44, 45, 46, 47, USERSPACE_SYSCALL_TRACE_VERSION + 2]) {
       const bad = trace.slice(); new DataView(bad.buffer).setUint16(4, version, true);
       expect(() => decodeUserspaceSyscallTrace(bad)).toThrow();
     }
