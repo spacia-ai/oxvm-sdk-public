@@ -39,8 +39,9 @@ export class FakeFiles {
   }
   #node(path: string): Node { const node = this.tree.get(path); if (node === undefined) throw new FakeLinuxError(2); return node; }
   stat(path: string): LinuxFileStat {
+    // Hard links share one node, and so one inode number.
     const node = this.#node(path);
-    return { device: 1n, inode: BigInt([...this.tree.keys()].indexOf(path) + 1), links: 1n, mode: node.mode, uid: 1000, gid: 1000, size: BigInt(node.data.byteLength), accessedNs: node.atime, modifiedNs: node.mtime, changedNs: node.mtime };
+    return { device: 1n, inode: BigInt([...this.tree.values()].indexOf(node) + 1), links: 1n, mode: node.mode, uid: 1000, gid: 1000, size: BigInt(node.data.byteLength), accessedNs: node.atime, modifiedNs: node.mtime, changedNs: node.mtime };
   }
   fileOf(fd: number): Open { const open = this.open.get(fd); if (open === undefined) throw new FakeLinuxError(9); return open; }
   read(fd: number, count: number): Uint8Array {
@@ -112,7 +113,8 @@ export class FakeFiles {
     pread: (fd, count, offset) => { this.calls.push({ op: "pread", args: [fd, count, offset] }); const node = this.#node(this.fileOf(fd).path); return node.data.slice(Number(offset), Number(offset) + count); },
     pwrite: (fd, bytes, offset) => {
       this.calls.push({ op: "pwrite", args: [fd, bytes.byteLength, offset] });
-      const node = this.#node(this.fileOf(fd).path), at = Number(offset);
+      // Linux pwrite on an O_APPEND descriptor writes at the end of the file, whatever the offset.
+      const open = this.fileOf(fd), node = this.#node(open.path), at = (open.flags & 0o2000) !== 0 ? node.data.byteLength : Number(offset);
       const grown = new Uint8Array(Math.max(node.data.byteLength, at + bytes.byteLength)); grown.set(node.data); grown.set(bytes, at); node.data = grown;
       return bytes.byteLength;
     },

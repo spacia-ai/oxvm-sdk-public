@@ -65,9 +65,10 @@ export function descriptorFunctions(context: WasiContext): Readonly<Record<strin
       if ((fdflags & ~(FDFLAG.append | FDFLAG.nonblock)) !== 0) throw new WasiError(WASI.notsup);
       const current = context.at.statusFlags(entry.host);
       const nextFlags = (current & ~(LINUX.O_APPEND | LINUX.O_NONBLOCK)) | linuxStatusFlags(fdflags);
+      // Cached positional writes reach the host under the flags they were made with: O_APPEND would move them to EOF.
+      context.fileCache.flushAndEvict(entry.host);
       context.at.setStatusFlags(entry.host, nextFlags);
       if (entry.kind === "regularFile") {
-        context.fileCache.flushAndEvict(entry.host);
         entry.cacheable = entry.exclusive === true
           && (nextFlags & (LINUX.O_APPEND | LINUX.O_SYNC | LINUX.O_DSYNC | LINUX.O_NONBLOCK)) === 0;
       }

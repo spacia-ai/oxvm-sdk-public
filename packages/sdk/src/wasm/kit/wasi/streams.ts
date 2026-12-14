@@ -89,6 +89,8 @@ export function streams(context: WasiContext): Readonly<Record<string, ImportFun
       });
     }
     const hostFd = entry.host;
+    // An uncached descriptor of a file another descriptor caches reads what that one wrote.
+    if (fileCache.hasFd(hostFd)) { try { fileCache.flush(hostFd); } catch (error) { return context.errnoOf(error); } }
     return transfer(context, list, count, out, (vector, at, length, done) => {
       const bytes = context.at.pread(hostFd, length, offset + BigInt(done));
       if (bytes.byteLength > length) throw new RangeError(`host returned ${String(bytes.byteLength)} bytes for a ${String(length)}-byte pread`);
@@ -108,6 +110,8 @@ export function streams(context: WasiContext): Readonly<Record<string, ImportFun
       }, undefined, LIMITS.regularFileWriteChunk);
     }
     const chunk = entry.kind === "regularFile" ? LIMITS.regularFileWriteChunk : LIMITS.ioChunk;
+    // An uncached write to a file another descriptor caches: write its dirty pages first, then drop the stale view.
+    if (fileCache.hasFd(entry.host)) { try { fileCache.flushAndEvict(entry.host); } catch (error) { return context.errnoOf(error); } }
     return transfer(context, list, count, out, (vector, at, length, done) => {
       return context.at.pwrite(entry.host, context.memory().read(vector.pointer + at, length), offset + BigInt(done));
     }, undefined, chunk);

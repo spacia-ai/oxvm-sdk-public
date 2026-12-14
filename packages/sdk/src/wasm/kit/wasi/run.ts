@@ -1,4 +1,5 @@
 import { linuxErrnoOf } from "../emscripten-network.js";
+import { linuxErrno } from "../errno.js";
 import { bridgeCommand, COMMAND_FUNCTIONS } from "./bridge/command.js";
 import { Handles } from "./bridge/handles.js";
 import { bridgeNet, NET_FUNCTIONS, type Connection } from "./bridge/net.js";
@@ -6,6 +7,7 @@ import { bridgeProcess, PROCESS_FUNCTIONS, type Identity } from "./bridge/proces
 import { mapGuestExit } from "./exit.js";
 import type { NativeRunResult, NetSyncHost, WasiRunHost } from "./host.js";
 import { GuestMemory } from "./memory.js";
+import type { WasiFileCache } from "./file-cache.js";
 import { admitProgram, AdmissionError } from "./admission.js";
 import { BRIDGE_NAMESPACE, LEGACY_BRIDGE_NAMESPACE, PREVIEW1_NAMESPACE } from "./imports.js";
 import type { FileDescriptor } from "../../../js-process-types.js";
@@ -40,6 +42,19 @@ export function admit(program: WebAssembly.Module): void { admitProgram(program,
 function netPort(net: WasiRunHost["net"]): NetSyncHost | undefined {
   if (net === undefined) return undefined;
   return { connectSync: options => net.connectSync(options), connectUnixSync: path => net.connectUnixSync(path), errno: linuxErrnoOf };
+}
+
+/**
+ * Writes back what the program left in its file cache while a failure can still be reported: closing the descriptors
+ * afterwards cannot. A program that exited 0 with unwritten data fails with status 1.
+ */
+export function settleFileCache(host: Pick<WasiRunHost, "fail">, fileCache: WasiFileCache, argv0: string, status: number): number {
+  try { fileCache.flushAllAndInvalidate(); return status; }
+  catch (error) {
+    const errno = linuxErrno(error);
+    if (errno === undefined) throw error;
+    return host.fail(status === 0 ? 1 : status, `${argv0}: cached file data could not be written (Linux errno ${String(errno)})`);
+  }
 }
 
 /**
@@ -79,11 +94,11 @@ export async function run(host: WasiRunHost, program: WebAssembly.Module, io: Wa
     if (!(exported instanceof WebAssembly.Memory) || typeof start !== "function") throw new AdmissionError("the program lost its memory or _start export");
     bound.memory = new GuestMemory(exported);
     Reflect.apply(start, undefined, []);
-    return 0;
+    return settleFileCache(host, wasi.context.fileCache, argv0, 0);
   } catch (error) {
     if (!(error instanceof ProcExit)) throw error;
     const mapped = mapGuestExit(error.code, argv0);
-    return mapped.diagnostic === undefined ? mapped.status : host.fail(mapped.status, mapped.diagnostic);
+    return settleFileCache(host, wasi.context.fileCache, argv0, mapped.diagnostic === undefined ? mapped.status : host.fail(mapped.status, mapped.diagnostic));
   } finally {
     for (const connection of connections.values()) { try { connection.socket.close(); } catch { /* the peer or the VM already closed it */ } }
     wasi.table.closeAll();

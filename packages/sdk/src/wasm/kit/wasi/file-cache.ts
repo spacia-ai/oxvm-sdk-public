@@ -1,6 +1,7 @@
-import type { FileDescriptor, LinuxFileBatchOp } from "../../../js-process-types.js";
+import type { FileDescriptor, LinuxFileStat } from "../../../js-process-types.js";
 import { LinuxError } from "../../../runtime/js-process/codec.js";
-import { MAX_FILE_BATCH_DATA_BYTES, MAX_FILE_BATCH_OPS } from "../../../runtime/js-process/file-batch.js";
+import { MAX_FILE_BATCH_DATA_BYTES } from "../../../runtime/js-process/file-batch.js";
+import { hostIo, type HostIo, type SyncKind, type WriteChunk } from "../host-io.js";
 import { FilePageCache, type DirtyExtent } from "../page-cache.js";
 import type { WasiHost } from "./host.js";
 
@@ -18,29 +19,71 @@ export interface WasiFileCacheOptions {
   readonly pageBytes?: number;
 }
 
+/** The cache key of a host file: its identity, so every descriptor of one inode (hard links included) shares one view. */
+function identityOf(stat: LinuxFileStat): string {
+  return `${String(stat.device)}:${String(stat.inode)}`;
+}
+
+function syncKind(sync: WasiFlushSync): SyncKind {
+  return sync === "none" ? "none" : sync === "fsync" ? "metadata" : "data";
+}
+
+/** Write-back chunks of one file; an extent larger than one batch step takes (a configured huge page) is split. */
+function writeChunks(key: string, fd: FileDescriptor, extents: readonly DirtyExtent[]): WriteChunk[] {
+  const chunks: WriteChunk[] = [];
+  for (const extent of extents) {
+    for (let from = 0; from < extent.bytes.byteLength; from += MAX_FILE_BATCH_DATA_BYTES) {
+      const bytes = extent.bytes.subarray(from, from + MAX_FILE_BATCH_DATA_BYTES);
+      chunks.push({ key, fd, extent: { offset: extent.offset + from, bytes } });
+    }
+  }
+  return chunks;
+}
+
 /**
  * Bounded per-run positional page cache and dirty-extent batch flusher for WASI Preview1 regular
  * files (`SL-15`). Reuses `FilePageCache` (64 KiB read-ahead + coalesced write-back) and flushes
- * dirty extents via `OXJR 65559` `host.fs.batch` with optional trailing `fdatasync`/`fsync`.
+ * dirty extents through `hostIo.writeBack` (`OXJR 65559` `host.fs.batch`) with an optional trailing
+ * `fdatasync`/`fsync` that runs after every byte, retried short writes included, reached the host.
+ *
+ * Cached state is keyed by the host file identity (`device:inode`), never by descriptor: two descriptors of one file,
+ * or of two hard links to it, read and write the same pages. In a run that may cache at all, every regular file the
+ * run opens is tracked by identity, so an uncached access through any alias flushes or evicts the shared view first.
  */
 export class WasiFileCache {
   readonly #host: WasiHost;
   readonly #cache: FilePageCache;
-  readonly #fds = new Map<string, FileDescriptor>();
+  readonly #io: HostIo | undefined;
   readonly #defaultExclusive: boolean;
-  #batchCalls = 0;
-  #syncBarriers = 0;
+  readonly #tracking: boolean;
+  /** Host descriptor → identity of the file it names. */
+  readonly #identities = new Map<FileDescriptor, string>();
+  /** Identities the page cache may hold state for. */
+  readonly #cached = new Set<string>();
+  /** Identity → the descriptor whose cached write dirtied it last; dirty pages are written back through it. */
+  readonly #writers = new Map<string, FileDescriptor>();
 
-  constructor(host: WasiHost, options?: WasiFileCacheOptions) {
+  /** `exclusivePreopens`: some preopen of the run caches even when the run's default mode does not. */
+  constructor(host: WasiHost, options?: WasiFileCacheOptions, exclusivePreopens = false) {
     this.#host = host;
     this.#defaultExclusive = options?.mode === "exclusive";
+    this.#tracking = this.#defaultExclusive || exclusivePreopens;
+    const at = host.at, batch = host.fs.batch;
+    this.#io = at === undefined ? undefined : hostIo({
+      seek: (fd, offset, origin) => host.fs.seek(fd, offset, origin),
+      read: (fd, count) => host.fs.read(fd, count),
+      write: (fd, bytes) => host.fs.write(fd, bytes),
+      fsync: fd => { host.fs.fsync(fd); },
+      pread: (fd, count, offset) => at.pread(fd, count, offset),
+      pwrite: (fd, bytes, offset) => at.pwrite(fd, bytes, offset),
+      fdatasync: fd => { at.fdatasync(fd); },
+      ...(batch === undefined ? {} : { batch: (ops: Parameters<typeof batch>[0]) => batch(ops) }),
+    }, (key, offset, length) => { this.#cache.markRangeClean(key, offset, length); });
     this.#cache = new FilePageCache({
       maxBytes: options?.maxBytes ?? WASI_CACHE_MAX_BYTES,
       pageBytes: options?.pageBytes ?? WASI_CACHE_PAGE_BYTES,
-      onFlushDirty: (key, extents) => {
-        const fd = this.#fds.get(key);
-        if (fd !== undefined) this.#writeExtents(fd, extents, "none");
-      },
+      // Eviction writes dirty pages back before dropping them; a failure propagates and leaves them dirty.
+      onFlushDirty: (key, extents) => { this.#writeBack(key, extents, "none"); },
     });
   }
 
@@ -49,24 +92,36 @@ export class WasiFileCache {
   }
 
   get batchCalls(): number {
-    return this.#batchCalls;
+    return this.#io?.counters().batchCalls ?? 0;
   }
 
   get syncBarriers(): number {
-    return this.#syncBarriers;
+    return this.#io?.counters().syncBarriers ?? 0;
   }
 
+  /**
+   * Records the identity of a regular file the run opened (from `stat` when the caller already has it), so accesses
+   * through it see state cached through other descriptors of the same file. A no-op in a run that never caches.
+   */
+  track(fd: FileDescriptor, stat?: LinuxFileStat): void {
+    if (!this.#tracking) return;
+    this.#identities.set(fd, identityOf(stat ?? this.#host.fs.fstat(fd)));
+  }
+
+  /** Whether the file `fd` names may have cached state, through this or any other descriptor. */
   hasFd(fd: FileDescriptor): boolean {
-    return this.#fds.has(String(fd));
+    const key = this.#identities.get(fd);
+    return key !== undefined && this.#cached.has(key);
   }
 
   minSize(fd: FileDescriptor): bigint {
-    return BigInt(this.#cache.minSize(String(fd)));
+    const key = this.#identities.get(fd);
+    return key === undefined ? 0n : BigInt(this.#cache.minSize(key));
   }
 
   setKnownSize(fd: FileDescriptor, size: number): void {
-    const key = String(fd);
-    this.#fds.set(key, fd);
+    const key = this.#keyOf(fd);
+    this.#cached.add(key);
     this.#cache.setKnownSize(key, size);
   }
 
@@ -77,8 +132,8 @@ export class WasiFileCache {
       this.flush(fd, "none");
       return at.pread(fd, length, offset);
     }
-    const key = String(fd);
-    this.#fds.set(key, fd);
+    const key = this.#keyOf(fd);
+    this.#cached.add(key);
     const target = new Uint8Array(length);
     const copied = this.#cache.readRange(
       key,
@@ -96,11 +151,12 @@ export class WasiFileCache {
     if (at === undefined) throw new LinuxError(EIO);
     if (bytes.byteLength === 0) return 0;
     if (offset > MAX_SAFE_CACHE_OFFSET) {
-      this.flush(fd, "none");
+      // The write grows the file past what the cache can describe: drop the view instead of keeping a stale size.
+      this.flushAndEvict(fd);
       return at.pwrite(fd, bytes, offset);
     }
-    const key = String(fd);
-    this.#fds.set(key, fd);
+    const key = this.#keyOf(fd);
+    this.#cached.add(key);
     const position = Number(offset);
     const cached = this.#cache.writeRange(
       key,
@@ -110,6 +166,7 @@ export class WasiFileCache {
       bytes.byteLength,
       canRead ? (pageOffset, count) => at.pread(fd, count, BigInt(pageOffset)) : undefined,
     );
+    if (cached > 0) this.#writers.set(key, fd);
     if (cached < bytes.byteLength) {
       const remaining = bytes.subarray(cached);
       const written = at.pwrite(fd, remaining, BigInt(position + cached));
@@ -119,129 +176,86 @@ export class WasiFileCache {
     return cached;
   }
 
+  /**
+   * Writes the dirty pages of the file `fd` names, whichever descriptor dirtied them, and unless `sync` is `"none"`
+   * ends with one durability barrier on `fd` after every byte reached the host. Pages are marked clean only as the
+   * host confirms them, so a failure leaves the rest dirty.
+   */
   flush(fd: FileDescriptor, sync: WasiFlushSync = "none"): void {
-    const key = String(fd);
-    const extents = this.#fds.has(key) ? this.#cache.collectDirtyExtents(key) : [];
-    if (extents.length > 0) {
-      this.#writeExtents(fd, extents, sync);
-      this.#cache.markClean(key);
+    const key = this.#identities.get(fd);
+    const extents = key === undefined ? [] : this.#cache.collectDirtyExtents(key);
+    if (key !== undefined && extents.length > 0) {
+      this.#writeBack(key, extents, sync, fd);
       return;
     }
-    if (sync === "fsync") {
-      this.#host.fs.fsync(fd);
-      this.#syncBarriers += 1;
-    } else if (sync === "fdatasync") {
-      if (this.#host.at !== undefined) this.#host.at.fdatasync(fd);
-      else this.#host.fs.fsync(fd);
-      this.#syncBarriers += 1;
-    }
+    if (sync === "none") return;
+    // Nothing dirty: the barrier alone (fd_datasync requires files.at, so only fd_sync reaches the fsync fallback).
+    if (this.#io !== undefined) this.#io.writeBack([], syncKind(sync), fd);
+    else this.#host.fs.fsync(fd);
   }
 
   truncate(fd: FileDescriptor, size: bigint): void {
-    const key = String(fd);
-    if (!this.#fds.has(key)) return;
+    const key = this.#identities.get(fd);
+    if (key === undefined || !this.#cached.has(key)) return;
     if (size > MAX_SAFE_CACHE_OFFSET) {
-      this.#cache.remove(key);
-      this.#fds.delete(key);
+      this.#evict(key);
       return;
     }
     this.#cache.truncate(key, Number(size));
   }
 
-  invalidate(fd: FileDescriptor): void {
-    const key = String(fd);
-    if (!this.#fds.has(key)) return;
-    this.#cache.remove(key);
-    this.#fds.delete(key);
-  }
-
+  /** Flushes the file `fd` names, then drops its cached view; a failed flush keeps the view and its dirty pages. */
   flushAndEvict(fd: FileDescriptor): void {
-    const key = String(fd);
-    if (!this.#fds.has(key)) return;
+    const key = this.#identities.get(fd);
+    if (key === undefined || !this.#cached.has(key)) return;
+    this.flush(fd, "none");
+    this.#evict(key);
+  }
+
+  /**
+   * `fd` is closing: its file's dirty pages are written back first. A failure is reported, but the view goes with the
+   * descriptor that could have retried it, as close(2) reports a failed write-back with EIO.
+   */
+  release(fd: FileDescriptor): void {
+    const key = this.#identities.get(fd);
+    this.#identities.delete(fd);
+    if (key === undefined || !this.#cached.has(key)) return;
     try {
-      this.flush(fd, "none");
-    } finally {
-      this.#cache.remove(key);
-      this.#fds.delete(key);
-    }
-  }
-
-  flushAllAndInvalidate(): void {
-    if (this.#fds.size === 0) return;
-    for (const [key, fd] of this.#fds) {
       const extents = this.#cache.collectDirtyExtents(key);
-      if (extents.length > 0) {
-        this.#writeExtents(fd, extents, "none");
-        this.#cache.markClean(key);
-      }
-    }
-    this.#cache.clear();
-    this.#fds.clear();
-  }
-
-  #writeExtents(fd: FileDescriptor, extents: readonly DirtyExtent[], sync: WasiFlushSync): void {
-    const batch = this.#host.fs.batch;
-    const at = this.#host.at;
-    if (batch !== undefined) {
-      let index = 0;
-      while (index < extents.length) {
-        const ops: LinuxFileBatchOp[] = [];
-        const chunkExtents: DirtyExtent[] = [];
-        let dataBytes = 0;
-        const reserveForSync = sync === "none" ? 0 : 1;
-        while (index < extents.length && ops.length < MAX_FILE_BATCH_OPS - reserveForSync) {
-          const extent = extents[index];
-          if (extent === undefined) break;
-          if (ops.length > 0 && dataBytes + extent.bytes.byteLength > MAX_FILE_BATCH_DATA_BYTES) break;
-          if (extent.bytes.byteLength > MAX_FILE_BATCH_DATA_BYTES) {
-            if (ops.length > 0) break;
-            this.#pwriteFully(fd, extent.bytes, extent.offset);
-            index += 1;
-            continue;
-          }
-          ops.push({ kind: "pwrite", fd, offset: BigInt(extent.offset), bytes: extent.bytes });
-          chunkExtents.push(extent);
-          dataBytes += extent.bytes.byteLength;
-          index += 1;
-        }
-        const isLast = index >= extents.length;
-        if (isLast && sync === "fsync") ops.push({ kind: "fsync", fd });
-        else if (isLast && sync === "fdatasync") ops.push({ kind: "fdatasync", fd });
-        if (ops.length === 0) continue;
-        const response = batch(ops);
-        this.#batchCalls += 1;
-        if (response.error !== undefined) throw new LinuxError(response.error.errno);
-        if (isLast && sync !== "none") this.#syncBarriers += 1;
-        for (let step = 0; step < chunkExtents.length; step += 1) {
-          const extent = chunkExtents[step];
-          const res = response.results[step];
-          const wrote = res?.kind === "pwrite" ? Math.max(0, Math.min(extent?.bytes.byteLength ?? 0, res.written)) : 0;
-          if (extent !== undefined && wrote < extent.bytes.byteLength) {
-            this.#pwriteFully(fd, extent.bytes.subarray(wrote), extent.offset + wrote);
-          }
-        }
-      }
-      return;
-    }
-    if (at === undefined) throw new LinuxError(EIO);
-    for (const extent of extents) this.#pwriteFully(fd, extent.bytes, extent.offset);
-    if (sync === "fsync") {
-      this.#host.fs.fsync(fd);
-      this.#syncBarriers += 1;
-    } else if (sync === "fdatasync") {
-      at.fdatasync(fd);
-      this.#syncBarriers += 1;
+      if (extents.length > 0) this.#writeBack(key, extents, "none");
+    } finally {
+      this.#evict(key);
     }
   }
 
-  #pwriteFully(fd: FileDescriptor, bytes: Uint8Array, offset: number): void {
-    const at = this.#host.at;
-    if (at === undefined) throw new LinuxError(EIO);
-    let done = 0;
-    while (done < bytes.byteLength) {
-      const wrote = at.pwrite(fd, bytes.subarray(done), BigInt(offset + done));
-      if (wrote <= 0) throw new LinuxError(EIO);
-      done += wrote;
+  /** Writes every dirty page and empties the cache; a failure leaves the files not yet written cached and dirty. */
+  flushAllAndInvalidate(): void {
+    for (const key of [...this.#cached]) {
+      const extents = this.#cache.collectDirtyExtents(key);
+      if (extents.length > 0) this.#writeBack(key, extents, "none");
+      this.#evict(key);
     }
+  }
+
+  #keyOf(fd: FileDescriptor): string {
+    let key = this.#identities.get(fd);
+    if (key === undefined) {
+      key = identityOf(this.#host.fs.fstat(fd));
+      this.#identities.set(fd, key);
+    }
+    return key;
+  }
+
+  #evict(key: string): void {
+    this.#cache.remove(key);
+    this.#cached.delete(key);
+    this.#writers.delete(key);
+  }
+
+  #writeBack(key: string, extents: readonly DirtyExtent[], sync: WasiFlushSync, syncFd?: FileDescriptor): void {
+    const writer = this.#writers.get(key);
+    // Pages turn dirty only through a cached write, which records its descriptor; without one nothing can write them.
+    if (this.#io === undefined || writer === undefined) throw new LinuxError(EIO);
+    this.#io.writeBack(writeChunks(key, writer, extents), syncKind(sync), syncFd);
   }
 }

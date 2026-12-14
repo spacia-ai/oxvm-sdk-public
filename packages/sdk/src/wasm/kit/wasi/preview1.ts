@@ -63,9 +63,9 @@ export function preview1(
   preopens: readonly Preopen[] = [ROOT_PREOPEN],
   fileCacheOptions?: WasiFileCacheOptions,
 ): Run {
-  const fileCache = new WasiFileCache(host, fileCacheOptions);
+  const fileCache = new WasiFileCache(host, fileCacheOptions, host.at !== undefined && preopens.some(preopen => preopen.exclusive === true));
   const table = new DescriptorTable(LIMITS.descriptors, fd => {
-    try { fileCache.flushAndEvict(fd); } finally { host.fs.close(fd); }
+    try { fileCache.release(fd); } finally { host.fs.close(fd); }
   });
   const context = new WasiContext(host, memory, table, fileCache);
   const streamsOf = [[stdio.stdin, terminals.stdin], [stdio.stdout, terminals.stdout], [stdio.stderr, terminals.stderr]] as const;

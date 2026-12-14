@@ -38,16 +38,21 @@ export function pathFunctions(context: WasiContext): Readonly<Record<string, Imp
       const flags = openFlags(oflags, base, fdflags, (lookup & LOOKUP_SYMLINK_FOLLOW) !== 0);
       const at = context.at, compound = moduleFileOperations(at);
       const mode = (oflags & OFLAG.creat) !== 0 ? 0o666 : 0, resolve = dir.confined ? CONFINED : 0;
-      let opened, fileMode;
+      let opened, fileMode, stat;
       if (compound !== undefined) {
         ({ fd: opened, mode: fileMode } = compound.openatMode(dir.host, name, flags, mode, resolve));
       } else {
         opened = at.openat(dir.host, name, flags, mode, resolve);
-        try { fileMode = context.host.fs.fstat(opened).mode; }
+        try { stat = context.host.fs.fstat(opened); fileMode = stat.mode; }
         catch (error) { context.host.fs.close(opened); throw error; }
       }
       const type = filetypeOf(fileMode);
       const kind = type === FILETYPE.regularFile ? "regularFile" : type === FILETYPE.directory ? "directory" : "file";
+      // Every regular file of a caching run is known by identity, so its descriptors share one cached view.
+      if (kind === "regularFile") {
+        try { context.fileCache.track(opened, stat); }
+        catch (error) { context.host.fs.close(opened); throw error; }
+      }
       const exclusive = (dir.kind !== "stream" && dir.exclusive === true) || context.fileCache.defaultExclusive;
       const cacheable = exclusive && kind === "regularFile"
         && (flags & (LINUX.O_APPEND | LINUX.O_SYNC | LINUX.O_DSYNC | LINUX.O_NONBLOCK)) === 0;
