@@ -170,6 +170,7 @@ export class MemoryFile implements FileSystemFileHandle {
   readonly #journal: string[] | undefined;
   readonly #writeFailure: () => DOMException | undefined;
   readonly #quota: MemoryQuota | undefined;
+  #lastModified = Date.now();
 
   constructor(
     name: string,
@@ -218,7 +219,7 @@ export class MemoryFile implements FileSystemFileHandle {
 
   async getFile(): Promise<File> {
     await Promise.resolve();
-    return new File([this.#contents.slice()], this.name);
+    return new File([this.#contents.slice()], this.name, { lastModified: this.#lastModified });
   }
 
   async createWritable(options?: FileSystemCreateWritableOptions): Promise<FileSystemWritableFileStream> {
@@ -268,6 +269,7 @@ export class MemoryFile implements FileSystemFileHandle {
   #replace(contents: Uint8Array<ArrayBuffer>, holding: boolean): void {
     const charged = holding ? Math.max(this.#charged, contents.byteLength) : contents.byteLength;
     this.#quota?.change(charged - this.#charged);
+    this.#lastModified = Date.now();
     this.#charged = charged;
     this.#contents = contents;
   }

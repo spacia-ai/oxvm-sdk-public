@@ -4,6 +4,7 @@ import type { ProcessAttachmentState } from "./userspace-worker-attachments.js";
 import type { CoreRunExit } from "../core-abi.js";
 import type { UserspaceRunResult } from "../userspace-abi.js";
 import type { Core } from "./control/core.js";
+import type { AotRuntime } from "./control/aot-runtime.js";
 import type { JitRuntime } from "./control/jit-runtime.js";
 import type { UserspaceRootPersistence } from "./userspace-root-persistence.js";
 import type { UserspaceWorkspacePersistence } from "./userspace-workspace-persistence.js";
@@ -25,6 +26,7 @@ export interface RuntimeState {
   readonly core: Core;
   readonly memory: WebAssembly.Memory;
   readonly jitRuntime: JitRuntime;
+  readonly aotRuntime: AotRuntime;
   readonly checkpoints: UserspaceCheckpoints;
   readonly rootTreeSha256: string | undefined;
   readonly workspaceBaseSha256: string | undefined;
@@ -67,7 +69,7 @@ export interface RuntimeState {
   lastException: Extract<CoreRunExit, { readonly kind: "exception" }>["exception"] | undefined;
 }
 /** The parts of a runtime its Wasm instantiation produces (`userspace-runtime.ts`). */
-export type RuntimeBinding = Pick<RuntimeState, "instance" | "core" | "memory" | "jitRuntime" | "checkpoints">;
+export type RuntimeBinding = Pick<RuntimeState, "instance" | "core" | "memory" | "jitRuntime" | "aotRuntime" | "checkpoints">;
 
 /** A freshly mounted runtime with zeroed worker counters. */
 export function newRuntimeState(

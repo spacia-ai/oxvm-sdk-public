@@ -37,6 +37,31 @@ it("uses live Linux guest CPU and memory values rather than browser hardware", (
   expect(() => os.cpus()).toThrow("CPU");
 });
 
+it("computes os.availableParallelism from live Linux affinity, online CPUs, and cgroup quotas", () => {
+  const sources = new Map<string, string>([
+    ["/proc/stat", "cpu 0 0 0 0 0 0 0 0\ncpu0 0 0 0 0 0 0 0 0\ncpu1 0 0 0 0 0 0 0 0\ncpu2 0 0 0 0 0 0 0 0\ncpu3 0 0 0 0 0 0 0 0\n"],
+    ["/proc/self/status", "Name:\tnode\nCpus_allowed:\tf\nCpus_allowed_list:\t0-3\n"],
+    ["/proc/self/cgroup", "0::/\n"],
+  ]);
+  const os = createNodeOs({ readFileSync(path) {
+    const source = sources.get(path);
+    if (source === undefined) throw Object.assign(new Error("missing"), { code: "ENOENT" });
+    return source;
+  } }, {});
+  expect(os.availableParallelism()).toBe(4);
+  expect(Number(os.availableParallelism)).toBe(4);
+  sources.set("/proc/self/status", "Name:\tnode\nCpus_allowed:\t5\n");
+  expect(os.availableParallelism()).toBe(2);
+  sources.set("/proc/self/status", "Name:\tnode\nCpus_allowed:\tf\n");
+  sources.set("/proc/self/cgroup", "0::/service/worker\n");
+  sources.set("/sys/fs/cgroup/service/worker/cpu.max", "max 100000\n");
+  sources.set("/sys/fs/cgroup/service/cpu.max", "250000 100000\n");
+  sources.set("/sys/fs/cgroup/cpu.max", "max 100000\n");
+  expect(os.availableParallelism()).toBe(2);
+  sources.set("/sys/fs/cgroup/service/worker/cpu.max", "50000 100000\n");
+  expect(os.availableParallelism()).toBe(1);
+});
+
 it("keeps environment-based temporary directories live and propagates Linux read errors", () => {
   const error = Object.assign(new Error("denied"), { code: "EACCES" });
   const env: Record<string, string> = { TMPDIR: "/workspace/tmp/" };

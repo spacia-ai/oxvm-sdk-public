@@ -27,9 +27,11 @@ export function requiresClearException(operation: string, runtime: "node" | "bun
     case "napi_create_bigint_int64": case "napi_create_bigint_uint64": return runtime === "bun";
     case "napi_create_bigint_words": return runtime === "node";
     case "napi_create_function": case "napi_define_class": case "napi_define_properties":
+    case "oxvm_define_class_batch": case "oxvm_define_properties_batch":
     case "napi_get_property_names": case "napi_get_all_property_names":
     case "napi_set_property": case "napi_has_property": case "napi_get_property": case "napi_delete_property": case "napi_has_own_property":
     case "napi_set_named_property": case "napi_has_named_property": case "napi_get_named_property":
+    case "oxvm_get_named_properties_batch": case "oxvm_set_named_properties_batch":
     case "napi_set_element": case "napi_has_element": case "napi_get_element": case "napi_delete_element":
     case "napi_object_freeze": case "napi_object_seal": case "napi_get_array_length": case "napi_strict_equals": case "napi_get_prototype":
     case "napi_call_function": case "napi_new_instance": case "napi_instanceof":

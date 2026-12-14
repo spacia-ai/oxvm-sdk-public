@@ -84,6 +84,23 @@ export class PathStatCache {
     }
   }
 
+  /**
+   * Whether unlinking an uncached `path` could alias any cached entry other than `parentPath(path)`:
+   * true if a cached entry lies beneath `path/` (symlinked directory), lives in another directory
+   * path (possible symlinked parent alias), or has `links > 1` (hard link in the same directory).
+   */
+  couldAliasUnlink(path: string): boolean {
+    const parent = parentPath(path);
+    const prefix = path === "/" ? "/" : `${path}/`;
+    for (const [name, entry] of this.#entries) {
+      if (name === parent) continue;
+      if (name.startsWith(prefix) || parentPath(name) !== parent || entry.stat.links > 1n) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   get size(): number {
     return this.#entries.size;
   }

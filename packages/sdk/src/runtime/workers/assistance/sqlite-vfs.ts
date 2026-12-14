@@ -1,4 +1,5 @@
 import type { LinuxFileStat, LinuxSyncFiles } from "../../../js-process-types.js";
+import type { BufferedPosixFs } from "../../../wasm/kit/buffered-fs.js";
 import { descriptor, LinuxError } from "../../js-process/codec.js";
 import { WASI, wasiErrno } from "../../../wasm/kit/wasi/errno.ts";
 
@@ -89,6 +90,48 @@ export function sqliteFileHostFromLinux(files: LinuxSyncFiles, cwd: () => string
     readlink: path => files.readlink(path),
     utimes: (path, atimeMs, mtimeMs, follow) => {
       files.utimes(path, toTimestamp(atimeMs), toTimestamp(mtimeMs), { followLinks: follow });
+    },
+  };
+}
+
+/**
+ * Adapts a confined `BufferedPosixFs` (`mode: "exclusive" | "write-through"`) to `SqliteFileHost`
+ * for explicit Wasm SQLite modules backed by a decoupled OPFS dirty-page module volume (OBL-28).
+ */
+export function sqliteFileHostFromBufferedFs(buffered: BufferedPosixFs, cwd: () => string): SqliteFileHost {
+  const rootPrefix = buffered.root === "/" ? "" : buffered.root.replace(/\/+$/u, "");
+  const relativePath = (path: string): string => {
+    if (rootPrefix.length === 0) return path;
+    if (path === rootPrefix) return "/";
+    if (path.startsWith(`${rootPrefix}/`)) return path.slice(rootPrefix.length);
+    return path;
+  };
+  return {
+    getcwd: cwd,
+    open: (path, flags, mode) => buffered.open(relativePath(path), flags, mode),
+    close: fd => { buffered.close(descriptor(fd)); },
+    pread: (fd, count, offset) => {
+      const out = new Uint8Array(count);
+      const read = buffered.read(descriptor(fd), out, 0, count, Number(offset));
+      return read === count ? out : out.subarray(0, read);
+    },
+    pwrite: (fd, bytes, offset) => buffered.write(descriptor(fd), bytes, 0, bytes.byteLength, Number(offset)),
+    ftruncate: (fd, length) => { buffered.ftruncate(descriptor(fd), Number(length)); },
+    fsync: fd => { buffered.fsync(descriptor(fd)); },
+    stat: path => toSqliteStat(buffered.stat(relativePath(path))),
+    lstat: path => toSqliteStat(buffered.lstat(relativePath(path))),
+    fstat: fd => toSqliteStat(buffered.fstat(descriptor(fd))),
+    unlink: path => { buffered.unlink(relativePath(path)); },
+    rmdir: path => { buffered.rmdir(relativePath(path)); },
+    mkdir: (path, mode) => { buffered.mkdir(relativePath(path), { mode }); },
+    chmod: (path, mode) => { buffered.chmod(relativePath(path), mode); },
+    fchmod: (fd, mode) => { buffered.fchmod(descriptor(fd), mode); },
+    readlink: path => buffered.readlink(relativePath(path)),
+    utimes: (path, atimeMs, mtimeMs) => {
+      const now = Date.now();
+      const accessed = new Date(typeof atimeMs === "number" ? atimeMs : now);
+      const modified = new Date(typeof mtimeMs === "number" ? mtimeMs : now);
+      buffered.utimes(relativePath(path), accessed, modified);
     },
   };
 }

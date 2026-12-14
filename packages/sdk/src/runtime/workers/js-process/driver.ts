@@ -14,8 +14,8 @@ import {
 } from "../../js-process/native-abi.js";
 import {
   JS_CHILD_SERVICES_VERSION,
+  JS_COMPOUND_READ_DIR_STAT,
   JS_COMPOUND_READ_FILE,
-  JS_COMPOUND_REMOVE_TREE,
   JS_DETACHED_SPAWN,
   JS_DETACHED_SPAWN_VERSION,
   JS_FILE_BATCH,
@@ -26,6 +26,7 @@ import {
   JS_MAX_OPERATION,
   JS_PROCESS_PROTOCOL_VERSION,
   JS_SLEEP_UNTIL,
+  JS_SOCKET_RECV_DRAIN,
   jsMailboxAttention,
   postOwnedPayload,
   protocol,
@@ -98,6 +99,7 @@ interface Running {
 /** Notices one reconcile takes at most; the rest stay pending work for the next. */
 const NOTICES_PER_RECONCILE = 64;
 const NEXT_SIGNAL_NOTICE = encodeCommandNoticeRequest();
+const EMPTY_REPLY_PAYLOAD = new Uint8Array(0);
 
 /** A module launch as it crosses into the frame: the copies without compiled modules, which never cross the frame
  * boundary, and each artifact's copy key, so the broker compiles each core module once per VM (ADR 0028). */
@@ -130,7 +132,19 @@ export class JsProcessWorkers {
   readonly #launches = new Map<number, { readonly url: string | undefined; readonly launch: RunnerHostLaunch | undefined; readonly lease: ModuleLease | undefined }>();
   #notices: AttentionNotices | undefined;
   #token = 0;
+  #guestActive = false;
   constructor(readonly ports: Ports) {}
+  /** Updates whether the Userspace worker is actively stepping guest ELF slices; when idle, native
+   * processes skip redundant cross-origin `attentionPort.postMessage(null)` wakeups (SL-13). */
+  setGuestActive(active: boolean): void {
+    if (this.#guestActive === active) return;
+    this.#guestActive = active;
+    for (const task of this.#running.values()) {
+      if (task.isolation === "native" && !task.closing && task.syncPort !== undefined) {
+        task.syncPort.postMessage({ version: JS_PROCESS_PROTOCOL_VERSION, type: "attention", active });
+      }
+    }
+  }
   register(worker: string): number {
     const url = new URL(worker);
     if (url.origin !== self.location.origin || !["http:", "https:"].includes(url.protocol)) throw new VMError("FEATURE_NOT_AVAILABLE", "JS processes require same-origin workers and cross-origin isolation");
@@ -283,20 +297,21 @@ export class JsProcessWorkers {
   #reply(task: Running, reply: JSCompletion): void {
     const sync = task.pending.get(reply.sequence); if (sync === undefined) protocol("Unexpected JS completion sequence"); task.pending.delete(reply.sequence);
     if (task.isolation === "native") {
+      const payload = reply.payload.byteLength === 0 ? EMPTY_REPLY_PAYLOAD : reply.payload;
+      const send = (target: MessagePort, type: "reply" | "relayed-reply"): void => {
+        const message = { version: JS_PROCESS_PROTOCOL_VERSION, type, sequence: reply.sequence,
+          errno: reply.errno, value: reply.value, payload };
+        if (payload.byteLength === 0) target.postMessage(message);
+        else postOwnedPayload(target, message, payload);
+      };
       if (sync) {
         if (task.syncPort === undefined) protocol("Native sync reply port is absent");
-        const message = { version: JS_PROCESS_PROTOCOL_VERSION, type: "reply", sequence: reply.sequence,
-          errno: reply.errno, value: reply.value, payload: reply.payload };
-        postOwnedPayload(task.syncPort, message, reply.payload);
+        send(task.syncPort, "reply");
       } else if (task.signalFenced || reply.errno === 4) {
         if (task.syncPort === undefined) protocol("Native sync reply port is absent");
-        const message = { version: JS_PROCESS_PROTOCOL_VERSION, type: "relayed-reply", sequence: reply.sequence,
-          errno: reply.errno, value: reply.value, payload: reply.payload };
-        postOwnedPayload(task.syncPort, message, reply.payload);
+        send(task.syncPort, "relayed-reply");
       } else {
-        const message = { version: JS_PROCESS_PROTOCOL_VERSION, type: "reply", sequence: reply.sequence,
-          errno: reply.errno, value: reply.value, payload: reply.payload };
-        postOwnedPayload(task.port, message, reply.payload);
+        send(task.port, "reply");
       }
       return;
     }
@@ -321,8 +336,9 @@ export class JsProcessWorkers {
     if (task.isolation === "native" && value["sync"] && task.syncPort === undefined) protocol("Native sync reply port is absent");
     const sequence = integer(value["sequence"], "JS request sequence", 1, 0x7fff_ffff);
     const operation = integer(value["operation"], "JS operation", 0, JS_MAX_OPERATION);
-    const isCompoundFile = operation >= JS_COMPOUND_READ_FILE && operation <= JS_COMPOUND_REMOVE_TREE;
+    const isCompoundFile = operation >= JS_COMPOUND_READ_FILE && operation <= JS_COMPOUND_READ_DIR_STAT;
     if (operation > task.maxOperation && operation !== JS_FILE_BATCH && !isCompoundFile
+      && operation !== JS_SOCKET_RECV_DRAIN
       && !(operation === JS_DETACHED_SPAWN && task.detachedSpawnVersion !== undefined)
       && !(operation === JS_SLEEP_UNTIL && task.timerServicesVersion !== undefined)) protocol("Unadvertised JS operation");
     if (sequence !== task.sequence + 1 || task.closing || task.pending.size >= 38 + threadAllowance(task.threadWaits + (operation === THREAD_WAIT_OPERATION ? 1 : 0))) protocol("Invalid JS operation sequence or lifecycle");
@@ -342,6 +358,7 @@ export class JsProcessWorkers {
       if (reply.generation !== task.request.generation || reply.id !== task.request.id || reply.pid !== task.request.pid) {
         protocol("JS completion process mismatch");
       }
+      if (reply.sequence !== sequence) protocol("Inline JS completion sequence mismatch");
       this.#reply(task, reply);
     } else if (immediate.submitErrno !== 0 && taskActive) {
       this.#reply(task, { ...task.request, sequence, errno: immediate.submitErrno, value: 0n, payload: new Uint8Array() });
@@ -485,6 +502,7 @@ export class JsProcessWorkers {
                 ...(detachedSpawnVersion === undefined ? {} : { detachedSpawnVersion }),
                 ...(timerServicesVersion === undefined ? {} : { timerServicesVersion }),
                 ...(transforms === undefined ? {} : { transforms }) }, syncChannel === undefined ? [channel.port2] : [channel.port2, syncChannel.port2]);
+              syncChannel?.port1.postMessage({ version: JS_PROCESS_PROTOCOL_VERSION, type: "attention", active: this.#guestActive });
             } catch (error) { fail(error); }
           };
           // A trial load runs no application code, so it neither needs nor feeds the transform cache (ADR 0026).

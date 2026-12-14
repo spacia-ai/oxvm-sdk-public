@@ -154,3 +154,26 @@ it("serves readdir via compound ReadDir (65562) and streams fallback getdents + 
   expect(submitted).toEqual([65562, 217, 217, 3]);
 });
 
+
+it.each([5, 125])("preserves getdents error %i when closing its transferred descriptor also fails", async errno => {
+  const submitted: number[] = [];
+  const abort = new AbortController();
+  const service = createNativeFileService({
+    sync() { throw new Error("unexpected synchronous request"); },
+    call(operation, signal) {
+      submitted.push(operation.number);
+      if (operation.number === 65562) return Promise.resolve(operation.decode({ value: 8n, bytes: Uint8Array.of(1) }));
+      if (operation.number === 217) {
+        expect(signal).toBe(abort.signal);
+        if (errno === 125) abort.abort();
+        return Promise.reject(new LinuxError(errno));
+      }
+      expect(operation.number).toBe(3);
+      expect(signal).toBeUndefined();
+      return Promise.reject(new LinuxError(9));
+    },
+  });
+  const result = await service.call({ kind: "readdir", path: "/tmp/dir" }, abort.signal);
+  expect(submitted).toEqual([65562, 217, 3]);
+  expect(result).toMatchObject({ kind: "error", errno });
+});

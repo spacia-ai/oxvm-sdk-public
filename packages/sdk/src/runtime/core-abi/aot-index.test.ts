@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { CoreAbiError } from "../core-abi.js";
-import { decodeAotIndex } from "./aot-index.js";
+import { decodeAotIndex, decodeAotMemberSpans } from "./aot-index.js";
 
 function fixture(): Uint8Array {
   const sourceOffset = 64;
@@ -67,7 +67,7 @@ describe("AOT binary index", () => {
       view.setUint8(159, capabilityRevision);
       expect(decodeAotIndex(bytes).members[0]?.capabilityRevision).toBe(capabilityRevision);
     }
-    for (const [version, capability] of [[1, 1], [2, 2], [2, 255], [3, 0]]) {
+    for (const [version, capability] of [[1, 1], [2, 2], [2, 255], [3, 2], [4, 0]]) {
       const bytes = fixture();
       const view = new DataView(bytes.buffer);
       if (version === undefined || capability === undefined) throw new Error("missing fixture");
@@ -75,6 +75,25 @@ describe("AOT binary index", () => {
       view.setUint8(159, capability);
       expect(() => decodeAotIndex(bytes)).toThrow(CoreAbiError);
     }
+
+    const v3 = fixture();
+    const v3View = new DataView(v3.buffer);
+    v3View.setUint16(4, 3, true);
+    v3View.setUint8(48, 1); // userspace
+    v3View.setUint8(49, 0x07); // flatWindowMode + smpCoherent + sharedMemory
+    v3View.setUint8(159, 1);
+    const decodedV3 = decodeAotIndex(v3);
+    expect(decodedV3.executionMode).toBe("userspace");
+    expect(decodedV3.flatWindowMode).toBe(true);
+    expect(decodedV3.smpCoherent).toBe(true);
+    expect(decodedV3.sharedMemory).toBe(true);
+
+    const badMode = v3.slice();
+    badMode[48] = 2;
+    expect(() => decodeAotIndex(badMode)).toThrow(CoreAbiError);
+    const badFlags = v3.slice();
+    badFlags[49] = 0x08;
+    expect(() => decodeAotIndex(badFlags)).toThrow(CoreAbiError);
   });
   it("decodes exact source, pack, member, and span identity", () => {
     const index = decodeAotIndex(fixture());
@@ -100,6 +119,20 @@ describe("AOT binary index", () => {
     const corrupt = fixture();
     corrupt[corrupt.byteLength - 1] = 0xcc;
     expect(() => decodeAotIndex(corrupt)).toThrow(/fingerprint/u);
+    expect(() => decodeAotIndex(corrupt, { includeSpans: false })).toThrow(/fingerprint/u);
+  });
+
+  it("validates spans in place without allocating objects when includeSpans is false and decodes single members lazily", () => {
+    const raw = fixture();
+    const eager = decodeAotIndex(raw);
+    const lean = decodeAotIndex(raw, { includeSpans: false });
+    expect(lean.sources).toEqual(eager.sources);
+    expect(lean.packs).toEqual(eager.packs);
+    expect(lean.members).toHaveLength(1);
+    expect(lean.members[0]?.spans).toEqual([]);
+    expect(lean.members[0]?.entryOffset).toBe(eager.members[0]?.entryOffset);
+    expect(decodeAotMemberSpans(raw, 0)).toEqual(eager.members[0]?.spans);
+    expect(() => decodeAotMemberSpans(raw, 1)).toThrow(CoreAbiError);
   });
 });
 

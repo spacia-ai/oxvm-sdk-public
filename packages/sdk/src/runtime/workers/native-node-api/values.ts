@@ -16,7 +16,7 @@ import { nativeIsArrayBuffer, nativeIsDataView, nativeIsDetachedArrayBuffer, nat
 import { createNativeError, NativeErrorCodeFailure, NapiFailure, requiresClearException, thrownNativeError, type NativeStatus } from "./errors.js";
 import { allPropertyNames } from "./property-names.js";
 import { nativeObjectWithProperties, nativeSetPrototype } from "./experimental.js";
-import { nativeSetOneOperation } from "./versions.js";
+import { nativeSetFourOperation, nativeSetOneOperation } from "./versions.js";
 import { createNativeBufferFromArrayBuffer, createNativeDataView, createNativeTypedArray, detachNativeArrayBuffer, nativeArrayBuffer, nativeDataView, nativeSetThreeOperation, nativeSetTwoOperation } from "./arraybuffers.js";
 import { nativeIsProxy } from "../../proxy-brand.js";
 
@@ -48,6 +48,34 @@ const classHas: unknown = Reflect.get(WeakSet.prototype, "has"), classAdd: unkno
 function object(value: unknown): object { if ((typeof value !== "object" || value === null) && typeof value !== "function") throw new NapiFailure(2); return value; }
 function key(value: unknown): PropertyKey { if (typeof value !== "string" && typeof value !== "symbol") throw new NapiFailure(4); return value; }
 function scalar(value: bigint | undefined, name: string): number { if (value === undefined || value < 0n || value > 0xffff_ffffn) protocol(`Invalid native ${name}`); return integer(Number(value), name, 0, 0xffff_ffff); }
+
+const HANDLE_KEY_SENTINEL = 0xffff_ffff;
+
+/** Decodes length-prefixed UTF-8 strings from an operation-set-4 batch payload with exact bounds checks. */
+function decodeBatchNames(bytes: Uint8Array, count: number, allowSentinel: boolean, withHeader: boolean): { readonly header: string | undefined; readonly names: readonly (string | undefined)[] } {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let offset = 0;
+  const readString = (sentinelAllowed: boolean): string | undefined => {
+    if (offset + 4 > bytes.byteLength) protocol("Truncated native batch string length");
+    const length = view.getUint32(offset, true);
+    offset += 4;
+    if (length === HANDLE_KEY_SENTINEL) {
+      if (!sentinelAllowed) protocol("Unexpected handle sentinel in native batch string");
+      return undefined;
+    }
+    if (length > bytes.byteLength - offset) protocol("Truncated native batch string bytes");
+    const decoded = decodeNativeString(bytes.subarray(offset, offset + length), "utf8");
+    offset += length;
+    return decoded;
+  };
+  const header = withHeader ? readString(false) : undefined;
+  const names: (string | undefined)[] = [];
+  for (let index = 0; index < count; index += 1) {
+    names.push(readString(allowSentinel));
+  }
+  if (offset !== bytes.byteLength) protocol("Trailing bytes in native batch string payload");
+  return { header, names };
+}
 
 /** Values belong to one admitted process. Linux policy and native pointers stay in Rust/guest memory. */
 export class NativeValues {
@@ -178,6 +206,7 @@ export class NativeValues {
     // A host of an earlier set forwards these names only to have them refused (its unserved list).
     if (this.#operationSet < 2 && nativeSetTwoOperation(operation)) throw new VMError("FEATURE_NOT_AVAILABLE", `Unsupported Node-API operation: ${operation}`, { lateFailure: "unsupported-node-api", subject: operation });
     if (this.#operationSet < 3 && nativeSetThreeOperation(operation)) throw new VMError("FEATURE_NOT_AVAILABLE", `Unsupported Node-API operation: ${operation}`, { lateFailure: "unsupported-node-api", subject: operation });
+    if (this.#operationSet < 4 && nativeSetFourOperation(operation)) throw new VMError("FEATURE_NOT_AVAILABLE", `Unsupported Node-API operation: ${operation}`, { lateFailure: "unsupported-node-api", subject: operation });
     const ok = (...values: bigint[]): NativeResult => ({ status: 0, args: values.length === 0 ? [0n] : values, bytes: empty });
     const result = (value: unknown): NativeResult => ok(this.add(value));
     const at = (index: number): unknown => { const handle = args[index]; if (handle === undefined) protocol("Missing Node-API argument"); return this.get(handle); };
@@ -385,13 +414,25 @@ export class NativeValues {
           return result(nativeApply(fn, at(0), argumentsFrom(2)));
         }
         case "napi_define_class":
-        case "napi_define_properties": {
-          if (args.length < 2 || args.length > 4096 || args.length !== 2 + number(1) * 6 || (operation === "napi_define_properties" && bytes.byteLength !== 0)) protocol("Invalid native property argument shape");
+        case "napi_define_properties":
+        case "oxvm_define_class_batch":
+        case "oxvm_define_properties_batch": {
+          const isBatch = operation === "oxvm_define_class_batch" || operation === "oxvm_define_properties_batch";
+          const isClass = operation === "napi_define_class" || operation === "oxvm_define_class_batch";
+          if (args.length < 2 || args.length > 4096 || args.length !== 2 + number(1) * 6 || (!isBatch && !isClass && bytes.byteLength !== 0)) protocol("Invalid native property argument shape");
           pending();
-          const callbacks = operation === "napi_define_class" ? [refId(0)] : [];
-          for (let index = 0; index < number(1); index++) {
+          const count = number(1);
+          const batchNames = isBatch ? decodeBatchNames(bytes, count, true, isClass) : undefined;
+          const callbacks = isClass ? [refId(0)] : [];
+          for (let index = 0; index < count; index++) {
             const offset = 2 + index * 6;
-            at(offset); number(offset + 5);
+            const inlineName = batchNames?.names[index];
+            if (inlineName !== undefined) {
+              if (refId(offset) !== 0n) protocol("Invalid inline property key handle in batch");
+            } else {
+              at(offset);
+            }
+            number(offset + 5);
             if (refId(offset + 4) !== 0n) at(offset + 4);
             for (let kind = 1; kind <= 3; kind++) {
               const callback = refId(offset + kind);
@@ -399,20 +440,50 @@ export class NativeValues {
             }
           }
           this.#callbacks.validateAll(callbacks);
-          const receivers = operation === "napi_define_class" && this.#runtime === "node" ? new ClassReceivers<object>() : undefined;
-          const target = operation === "napi_define_class" ? this.#function(refId(0), name(), receivers === undefined ? undefined : { kind: "constructor", receivers }) : object(at(0));
-          for (let index = 0; index < number(1); index++) {
+          const className = isBatch ? (batchNames?.header ?? "") : name();
+          const receivers = isClass && this.#runtime === "node" ? new ClassReceivers<object>() : undefined;
+          const target = isClass ? this.#function(refId(0), className, receivers === undefined ? undefined : { kind: "constructor", receivers }) : object(at(0));
+          for (let index = 0; index < count; index++) {
             const offset = 2 + index * 6, method = refId(offset + 1), getter = refId(offset + 2), setter = refId(offset + 3), attributes = number(offset + 5);
-            const property = key(at(offset));
-            const destination = operation === "napi_define_class" && (attributes & 1024) === 0 ? object(nativeGetProperty(target, "prototype")) : target;
+            const inlineName = batchNames?.names[index];
+            const property = inlineName !== undefined ? inlineName : key(at(offset));
+            const destination = isClass && (attributes & 1024) === 0 ? object(nativeGetProperty(target, "prototype")) : target;
             const descriptor: PropertyDescriptor = { enumerable: (attributes & 2) !== 0, configurable: (attributes & 4) !== 0 };
             if (getter !== 0n || setter !== 0n) {
               if (getter !== 0n) descriptor.get = this.#function(getter, "");
               if (setter !== 0n) descriptor.set = this.#function(setter, "");
-            } else { descriptor.writable = (attributes & 1) !== 0; descriptor.value = method !== 0n ? this.#function(method, operation === "napi_define_class" && (attributes & 1024) === 0 && typeof property === "string" ? property : "", receivers !== undefined && (attributes & 1024) === 0 ? { kind: "method", receivers } : undefined) : args[offset + 4] === 0n ? undefined : at(offset + 4); }
+            } else { descriptor.writable = (attributes & 1) !== 0; descriptor.value = method !== 0n ? this.#function(method, isClass && (attributes & 1024) === 0 && typeof property === "string" ? property : "", receivers !== undefined && (attributes & 1024) === 0 ? { kind: "method", receivers } : undefined) : args[offset + 4] === 0n ? undefined : at(offset + 4); }
             nativeDefineProperty(destination, property, descriptor);
           }
           return result(target);
+        }
+        case "oxvm_get_named_properties_batch": {
+          shape(2, true);
+          const count = number(1);
+          if (count === 0 || count > 4096) protocol("Invalid native batch get count");
+          const { names } = decodeBatchNames(bytes, count, false, false);
+          const target = boxed(at(0));
+          const handles: bigint[] = [];
+          for (const propName of names) {
+            if (propName === undefined) protocol("Missing native batch property name");
+            handles.push(this.add(nativeGetProperty(target, propName)));
+          }
+          return { status: 0, args: handles, bytes: empty };
+        }
+        case "oxvm_set_named_properties_batch": {
+          if (args.length < 2 || args.length > 4096) protocol("Invalid native batch set argument shape");
+          pending();
+          const count = args.length - 1;
+          const { names } = decodeBatchNames(bytes, count, false, false);
+          const target = boxed(at(0));
+          const values: unknown[] = [];
+          for (let index = 0; index < count; index += 1) values.push(at(1 + index));
+          for (let index = 0; index < count; index += 1) {
+            const propName = names[index];
+            if (propName === undefined) protocol("Missing native batch property name");
+            nativeSetProperty(target, propName, values[index]);
+          }
+          return ok();
         }
         case "napi_create_reference": shape(2); return ok(this.#reference(at(0), number(1)));
         case "napi_delete_reference": shape(1); this.#forgetFinalizer(this.#references.delete(refId(0), this.#currentEnvironment)); return ok();

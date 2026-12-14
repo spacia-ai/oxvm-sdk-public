@@ -73,6 +73,7 @@ export interface PreparedUserspaceRootfs {
   readonly nativeUtilities?: NativeUtilitySuite;
   readonly update?:{readonly id:string;readonly version:string};
   readonly snapshots?:readonly PreparedShippedListing[];
+  readonly aot?: PreparedSystemAot;
   readonly identity?: PreparedImageIdentity;
   readonly id: string;
   readonly version: string;
@@ -224,7 +225,7 @@ function decodeNonnegativeNumber(value: unknown, label: string): number {
 
 export function decodePreparedUserspaceRootfs(value: unknown): PreparedUserspaceRootfs {
   const rootfs = record(value, "prepared Userspace rootfs");
-  exactKeys(rootfs, ["id", "version", "cpuProfile", "rootTreeSha256", "fileCount", "totalBytes", "metadata", "runtimes"], ["workspaceBaseSha256", "workspace", "identity", "snapshots", "update", "nativeUtilities"]);
+  exactKeys(rootfs, ["id", "version", "cpuProfile", "rootTreeSha256", "fileCount", "totalBytes", "metadata", "runtimes"], ["workspaceBaseSha256", "workspace", "identity", "snapshots", "update", "nativeUtilities", "aot"]);
   if (rootfs["workspace"] !== undefined && rootfs["workspaceBaseSha256"] === undefined) {
     throw new VMError("PROTOCOL_ERROR", "prepared workspace details require the verified workspace base");
   }
@@ -252,6 +253,7 @@ export function decodePreparedUserspaceRootfs(value: unknown): PreparedUserspace
     cpuProfile,
     rootTreeSha256: hash,
     ...(rootfs["snapshots"]===undefined?{}:{snapshots:decodePreparedShippedListings(rootfs["snapshots"])}),
+    ...(rootfs["aot"] === undefined ? {} : { aot: decodePreparedSystemAot(rootfs["aot"]) }),
     ...(rootfs["workspaceBaseSha256"] === undefined
       ? {}
       : { workspaceBaseSha256: decodeSha256(rootfs["workspaceBaseSha256"], "workspace base hash") }),

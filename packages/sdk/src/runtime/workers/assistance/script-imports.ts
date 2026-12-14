@@ -4,8 +4,79 @@ import { traverseModule, printModule } from "./module-syntax.ts";
 import { applyNextMemoryException, mayApplyNextMemoryException } from "./next-memory.ts";
 import type { LocalModuleFiles } from "./module-files.ts";
 import { lowerAsyncSuper } from "./async-super.js";
+import type { AssistanceCompiler } from "./compiler.ts";
 
 const DEFAULT_IMPORT_NAME = "__oxidevm_importLocal";
+
+export interface ScriptLoweringResult {
+  readonly importName: string;
+  readonly memoryException: boolean;
+  readonly requiresAsyncLowering: boolean;
+  readonly bypassed: boolean;
+  readonly code: string;
+  readonly map: string | undefined;
+}
+
+/** Single-pass Rust/Wasm script lowering when the compiler provides `lowerScript` and no pinned
+ * Next.js memory exception applies; otherwise delegates to the legacy Babel path. */
+export function lowerScriptWithCompiler(
+  compiler: AssistanceCompiler,
+  source: string,
+  filename: string,
+  files?: LocalModuleFiles,
+  lowerEvaluated?: (code: string) => string | undefined,
+  forceParse = false,
+): ScriptLoweringResult {
+  if (compiler.lowerScript === undefined || mayApplyNextMemoryException(filename)) {
+    return lowerScriptImports(source, filename, files, lowerEvaluated, forceParse);
+  }
+  const canBypass = !forceParse
+    && !source.includes(DEFAULT_IMPORT_NAME)
+    && !/\b(?:import|super|async)\b/u.test(source)
+    && (lowerEvaluated === undefined || !/\beval\b/u.test(source));
+  if (canBypass) {
+    return { importName: DEFAULT_IMPORT_NAME, memoryException: false, requiresAsyncLowering: false, bypassed: true, code: source, map: undefined };
+  }
+  const hasEval = lowerEvaluated !== undefined && /\beval\b/u.test(source);
+  const scan = compiler.lowerScript(source, filename, {
+    format: "commonjs",
+    rewriteImport: true,
+    lowerAsync: false,
+    collectEvalLiterals: hasEval,
+  });
+  let spliced = source;
+  let evalChanged = false;
+  if (lowerEvaluated !== undefined && scan.evalLiterals.length !== 0) {
+    const edits: { readonly start: number; readonly end: number; readonly text: string }[] = [];
+    for (const literal of scan.evalLiterals) {
+      const lowered = lowerEvaluated(literal.value);
+      if (lowered !== undefined) {
+        edits.push({ start: literal.start, end: literal.end, text: JSON.stringify(lowered) });
+      }
+    }
+    if (edits.length !== 0) {
+      evalChanged = true;
+      for (const edit of edits.sort((left, right) => right.start - left.start)) {
+        spliced = spliced.slice(0, edit.start) + edit.text + spliced.slice(edit.end);
+      }
+    }
+  }
+  if (!scan.rewritten && !scan.requiresAsyncLowering) {
+    return { importName: scan.importName, memoryException: false, requiresAsyncLowering: false, bypassed: false, code: spliced, map: undefined };
+  }
+  if (evalChanged) {
+    const reparsed = compiler.lowerScript(spliced, filename, {
+      format: "commonjs",
+      rewriteImport: true,
+      lowerAsync: false,
+    });
+    return { importName: reparsed.importName, memoryException: false, requiresAsyncLowering: reparsed.requiresAsyncLowering, bypassed: false, code: reparsed.code, map: reparsed.map };
+  }
+  if (!scan.rewritten) {
+    return { importName: scan.importName, memoryException: false, requiresAsyncLowering: scan.requiresAsyncLowering, bypassed: false, code: source, map: undefined };
+  }
+  return { importName: scan.importName, memoryException: false, requiresAsyncLowering: scan.requiresAsyncLowering, bypassed: false, code: scan.code, map: scan.map };
+}
 
 /** CommonJS import() must never invoke the browser's native module loader. */
 /** `lowerEvaluated` receives the literal source of each direct `eval` call and returns its replacement, or undefined to

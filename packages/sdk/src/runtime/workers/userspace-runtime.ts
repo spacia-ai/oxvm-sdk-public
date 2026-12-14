@@ -7,6 +7,7 @@ import { USERSPACE_API_VERSION } from "../userspace-abi.js";
 import { unsignedWasmPointer } from "../core-abi.js";
 import { USERSPACE_JIT_CACHE_BYTES } from "../jit-cache.js";
 import { createCore } from "./control/core.js";
+import { AotRuntime } from "./control/aot-runtime.js";
 import { JitRuntime } from "./control/jit-runtime.js";
 import { browserJitCompilerHost, JitCompilerClient } from "./control/jit-compiler-client.js";
 import { JitDeferredInstall } from "./control/jit-deferred-install.js";
@@ -84,10 +85,21 @@ export async function instantiateRuntime(compiled: WebAssembly.Module, source: s
   }
   const jitPolicy = userspaceJitEnginePolicy();
   const warmEntries = memoryExport.buffer instanceof ArrayBuffer && warmUserspaceJitEntries();
+  const cacheReleaseId = source.replace(/[^A-Za-z0-9._:-]/gu, "_").slice(-96) || "userspace";
+  const codeCacheScope = {
+    engineReleaseId: cacheReleaseId,
+    jitApiVersion: USERSPACE_API_VERSION,
+    cpuKey: target === "android-arm64" ? "userspace-arm64" : "userspace-x86_64",
+  };
+  const aotRuntime = new AotRuntime({ mode: "userspace", codeCacheScope });
   const jitRuntime = new JitRuntime(
     executionTiming,
-    undefined,
-    new JitDeferredInstall(jitInstall, new JitCompilerClient(browserJitCompilerHost(warmEntries)), jitPolicy.batch),
+    aotRuntime,
+    new JitDeferredInstall(
+      jitInstall,
+      new JitCompilerClient(browserJitCompilerHost(warmEntries, codeCacheScope)),
+      jitPolicy.batch,
+    ),
     onJitDegraded,
     new JitTranslatedInstall(sharedMemory === undefined ? undefined : translator(warmUserspaceJitEntries())),
   );
@@ -104,7 +116,7 @@ export async function instantiateRuntime(compiled: WebAssembly.Module, source: s
   const checkpoints = new UserspaceCheckpoints({ instance: loaded, memory: memoryExport }, () => {
     jitRuntime.invalidate(); jitRuntime.clearCatalogBindings(core);
   });
-  return { instance: loaded, core, memory: memoryExport, jitRuntime, checkpoints };
+  return { instance: loaded, core, memory: memoryExport, jitRuntime, aotRuntime, checkpoints };
 }
 
 function requireMemory(memory: WebAssembly.Memory | undefined): WebAssembly.Memory {

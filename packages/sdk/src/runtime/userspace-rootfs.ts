@@ -78,6 +78,7 @@ export interface UserspaceRootfsManifest {
   readonly nativeUtilities?: NativeUtilitySuite;
   readonly packs?: UserspaceRootfsPacks;
   readonly snapshots?:readonly ManagedImageSnapshot[];
+  readonly aot?: UserspaceRootfsEvidence;
   readonly kind: "linux-user-rootfs";
   readonly id: string;
   readonly version: string;
@@ -126,7 +127,7 @@ export function decodeUserspaceRootfsManifest(
     "sourceDateEpoch", "rootTreeSha256", "fileCount", "totalBytes", "blobs",
     "entries", "runtimes", "provenance", ...(schemaVersion >= 3 ? ["workspaceBaseSha256"] : []), ...(schemaVersion >= 8 && !android ? ["packs"] : []),
     ...(android ? ["androidApi", "pageBytes"] : []),
-  ], [...(schemaVersion >= 5 ? ["resources"] : []),...(schemaVersion >= 7 && !android ? ["snapshots"] : []), ...(schemaVersion >= 9 ? ["nativeUtilities"] : []), ...(android ? ["packs"] : [])]);
+  ], [...(schemaVersion >= 5 ? ["resources"] : []),...(schemaVersion >= 7 && !android ? ["snapshots"] : []), ...(schemaVersion >= 9 ? ["nativeUtilities"] : []), ...(schemaVersion >= 9 && !android ? ["aot"] : []), ...(android ? ["packs"] : [])]);
   if (schemaVersion !== 1 && schemaVersion !== 2 && schemaVersion !== 3 && schemaVersion !== 4 && schemaVersion !== 5 && schemaVersion !== 6 && schemaVersion !== 7 && schemaVersion !== 8 && schemaVersion !== USERSPACE_ROOTFS_SCHEMA && !android) {
     throw protocolError("unsupported Userspace rootfs schema");
   }
@@ -176,7 +177,9 @@ export function decodeUserspaceRootfsManifest(
     schemaVersion,
     ...(source["nativeUtilities"] === undefined ? {} : { nativeUtilities: decodeNativeUtilitySuite(source["nativeUtilities"]) }),
     ...(packs === undefined ? {} : { packs }),
-    ...(source["snapshots"]===undefined?{}:{snapshots:decodeManagedImageSnapshots(source["snapshots"],manifestUrl)}),    ...(schemaVersion >= 5 ? { manifestUrl: new URL(manifestUrl.href) } : {}),
+    ...(source["snapshots"]===undefined?{}:{snapshots:decodeManagedImageSnapshots(source["snapshots"],manifestUrl)}),
+    ...(source["aot"] === undefined ? {} : { aot: decodeEvidence(source["aot"], manifestUrl, "aot") }),
+    ...(schemaVersion >= 5 ? { manifestUrl: new URL(manifestUrl.href) } : {}),
     ...(source["resources"] === undefined ? {} : { resources: decodeResources(source["resources"]) }),
     kind: "linux-user-rootfs",
     id: identifier(source["id"], "id"),
@@ -580,7 +583,8 @@ export function canonicalUserspaceRootfsBytes(
   preencodedEntries?: readonly string[],
 ): Uint8Array<ArrayBuffer> {
   if (manifest.schemaVersion >= 5) {
-    const { manifestUrl, ...signed } = manifest;
+    const { manifestUrl, aot: _aot, ...signed } = manifest;
+    void _aot;
     const base = manifestUrl === undefined ? undefined : new URL(".", manifestUrl);
     const root: Record<string, unknown> = {
       ...signed,

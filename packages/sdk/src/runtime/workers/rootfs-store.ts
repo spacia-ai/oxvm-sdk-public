@@ -21,14 +21,15 @@ import {
   type UserspaceRootfsBlob,
   type TrustedRootfsKey,
 } from "../userspace-rootfs.js";
+import { decodeAotCatalog, verifyAotCatalog } from "../aot-catalog.js";
 import { managedImageUrl } from "../managed-image.js";
-import type { PreparedImageIdentity,PreparedUserspaceRootfs } from "../protocol/storage.js";
+import type { PreparedImageIdentity, PreparedSystemAot, PreparedUserspaceRootfs } from "../protocol/storage.js";
 import type { RootfsNetworkClient } from "./rootfs-network-channel.js";
 import type { UserspaceRootfsRead } from "./userspace-storage-channel.js";
 import { buildWorkspaceDelta } from "./workspace-delta.js";
 import type { WorkspaceImage } from "./workspace-rebase.js";
 
-import { activate as activateBackend, compactRawManifest, manifestExists, read as readRootfsCache, remove, verifiedFile, verifiedBytes, openDatabase, sha256, type Backend, type RootfsSpaceReserve } from "./rootfs-store-backend.js";
+import { activate as activateBackend, compactRawManifest, manifestExists, read as readRootfsCache, remove, verifiedFile, verifiedBytes, write as writeRootfsCache, openDatabase, sha256, type Backend, type RootfsSpaceReserve } from "./rootfs-store-backend.js";
 import { findOxrfFileIdentity, loadVerifiedPackIndex, readVerifiedOxrfCache, readVerifiedPackedBlob, writeVerifiedOxrfCache, type VerifiedOxrfCacheHit } from "./rootfs-oxrf-cache.js";
 import type { RootfsPackMiss } from "./rootfs-pack-failures.js";
 import { RootfsCheckpoints, type RootfsCheckpointOwner, type RootfsCheckpointSource, type RootfsCheckpointDestination, type RootfsCheckpointBaseline } from "./rootfs-checkpoints.js";
@@ -161,7 +162,12 @@ export class RootfsStore {
       this.#cachedOnly = cachedOnly;
       this.#activeTrust = { ...trusted, publicKey: trusted.publicKey.slice() };
       if(!cachedOnly)this.#requestedImage={id:manifest.id,version:manifest.version};
-      const result = this.#setActive(manifest, manifestDigest, trusted.keyId);
+      const aot = manifest.aot === undefined
+        ? undefined
+        : await this.#prepareUserspaceAot(manifest.aot, manifest.rootTreeSha256, trusted, cachedOnly, signal);
+      const baseResult = this.#setActive(manifest, manifestDigest, trusted.keyId);
+      const result: PreparedUserspaceRootfs = aot === undefined ? baseResult : { ...baseResult, aot };
+      this.#prepared = result;
       const metadata = result.metadata instanceof Uint8Array && result.metadata.buffer instanceof ArrayBuffer
         ? new Uint8Array(result.metadata.buffer, result.metadata.byteOffset, result.metadata.byteLength)
         : new Uint8Array(result.metadata);
@@ -213,10 +219,73 @@ export class RootfsStore {
     const update = requested.id === hit.receipt.id && requested.version === hit.receipt.versionId
       ? undefined
       : requested;
-    const result: PreparedUserspaceRootfs = update === undefined ? hit.prepared : { ...hit.prepared, update };
+    const aot = hit.receipt.aot === undefined
+      ? undefined
+      : await this.#prepareUserspaceAot(
+        { url: managedImageUrl(hit.receipt.aot.url, manifestUrl), bytes: hit.receipt.aot.bytes, sha256: hit.receipt.aot.sha256 },
+        hit.receipt.rootTreeSha256,
+        trusted,
+        cachedOnly,
+        signal,
+      );
+    const result: PreparedUserspaceRootfs = {
+      ...hit.prepared,
+      ...(update === undefined ? {} : { update }),
+      ...(aot === undefined ? {} : { aot }),
+    };
     this.#identity = result.identity;
     this.#prepared = result;
     return result;
+  }
+
+  async #prepareUserspaceAot(
+    ref: { readonly url: URL; readonly bytes: number; readonly sha256: string },
+    rootTreeSha256: string,
+    trusted: TrustedRootfsKey,
+    cachedOnly: boolean,
+    signal: AbortSignal | undefined,
+  ): Promise<PreparedSystemAot> {
+    try {
+      const loadVerified = async (target: { readonly url: URL; readonly bytes: number; readonly sha256: string }): Promise<Uint8Array<ArrayBuffer>> => {
+        const cached = await verifiedBytes(this.#backend, "blobs", target.sha256, target.bytes, target.sha256);
+        if (cached !== undefined) return cached;
+        if (cachedOnly) throw new VMError("STORAGE_NOT_FOUND", "Userspace AOT artifact is not cached");
+        const fetched = await this.#network.fetchBlob(target.url, target.bytes, target.sha256, signal);
+        await writeRootfsCache(this.#backend, "blobs", target.sha256, fetched, () => false).catch(() => undefined);
+        return fetched;
+      };
+      const catalogBytes = await loadVerified(ref);
+      const catalogValue: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(catalogBytes));
+      const catalog = decodeAotCatalog(catalogValue, ref.url);
+      if (catalog.schemaVersion !== 3 || catalog.machineSha256 !== rootTreeSha256) {
+        throw new VMError("PROTOCOL_ERROR", "Userspace AOT catalog identity does not match");
+      }
+      await verifyAotCatalog(catalog, trusted);
+      const index = await loadVerified(catalog.index);
+      return {
+        kind: "ready",
+        catalogUrl: ref.url.href,
+        catalogSha256: ref.sha256,
+        machineSha256: rootTreeSha256,
+        keyId: catalog.signing.keyId,
+        signatureVerified: true,
+        coreRuntimeKey: catalog.compatibility.coreRuntimeKey,
+        indexSha256: catalog.index.sha256,
+        index,
+        packs: catalog.packs.map((pack) => ({
+          url: pack.url.href,
+          bytes: pack.bytes,
+          sha256: pack.sha256,
+          phase: pack.phase,
+          sourceSha256: pack.sourceSha256,
+          memberCount: pack.memberCount,
+          score: pack.score,
+        })),
+      };
+    } catch {
+      signal?.throwIfAborted();
+      return { kind: "skipped", reason: cachedOnly ? "offline" : "invalid-catalog" };
+    }
   }
 
   #scheduleOxrfCacheWrite(source: RootfsCheckpointSource, trusted: TrustedRootfsKey, metadata: Uint8Array<ArrayBuffer>): void {

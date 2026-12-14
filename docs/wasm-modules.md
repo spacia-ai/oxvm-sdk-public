@@ -543,7 +543,11 @@ manifest declared: `files.at` (preopens and every path function), `clock`,
 `random`, `process.info`, `process.sync` and a network reach; a function whose
 capability is absent returns `NOSYS`. `options.preopens` narrows the default grant
 (the whole tree under the process's own credentials) to confined directories,
-optionally read-only. `readProgram(host, path)` reads a program file from the VM
+optionally read-only or marked `exclusive: true` (enabling 64 KiB read-ahead,
+write-back coalescing, and single-batch `OXJR 65559` dirty-extent flushes with
+trailing `fdatasync`/`fsync` for stateful WASI volumes). `options.fileCache`
+configures the same positional regular-file cache across a run (`mode: "exclusive"`
+or default `"write-through"`). `readProgram(host, path)` reads a program file from the VM
 once (at most 32 MiB). The source is `packages/sdk/src/wasm/kit/wasi/`; the user
 guide is `apps/docs` "Run Rust programs" in the engine repository, and the
 interface reference is "oxvm_bridge_v1".
@@ -557,11 +561,14 @@ clippy on `wasm32-wasip1`, rustdoc) after changing either side.
 Stateful modules (such as databases or storage engines) that issue many small
 `pread`/`pwrite` and metadata calls over `files.sync` can wrap `host.files` with
 `host.kit.posix.bufferedFs(host.files, { root, mode })` (read-ahead cache,
-write-back coalescing, stat cache, and single-batch `OXJR 5` flush on
-`flushSync`) and expose an Emscripten `BaseFilesystem`-compatible surface via
+write-back coalescing, stat cache, full POSIX `stat`/`lstat`/`fstat`, `ftruncate`,
+`fchmod`, `readlink`, and single-batch `OXJR 65559` flush with trailing durability
+barrier on `fsync(fd)` and `flushSync()`) and expose an Emscripten
+`BaseFilesystem`-compatible surface via
 `host.kit.posix.emscriptenFs(cache, { errno: host.kit.errno })`. Choose
 `mode: "exclusive"` when the module holds an exclusive workspace lease over
-`root`, or `mode: "shared"` when external processes may write concurrently.
+`root` (for example on a `state.durable` module volume), or `mode: "write-through"`
+when writes must stay immediately visible to concurrent processes.
 
 ### Commands and signals
 

@@ -89,7 +89,11 @@ const jitRuntime = new JitRuntime(
   aotRuntime,
   new JitDeferredInstall(
     DEFAULT_JIT_INSTALL_MODE,
-    new JitCompilerClient(browserJitCompilerHost()),
+    new JitCompilerClient(browserJitCompilerHost(false, {
+      engineReleaseId: "system",
+      jitApiVersion: CORE_API_VERSION,
+      cpuKey: "system-x86_64",
+    })),
     jitEnginePolicy().batch,
   ),
   (degradation) => {

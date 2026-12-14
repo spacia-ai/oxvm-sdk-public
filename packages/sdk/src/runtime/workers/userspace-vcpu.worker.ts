@@ -25,10 +25,12 @@ import { assertUserspaceStatus as assertStatus, callUserspaceU32 as call } from 
 import { initializeFurtherSharedInstance } from "./userspace-shared-engine.js";
 import {
   USERSPACE_VCPU_PROTOCOL_VERSION,
+  type SharedCompiledModuleCache,
   type UserspaceVcpuAttach,
   type UserspaceVcpuEvent,
   type UserspaceVcpuFailurePhase,
   decodeUserspaceVcpuAttach,
+  decodeUserspaceVcpuCommand,
 } from "./userspace-vcpu-protocol.js";
 
 /** Maximum guest instructions retired per secondary vCPU dispatch action (coherent threads are capped in Rust). */
@@ -37,11 +39,90 @@ const SECONDARY_ACTION_STEPS = 4_000_000;
 const SECONDARY_BUILTIN_BUDGET = 131_072;
 /** Timeout (ms) for idle `memory.atomic.wait32` parking between work epochs. */
 const IDLE_WAIT_MILLISECONDS = 25;
+const MAX_SHARED_MODULES = 2_048;
+
+class SecondarySharedModules implements SharedCompiledModuleCache {
+  readonly #modules = new Map<string, WebAssembly.Module>();
+  #vcpu = 0;
+  #post: ((message: UserspaceVcpuEvent) => void) | undefined;
+
+  bind(vcpu: number, post: (message: UserspaceVcpuEvent) => void): void {
+    this.#vcpu = vcpu;
+    this.#post = post;
+  }
+
+  receive(key: string, module: WebAssembly.Module): void {
+    if (this.#modules.has(key)) return;
+    if (this.#modules.size >= MAX_SHARED_MODULES) {
+      const oldest = this.#modules.keys().next().value;
+      if (oldest !== undefined) this.#modules.delete(oldest);
+    }
+    this.#modules.set(key, module);
+  }
+
+  lookupKey(key: string): WebAssembly.Module | undefined {
+    const cached = this.#modules.get(key);
+    if (cached !== undefined) {
+      this.#modules.delete(key);
+      this.#modules.set(key, cached);
+    }
+    return cached;
+  }
+
+  publishKey(key: string, module: WebAssembly.Module): void {
+    if (this.#modules.has(key)) return;
+    this.receive(key, module);
+    this.#post?.({
+      version: USERSPACE_VCPU_PROTOCOL_VERSION,
+      type: "shared-module",
+      vcpu: this.#vcpu,
+      key,
+      module,
+    });
+  }
+
+  clear(): void {
+    this.#modules.clear();
+  }
+}
+
+const sharedModules = new SecondarySharedModules();
+let started = false;
 
 self.addEventListener("message", (event: MessageEvent<unknown>) => {
-  const attach = decodeUserspaceVcpuAttach(event.data);
+  if (!started) {
+    started = true;
+    const attach = decodeUserspaceVcpuAttach(event.data);
+    void runSecondaryWorker(attach);
+    return;
+  }
+  const command = decodeUserspaceVcpuCommand(event.data);
+  if (command.type === "shared-module") {
+    sharedModules.receive(command.key, command.module);
+  }
+});
+
+async function runSecondaryWorker(attach: UserspaceVcpuAttach): Promise<void> {
   const post = (message: UserspaceVcpuEvent): void => {
     postCounted(attach.wake, () => { self.postMessage(message); });
+  };
+  sharedModules.bind(attach.vcpu, post);
+  const yieldChannel = new MessageChannel();
+  let yieldResolve: (() => void) | undefined;
+  yieldChannel.port1.onmessage = () => {
+    const resolve = yieldResolve;
+    yieldResolve = undefined;
+    resolve?.();
+  };
+  let seenModuleEpoch = Atomics.load(attach.moduleEpoch, 0);
+  const syncSharedModules = (): Promise<void> | undefined => {
+    const epoch = Atomics.load(attach.moduleEpoch, 0);
+    if (epoch === seenModuleEpoch) return undefined;
+    seenModuleEpoch = epoch;
+    return new Promise<void>(resolve => {
+      yieldResolve = resolve;
+      yieldChannel.port2.postMessage(null);
+    });
   };
   let phase: UserspaceVcpuFailurePhase = "instantiate";
   let instance: WebAssembly.Instance | undefined;
@@ -54,9 +135,9 @@ self.addEventListener("message", (event: MessageEvent<unknown>) => {
     attached = true;
     post({ version: USERSPACE_VCPU_PROTOCOL_VERSION, type: "started", vcpu: attach.vcpu });
     if (attach.target === "android-arm64") {
-      runArm64Loop(attach, instance, post);
+      await runArm64Loop(attach, instance, post, syncSharedModules);
     } else {
-      runX86Loop(attach, instance, post);
+      await runX86Loop(attach, instance, post, syncSharedModules);
     }
   } catch (error) {
     if (phase === "engine" && instance !== undefined) {
@@ -75,6 +156,9 @@ self.addEventListener("message", (event: MessageEvent<unknown>) => {
       reason: error instanceof Error ? error.message : "non-Error Userspace vCPU failure",
     });
   } finally {
+    sharedModules.clear();
+    yieldChannel.port1.close();
+    yieldChannel.port2.close();
     if (attached && instance !== undefined) {
       try {
         call(instance, "oxidevm_userspace_vcpu_detach", attach.vcpu);
@@ -85,7 +169,7 @@ self.addEventListener("message", (event: MessageEvent<unknown>) => {
     post({ version: USERSPACE_VCPU_PROTOCOL_VERSION, type: "detached", vcpu: attach.vcpu });
     self.close();
   }
-}, { once: true });
+}
 
 function instantiateSecondaryEngine(attach: UserspaceVcpuAttach): WebAssembly.Instance {
   const memory = attach.memory;
@@ -139,6 +223,7 @@ function instantiateSecondaryEngine(attach: UserspaceVcpuAttach): WebAssembly.In
 export interface InlineJitCompilerHooks {
   readonly onBeforeCompile?: () => void;
   readonly onAfterCompile?: () => void;
+  readonly sharedModules?: SharedCompiledModuleCache;
 }
 
 /** Synchronous in-worker compiler host so secondary vCPUs never spawn nested compiler workers. */
@@ -147,6 +232,7 @@ export function createInlineJitCompilerHost(hooks?: InlineJitCompilerHooks): Jit
     now: () => performance.now(),
     sharedCounter: () => null,
     timer: { arm: () => undefined, cancel: () => undefined },
+    ...(hooks?.sharedModules === undefined ? {} : { sharedModules: hooks.sharedModules }),
     createTransport: (): JitCompilerTransport => {
       const listeners = new Set<(event: Event) => void>();
       return {
@@ -205,37 +291,45 @@ function maybeWakePrimary(
   }
 }
 
-function runX86Loop(
+async function runX86Loop(
   attach: UserspaceVcpuAttach,
   instance: WebAssembly.Instance,
   post: (message: UserspaceVcpuEvent) => void,
-): void {
+  syncSharedModules: () => Promise<void> | undefined,
+): Promise<void> {
   const jitPolicy = userspaceJitEnginePolicy();
   let inGuest = false;
+  const compileHooks = {
+    onBeforeCompile: () => {
+      if (inGuest) {
+        call(instance, "oxidevm_userspace_vcpu_exit_guest", attach.vcpu);
+      }
+    },
+    onAfterCompile: () => {
+      if (inGuest) {
+        // Re-enter guest; if a shootdown is active, spin briefly until it finishes or stops.
+        while (call(instance, "oxidevm_userspace_smp_is_stopped") === 0
+          && call(instance, "oxidevm_userspace_vcpu_enter_guest", attach.vcpu) !== 0) {
+          // Shootdown in progress; retry until released.
+        }
+      }
+    },
+  };
   const jitRuntime = new JitRuntime(
     { kind: "disabled" },
     undefined,
     new JitDeferredInstall(
       "immediate",
-      new JitCompilerClient(createInlineJitCompilerHost({
-        onBeforeCompile: () => {
-          if (inGuest) {
-            call(instance, "oxidevm_userspace_vcpu_exit_guest", attach.vcpu);
-          }
-        },
-        onAfterCompile: () => {
-          if (inGuest) {
-            // Re-enter guest; if a shootdown is active, spin briefly until it finishes or stops.
-            while (call(instance, "oxidevm_userspace_smp_is_stopped") === 0
-              && call(instance, "oxidevm_userspace_vcpu_enter_guest", attach.vcpu) !== 0) {
-              // Shootdown in progress; retry until released.
-            }
-          }
-        },
-      })),
+      new JitCompilerClient(createInlineJitCompilerHost({ ...compileHooks, sharedModules })),
       jitPolicy.batch,
     ),
   );
+  jitRuntime.setCompiledModulePool({
+    lookupKey: key => sharedModules.lookupKey(key),
+    publishKey: (key, compiled) => { sharedModules.publishKey(key, compiled); },
+    onBeforeCompile: compileHooks.onBeforeCompile,
+    onAfterCompile: compileHooks.onAfterCompile,
+  });
   jitRuntime.initialize();
   const core = createCore(
     record(instance.exports, "Secondary Userspace Wasm exports"),
@@ -247,6 +341,8 @@ function runX86Loop(
   );
   try {
     while (call(instance, "oxidevm_userspace_smp_is_stopped") === 0) {
+      const sync = syncSharedModules();
+      if (sync !== undefined) await sync;
       if (call(instance, "oxidevm_userspace_vcpu_run_builtin", attach.vcpu, SECONDARY_BUILTIN_BUDGET) !== 0) {
         maybeWakePrimary(instance, attach.vcpu, post);
         continue;
@@ -296,15 +392,17 @@ function runX86Loop(
       maybeWakePrimary(instance, attach.vcpu, post);
     }
   } finally {
+    jitRuntime.setCompiledModulePool(undefined);
     void jitRuntime.dispose();
   }
 }
 
-function runArm64Loop(
+async function runArm64Loop(
   attach: UserspaceVcpuAttach,
   instance: WebAssembly.Instance,
   post: (message: UserspaceVcpuEvent) => void,
-): void {
+  syncSharedModules: () => Promise<void> | undefined,
+): Promise<void> {
   const jitPolicy = userspaceJitEnginePolicy();
   const core = createCore(
     record(instance.exports, "Secondary Userspace ARM64 exports"),
@@ -319,10 +417,12 @@ function runArm64Loop(
     attach.jitTier === "tier2" ? 2 : 1,
     false,
     undefined,
-    { vcpu: attach.vcpu, compilerHost: createInlineJitCompilerHost() },
+    { vcpu: attach.vcpu, compilerHost: createInlineJitCompilerHost({ sharedModules }) },
   );
   try {
     while (call(instance, "oxidevm_userspace_smp_is_stopped") === 0) {
+      const sync = syncSharedModules();
+      if (sync !== undefined) await sync;
       if (call(instance, "oxidevm_userspace_vcpu_run_builtin", attach.vcpu, SECONDARY_BUILTIN_BUDGET) !== 0) {
         maybeWakePrimary(instance, attach.vcpu, post);
         continue;

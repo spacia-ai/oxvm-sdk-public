@@ -5,7 +5,7 @@ export type { JSProcessIdentity } from "./codec.js";
 
 const REQUEST_MAGIC = new TextEncoder().encode("OXJR");
 const REQUEST_HEADER_BYTES = 36;
-export const OXJR_VERSION = 6;
+export const OXJR_VERSION = 8;
 
 export const JS_SUBMIT_FLAG_INLINE_COMPLETION = 1 << 0;
 export const JS_SUBMIT_FLAG_HAS_MORE_RECONCILE = 1 << 1;

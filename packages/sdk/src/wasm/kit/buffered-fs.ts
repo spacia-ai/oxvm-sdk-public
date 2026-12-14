@@ -3,13 +3,13 @@ import { LinuxError } from "../../runtime/js-process/codec.js";
 import { MAX_FILE_BATCH_DATA_BYTES, MAX_FILE_BATCH_OPS } from "../../runtime/js-process/file-batch.js";
 import { FilePageCache, type DirtyExtent, type PageCacheStats } from "./page-cache.js";
 import { hostIo, type ShortWrite, type WriteChunk } from "./host-io.js";
-import { cacheableIdentity, fileIdentity, isDirectory, PathStatCache } from "./stat-cache.js";
+import { cacheableIdentity, fileIdentity, isDirectory, parentPath, PathStatCache } from "./stat-cache.js";
 
-/** Minimum host sync-file surface; positional and batch methods are used whenever present. */
+/** Minimum host sync-file surface; positional, stat, ftruncate, and batch methods are used whenever present. */
 export type BufferedFsHost = Pick<
   LinuxSyncFiles,
   "open" | "close" | "seek" | "read" | "write" | "fsync" | "lstat" | "fstat" | "mkdir" | "rename" | "unlink" | "readdir" | "chmod" | "truncate" | "utimes"
-> & Partial<Pick<LinuxSyncFiles, "pread" | "pwrite" | "fdatasync" | "batch">>;
+> & Partial<Pick<LinuxSyncFiles, "pread" | "pwrite" | "fdatasync" | "batch" | "stat" | "ftruncate" | "fchmod" | "readlink">>;
 
 export type BufferedFsMode = "exclusive" | "write-through";
 
@@ -38,6 +38,7 @@ export interface BufferedPosixFs {
   close(fd: FileDescriptor): void;
   read(fd: FileDescriptor, buffer: Uint8Array, offset: number, length: number, position: number): number;
   write(fd: FileDescriptor, buffer: Uint8Array | ArrayBuffer, offset: number, length: number, position: number): number;
+  stat(path: string): LinuxFileStat;
   lstat(path: string): LinuxFileStat;
   fstat(fd: FileDescriptor): LinuxFileStat;
   mkdir(path: string, options?: { readonly recursive?: boolean; readonly mode?: number }): void;
@@ -46,8 +47,12 @@ export interface BufferedPosixFs {
   unlink(path: string): void;
   rmdir(path: string): void;
   chmod(path: string, mode: number): void;
+  fchmod(fd: FileDescriptor, mode: number): void;
+  readlink(path: string): string;
   utimes(path: string, accessed: Date, modified: Date): void;
   truncate(path: string, length: number): void;
+  ftruncate(fd: FileDescriptor, length: number): void;
+  fsync(fd: FileDescriptor): void;
   writeFile(path: string, data: Uint8Array, flags?: number, mode?: number): void;
   flushSync(): void;
   closeAll(): void;
@@ -158,12 +163,13 @@ export function bufferedFs(files: BufferedFsHost, options: BufferedFsOptions): B
     },
   });
 
+  const rootPrefix = root === "/" ? "" : root.replace(/\/+$/u, "");
   const targetPath = (path: string): string => {
     const parts = path.split("/").filter(part => part !== "");
     if (parts.some(part => part === "." || part === ".." || part.includes("\0"))) {
       throw new Error("Invalid filesystem path");
     }
-    return parts.length === 0 ? root : `${root}/${parts.join("/")}`;
+    return parts.length === 0 ? (rootPrefix.length === 0 ? "/" : rootPrefix) : `${rootPrefix}/${parts.join("/")}`;
   };
 
   const handleOf = (fd: FileDescriptor): OpenHandle => {
@@ -435,6 +441,20 @@ export function bufferedFs(files: BufferedFsHost, options: BufferedFsOptions): B
     return key !== undefined && groups.has(key) ? withBufferedSize(key, stat) : stat;
   };
 
+  const stat = (path: string): LinuxFileStat => {
+    const target = targetPath(path);
+    if (!exclusive) return files.stat !== undefined ? files.stat(target) : files.lstat(target);
+    const cached = stats.get(target);
+    if (cached !== undefined && stats.followedIdentity(target) !== undefined) {
+      statHits++;
+      return withBufferedSizeOfName(cached);
+    }
+    statMisses++;
+    const result = files.stat !== undefined ? files.stat(target) : files.lstat(target);
+    if (files.stat === undefined) stats.put(target, result);
+    return withBufferedSizeOfName(result);
+  };
+
   const lstat = (path: string): LinuxFileStat => {
     const target = targetPath(path);
     if (!exclusive) return files.lstat(target);
@@ -506,9 +526,28 @@ export function bufferedFs(files: BufferedFsHost, options: BufferedFsOptions): B
     needsMetadataSync = true;
   };
 
+  /** Whether unlinking uncached `target` could affect any open group's cached `fstat` or any cached name. */
+  const unlinkCouldAlias = (target: string): boolean => {
+    if (stats.couldAliasUnlink(target)) return true;
+    const parent = parentPath(target);
+    for (const group of groups.values()) {
+      if (group.fstat === undefined) continue;
+      if (group.fstat.links > 1n) return true;
+      for (const fd of group.fds) {
+        const item = descriptors.get(fd);
+        if (item?.path === undefined || item.path === target || parentPath(item.path) !== parent) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+
   const unlink = (path: string): void => {
     const target = targetPath(path);
-    const before = nameState(target);
+    const before = !exclusive || (stats.get(target) === undefined && !unlinkCouldAlias(target))
+      ? ({ kind: "absent" } as const)
+      : nameState(target);
     files.unlink(target);
     for (const item of descriptors.values()) {
       if (item.path === target) item.path = undefined;
@@ -538,6 +577,25 @@ export function bufferedFs(files: BufferedFsHost, options: BufferedFsOptions): B
     files.chmod(target, fileMode & PERMISSION_BITS);
     metadataChanged(target);
     needsMetadataSync = true;
+  };
+
+  const fchmod = (fd: FileDescriptor, fileMode: number): void => {
+    const item = handleOf(fd);
+    if (files.fchmod !== undefined) files.fchmod(item.fd, fileMode & PERMISSION_BITS);
+    else if (item.path !== undefined) files.chmod(item.path, fileMode & PERMISSION_BITS);
+    else throw new LinuxError(EIO);
+    if (exclusive) {
+      if (item.route.kind === "cached") invalidateIdentity(item.route.key);
+      else if (item.path !== undefined) metadataChanged(item.path);
+      else invalidateAllStats();
+    }
+    needsMetadataSync = true;
+  };
+
+  const readlink = (path: string): string => {
+    const target = targetPath(path);
+    if (files.readlink === undefined) throw new LinuxError(22);
+    return files.readlink(target);
   };
 
   const utimes = (path: string, accessed: Date, modified: Date): void => {
@@ -584,6 +642,45 @@ export function bufferedFs(files: BufferedFsHost, options: BufferedFsOptions): B
     invalidateIdentity(key);
     const group = groups.get(key);
     if (group !== undefined) group.modified = true;
+  };
+
+  const ftruncate = (fd: FileDescriptor, length: number): void => {
+    const item = handleOf(fd);
+    needsDataSync = true;
+    const group = exclusive ? resolve(item) : undefined;
+    if (group !== undefined && length > 0) flushDirty(group.key);
+    if (files.ftruncate !== undefined) files.ftruncate(item.fd, BigInt(length));
+    else if (item.path !== undefined) files.truncate(item.path, length);
+    else throw new LinuxError(EIO);
+    if (group !== undefined) {
+      cache.truncate(group.key, length);
+      invalidateIdentity(group.key);
+      group.modified = true;
+    }
+  };
+
+  const fsync = (fd: FileDescriptor): void => {
+    const item = handleOf(fd);
+    const syncKind: "data" | "metadata" = needsMetadataSync ? "metadata" : "data";
+    if (!exclusive) {
+      io.writeBack([], syncKind, item.fd);
+      needsDataSync = false;
+      needsMetadataSync = false;
+      return;
+    }
+    const group = resolve(item);
+    const chunks: WriteChunk[] = [];
+    if (group !== undefined && cache.hasDirty(group.key)) {
+      const writeFd = requireWritableFd(group.key);
+      for (const extent of cache.collectDirtyExtents(group.key)) {
+        chunks.push({ key: group.key, fd: writeFd, extent });
+      }
+    }
+    io.writeBack(chunks, syncKind, item.fd);
+    if (cache.dirtyPaths().length === 0) {
+      needsDataSync = false;
+      needsMetadataSync = false;
+    }
   };
 
   const writeFile = (path: string, data: Uint8Array, flags = O_WRONLY | O_CREAT | O_TRUNC, fileMode = 0o600): void => {
@@ -658,6 +755,7 @@ export function bufferedFs(files: BufferedFsHost, options: BufferedFsOptions): B
     close,
     read,
     write,
+    stat,
     lstat,
     fstat,
     mkdir,
@@ -666,8 +764,12 @@ export function bufferedFs(files: BufferedFsHost, options: BufferedFsOptions): B
     unlink,
     rmdir,
     chmod,
+    fchmod,
+    readlink,
     utimes,
     truncate,
+    ftruncate,
+    fsync,
     writeFile,
     flushSync,
     closeAll,

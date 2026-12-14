@@ -34,20 +34,42 @@ export function pathFunctions(context: WasiContext): Readonly<Record<string, Imp
       if ((base & ~dir.inheriting) !== 0n || (inheriting & ~dir.inheriting) !== 0n) throw new WasiError(WASI.notcapable);
       const name = path(pointer, length);
       memory().check(out, 4);
+      context.fileCache.flushAllAndInvalidate();
       const flags = openFlags(oflags, base, fdflags, (lookup & LOOKUP_SYMLINK_FOLLOW) !== 0);
       const at = context.at, compound = moduleFileOperations(at);
       const mode = (oflags & OFLAG.creat) !== 0 ? 0o666 : 0, resolve = dir.confined ? CONFINED : 0;
-      let opened, fileMode;
+      let opened, fileMode, stat;
       if (compound !== undefined) {
         ({ fd: opened, mode: fileMode } = compound.openatMode(dir.host, name, flags, mode, resolve));
       } else {
         opened = at.openat(dir.host, name, flags, mode, resolve);
-        try { fileMode = context.host.fs.fstat(opened).mode; }
+        try { stat = context.host.fs.fstat(opened); fileMode = stat.mode; }
         catch (error) { context.host.fs.close(opened); throw error; }
       }
       const type = filetypeOf(fileMode);
       const kind = type === FILETYPE.regularFile ? "regularFile" : type === FILETYPE.directory ? "directory" : "file";
-      const guestFd = table.insert({ kind, host: opened, base, inheriting, owned: true, confined: dir.confined, readOnly: dir.kind !== "stream" && dir.readOnly });
+      // Every regular file of a caching run is known by identity, so its descriptors share one cached view.
+      if (kind === "regularFile") {
+        try { context.fileCache.track(opened, stat); }
+        catch (error) { context.host.fs.close(opened); throw error; }
+      }
+      const exclusive = (dir.kind !== "stream" && dir.exclusive === true) || context.fileCache.defaultExclusive;
+      const cacheable = exclusive && kind === "regularFile"
+        && (flags & (LINUX.O_APPEND | LINUX.O_SYNC | LINUX.O_DSYNC | LINUX.O_NONBLOCK)) === 0;
+      const guestFd = table.insert({
+        kind,
+        host: opened,
+        base,
+        inheriting,
+        owned: true,
+        confined: dir.confined,
+        readOnly: dir.kind !== "stream" && dir.readOnly,
+        exclusive,
+        cacheable,
+      });
+      if (cacheable && (oflags & (OFLAG.trunc | OFLAG.excl)) !== 0) {
+        context.fileCache.setKnownSize(opened, 0);
+      }
       memory().setU32(out, guestFd);
     }),
     path_create_directory: (fd: number, pointer: number, length: number) => context.guarded(() => {
@@ -60,11 +82,13 @@ export function pathFunctions(context: WasiContext): Readonly<Record<string, Imp
     }),
     path_unlink_file: (fd: number, pointer: number, length: number) => context.guarded(() => {
       const dir = table.require(fd, RIGHT.pathUnlinkFile);
+      context.fileCache.flushAllAndInvalidate();
       withParent(context, dir, path(pointer, length), WASI.isdir, parent => { context.at.unlinkAt(parent.dir, parent.leaf, 0); });
     }),
     path_filestat_get: (fd: number, lookup: number, pointer: number, length: number, out: number) => context.guarded(() => {
       const dir = table.require(fd, RIGHT.pathFilestatGet), name = path(pointer, length);
       memory().check(out, 64);
+      context.fileCache.flushAllAndInvalidate();
       const follow = (lookup & LOOKUP_SYMLINK_FOLLOW) !== 0;
       if (!dir.confined) { writeFilestat(memory(), out, context.at.statAt(dir.host, name, follow ? 0 : LINUX.AT_SYMLINK_NOFOLLOW)); return; }
       const target = openTarget(context, dir, name, follow);
@@ -75,6 +99,7 @@ export function pathFunctions(context: WasiContext): Readonly<Record<string, Imp
       const dir = table.require(fd, RIGHT.pathFilestatSetTimes), name = path(pointer, length);
       const [access, modification] = timesOf(atim, mtim, flags);
       const follow = (lookup & LOOKUP_SYMLINK_FOLLOW) !== 0;
+      context.fileCache.flushAllAndInvalidate();
       // Beneath a confined directory a followed link is first checked to stay inside (opened with RESOLVE_BENEATH).
       if (dir.confined && follow) context.host.fs.close(openTarget(context, dir, name, true));
       withParent(context, dir, name, WASI.inval, parent => { context.at.utimensAt(parent.dir, parent.leaf, access, modification, follow ? 0 : LINUX.AT_SYMLINK_NOFOLLOW); });
@@ -94,6 +119,7 @@ export function pathFunctions(context: WasiContext): Readonly<Record<string, Imp
     path_rename: (fd: number, oldPointer: number, oldLength: number, newFd: number, newPointer: number, newLength: number) => context.guarded(() => {
       const from = table.require(fd, RIGHT.pathRenameSource), to = table.require(newFd, RIGHT.pathRenameTarget);
       const oldName = path(oldPointer, oldLength), newName = path(newPointer, newLength);
+      context.fileCache.flushAllAndInvalidate();
       withParent(context, from, oldName, WASI.inval, source => {
         withParent(context, to, newName, WASI.inval, target => { context.at.renameAt(source.dir, source.leaf, target.dir, target.leaf, 0); });
       });
@@ -102,6 +128,7 @@ export function pathFunctions(context: WasiContext): Readonly<Record<string, Imp
       const from = table.require(fd, RIGHT.pathLinkSource), to = table.require(newFd, RIGHT.pathLinkTarget);
       const oldName = path(oldPointer, oldLength), newName = path(newPointer, newLength);
       const follow = (lookup & LOOKUP_SYMLINK_FOLLOW) !== 0;
+      context.fileCache.flushAllAndInvalidate();
       if (from.confined && follow) context.host.fs.close(openTarget(context, from, oldName, true));
       withParent(context, from, oldName, WASI.inval, source => {
         withParent(context, to, newName, WASI.exist, target => { context.at.linkAt(source.dir, source.leaf, target.dir, target.leaf, follow ? LINUX.AT_SYMLINK_FOLLOW : 0); });

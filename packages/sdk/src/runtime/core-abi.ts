@@ -50,8 +50,15 @@ export type { CoreJitInterpretReason, CoreJitModuleExit } from "./core-abi/jit.t
 export { JIT_INTERPRET_REASONS, jitInterpretReasonName } from "./core-abi/jit.ts";
 export { decodeCorePendingAot } from "./core-abi/aot.ts";
 export type { CorePendingAot } from "./core-abi/aot.ts";
-export { decodeAotIndex } from "./core-abi/aot-index.ts";
-export type { AotIndexMember, AotIndexPack, AotIndexSpan, DecodedAotIndex } from "./core-abi/aot-index.ts";
+export { decodeAotIndex, decodeAotMemberSpans } from "./core-abi/aot-index.ts";
+export type {
+  AotIndexExecutionMode,
+  AotIndexMember,
+  AotIndexPack,
+  AotIndexSpan,
+  DecodeAotIndexOptions,
+  DecodedAotIndex,
+} from "./core-abi/aot-index.ts";
 export { CoreAbiError } from "./core-abi/cursor.ts";
 export type { CoreAbiErrorCode } from "./core-abi/cursor.ts";
 export const CORE_API_VERSION = 19;

@@ -27,6 +27,7 @@ export interface NativeSyncChannel {
 export function createNativeSyncChannel(fail: (error: unknown) => void): NativeSyncChannel {
   const mailbox = new SharedArrayBuffer(JS_MAILBOX_BYTES);
   const header = new Int32Array(mailbox, 0, 4);
+  // Word 3: 0 = attention notices active (fail-safe zero default), 1 = guest idle (suppress notices).
   const body = new Uint8Array(mailbox, 16);
   const signalChannel = new MessageChannel();
   let upstream: MessagePort | undefined;
@@ -82,6 +83,14 @@ export function createNativeSyncChannel(fail: (error: unknown) => void): NativeS
             };
             signals.deliver({ signal, interrupt, details });
             signalChannel.port1.postMessage({ version: JS_PROCESS_PROTOCOL_VERSION, type: "signal" });
+            return;
+          }
+          if (type === "attention") {
+            exactKeys(input, ["version", "type", "active"]);
+            if (input["version"] !== JS_PROCESS_PROTOCOL_VERSION || typeof input["active"] !== "boolean") {
+              protocol("Malformed native attention notice");
+            }
+            Atomics.store(header, 3, input["active"] ? 0 : 1);
             return;
           }
           if (type === "reply") {

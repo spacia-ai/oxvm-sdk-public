@@ -8,7 +8,7 @@ import type { BaseHost } from "../../define.js";
  * does not declare is absent, and every WASI function that needs it answers NOSYS instead of guessing.
  */
 export interface WasiHost {
-  readonly fs: Pick<LinuxSyncFiles, "read" | "write" | "fstat" | "seek" | "close" | "fsync" | "ftruncate" | "pipe">;
+  readonly fs: Pick<LinuxSyncFiles, "read" | "write" | "fstat" | "seek" | "close" | "fsync" | "ftruncate" | "pipe"> & Partial<Pick<LinuxSyncFiles, "batch">>;
   readonly at?: LinuxAtFiles;
   readonly clock?: ClockHost;
   readonly random?: RandomHost;

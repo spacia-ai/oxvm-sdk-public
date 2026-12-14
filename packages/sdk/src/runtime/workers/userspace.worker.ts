@@ -20,10 +20,11 @@ import { androidProbeLaunch, UserspaceRuntimeProbes, type ProbeLaunch } from "./
 import { runRuntimeProbeProcess } from "./userspace-runtime-probe-process.js";
 import { callUserspaceRecord } from "./userspace-record.js";
 import { accelerationKnowledgeNamespace } from "./acceleration-knowledge.js";
-import { TransformStore } from "./transform-store.js";
+import { MEMORY_ONLY_TRANSFORM_FILES, TransformStore } from "./transform-store.js";
 import { compileFetchedModule } from "./wasm-streaming.js";
-import { engineReleaseId } from "../../engine.generated.js";
+import { engineRelease, engineReleaseId } from "../../engine.generated.js";
 import { sdkVersion } from "../../sdk-version.js";
+import { importsSharedMemory } from "./userspace-shared-engine.js";
 import { UserspaceRangedReads } from "./userspace-ranged-reads.js";
 import { UserspaceWorkerCheckpoints } from "./userspace-worker-checkpoints.js";
 import { UserspaceWorkerAttachments } from "./userspace-worker-attachments.js";
@@ -102,6 +103,7 @@ const MAX_MANAGED_CACHE_BYTES = 512 * 1024 * 1024;
 
 let module: WebAssembly.Module | undefined;
 let wasmUrl: string | undefined;
+let wasmRuntimeKey: string | undefined;
 const processes = new Map<number, ProcessState>();
 const admissionReads = new Map<number, AbortController>();
 const retiredProcesses = new Map<number, ProcessState>();
@@ -256,7 +258,7 @@ async function handle(request: UserspaceRequest): Promise<unknown> {
     case "initialize": {
       if (module !== undefined) throw new VMError("PROTOCOL_ERROR", "Userspace worker is initialized");
       if (request.rootPersistence === "persistent" && request.storagePort === undefined) throw new VMError("FEATURE_NOT_AVAILABLE", "Persistent Userspace system files require durable storage");
-      const compiledModule = await initialize(request.wasmUrl, request.wasmModule);
+      const compiledModule = await initialize(request.wasmUrl, request.wasmModule, request.target);
       mount = mountSettings(request);
       memoryMiB = request.memoryMiB;
       interceptors = request.interceptors;
@@ -267,7 +269,7 @@ async function handle(request: UserspaceRequest): Promise<unknown> {
       executionTiming = request.executionTiming ?? { kind: "disabled" };
       jitInstall = request.jitInstall ?? DEFAULT_JIT_INSTALL_MODE;
       let admittedLicense: unknown;
-      const prebuilt = instantiateRuntime(compiledModule, request.wasmUrl, executionTiming, jitInstall, warnJitDegraded, undefined, true, mount.target);
+      const prebuilt = instantiateRuntime(compiledModule, wasmRuntimeKey ?? request.wasmUrl, executionTiming, jitInstall, warnJitDegraded, undefined, true, mount.target);
       pendingBinding = prebuilt;
       if (request.licenseAdmission !== undefined) {
         try {
@@ -276,7 +278,7 @@ async function handle(request: UserspaceRequest): Promise<unknown> {
         } catch (error) {
           if (pendingBinding === prebuilt) pendingBinding = undefined;
           void prebuilt.then(ready => ready.jitRuntime.dispose(), () => undefined);
-          module = undefined; wasmUrl = undefined;
+          module = undefined; wasmUrl = undefined; wasmRuntimeKey = undefined;
           throw error;
         }
       } else {
@@ -294,9 +296,9 @@ async function handle(request: UserspaceRequest): Promise<unknown> {
           error => { console.warn("oxidevm: acceleration knowledge", { code: error.code, message: error.message }); });
         await accelerationKnowledge.load();
       }
-      // Lowered ES modules of fast-path programs, kept per workspace (transform-store.ts).
-      transformStore = nativeExecutionPort === undefined || storage === undefined ? undefined
-        : new TransformStore(storage, `${engineReleaseId}-${sdkVersion}`, error => { console.warn("oxidevm: transform cache", { code: error instanceof VMError ? error.code : "STORAGE_ERROR" }); });
+      // Lowered ES modules of fast-path programs: OPFS-backed when durable storage exists, session RAM pool when ephemeral.
+      transformStore = nativeExecutionPort === undefined ? undefined
+        : new TransformStore(storage ?? MEMORY_ONLY_TRANSFORM_FILES, `${engineReleaseId}-${sdkVersion}`, error => { console.warn("oxidevm: transform cache", { code: error instanceof VMError ? error.code : "STORAGE_ERROR" }); });
       return admittedLicense;
     }
     case "attach-process": {
@@ -531,6 +533,7 @@ async function handle(request: UserspaceRequest): Promise<unknown> {
       module = undefined;
       mount = UNCONFIGURED_MOUNT;
       wasmUrl = undefined;
+      wasmRuntimeKey = undefined;
       executionTiming = { kind: "disabled" };
       jitInstall = DEFAULT_JIT_INSTALL_MODE;
       clearManagedBytes();
@@ -547,15 +550,43 @@ async function persistWorkspace(): Promise<void> {
   workspaceFailure = undefined;
 }
 
-async function initialize(source: string, compiled?: WebAssembly.Module): Promise<WebAssembly.Module> {
+async function hashWasmResponse(response: Response): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", await response.arrayBuffer());
+  return [...new Uint8Array(digest)].map(byte => byte.toString(16).padStart(2, "0")).join("");
+}
+
+function pinnedUserspaceSha256(compiled: WebAssembly.Module, target?: "android-arm64"): string | undefined {
+  const arch = target === "android-arm64" ? "arm64" : "x86_64";
+  const suffix = importsSharedMemory(compiled) ? "_shared" : "";
+  const artifactName = `oxidevm_userspace_${arch}${suffix}.wasm`;
+  return engineRelease.artifacts.find(artifact => artifact.name === artifactName)?.sha256;
+}
+
+async function initialize(
+  source: string,
+  compiled?: WebAssembly.Module,
+  target?: "android-arm64",
+): Promise<WebAssembly.Module> {
   assertBrowserSupport();
-  const loaded = compiled ?? await (async () => {
+  let loaded: WebAssembly.Module;
+  let runtimeKey: string;
+  if (compiled !== undefined) {
+    loaded = compiled;
+    runtimeKey = pinnedUserspaceSha256(compiled, target) ?? source;
+  } else {
     const response = await fetch(source);
     if (!response.ok) throw new VMError("CORE_LOAD_FAILED", "Userspace Wasm fetch failed");
-    return compileFetchedModule(response);
-  })();
+    const hashClone = response.clone();
+    const [compiledModule, digest] = await Promise.all([
+      compileFetchedModule(response),
+      hashWasmResponse(hashClone),
+    ]);
+    loaded = compiledModule;
+    runtimeKey = digest;
+  }
   module = loaded;
   wasmUrl = source;
+  wasmRuntimeKey = runtimeKey;
   return loaded;
 }
 
@@ -657,18 +688,32 @@ function mountRuntimeRootfs(binding:Pick<RuntimeState,"instance"|"memory">, root
     return effectiveCpus;
 }
 
-async function createMountedRuntime(rootfs: Uint8Array, cpuProfile: UserspaceCpuProfile, rootTreeSha256?: string, workspaceBaseSha256?: string, startup: "files" | "scaffold" = "files"): Promise<RuntimeState> {
+async function createMountedRuntime(
+  rootfs: Uint8Array,
+  cpuProfile: UserspaceCpuProfile,
+  rootTreeSha256?: string,
+  workspaceBaseSha256?: string,
+  startup: "files" | "scaffold" = "files",
+  aot?: FileMount["aot"],
+): Promise<RuntimeState> {
   if (disposing) throw new VMError("ABORTED", "Userspace mounting cancelled");
   if (module === undefined || wasmUrl === undefined) throw new VMError("CORE_LOAD_FAILED", "Userspace worker is not initialized");
   if (mount.rootPersistence === "persistent" && (rootTreeSha256 === undefined || storage === undefined)) throw new VMError("FEATURE_NOT_AVAILABLE", "Persistent Userspace system files require a managed rootfs and durable storage");
   const prebuilt = pendingBinding;
   pendingBinding = undefined;
-  const binding = await (prebuilt ?? instantiateRuntime(module, wasmUrl, executionTiming, jitInstall, warnJitDegraded, undefined, true, mount.target));
+  const binding = await (prebuilt ?? instantiateRuntime(module, wasmRuntimeKey ?? wasmUrl, executionTiming, jitInstall, warnJitDegraded, undefined, true, mount.target));
   const cancellation = new AbortController();
   runtimeMountingCancellation = cancellation;
   try {
     if (isDisposing()) throw new VMError("ABORTED", "Userspace mounting cancelled");
     const effectiveCpus = mountRuntimeRootfs(binding,rootfs,cpuProfile,workspaceBaseSha256);
+    if (aot !== undefined && cpuProfile !== "android-arm64") {
+      binding.aotRuntime.configure(binding.core, aot, {
+        flatWindowMode: true,
+        smpCoherent: effectiveCpus > 1,
+        sharedMemory: binding.memory.buffer instanceof SharedArrayBuffer,
+      });
+    }
     const runtime = newRuntimeState(binding, startup === "scaffold" ? "scaffold" : "ready", rootTreeSha256, workspaceBaseSha256);
     runtime.smpCpus = effectiveCpus;
     bindRuntimeServices(runtime);
@@ -738,10 +783,14 @@ function attachVcpuPool(runtime: RuntimeState): void {
       }
     },
   });
+  runtime.jitRuntime.setCompiledModulePool(runtime.vcpuPool);
+  runtime.androidExecution?.setSharedModules(runtime.vcpuPool);
 }
 
 async function drainVcpuPool(runtime: RuntimeState): Promise<void> {
   runtime.deferredWorkers?.cancel();
+  runtime.jitRuntime.setCompiledModulePool(undefined);
+  runtime.androidExecution?.setSharedModules(undefined);
   const pool = runtime.vcpuPool;
   if (pool === undefined) return;
   delete runtime.vcpuPool;
@@ -890,6 +939,13 @@ async function configureCheckpoints(configuration: NativeCheckpointConfiguration
       previous.jitRuntime.invalidate();
       // The native discard retired the sole heap. Remount in the same Wasm instance.
       const effectiveCpus = mountRuntimeRootfs(previous,configuration.mount.rootfs,configuration.mount.cpuProfile,configuration.mount.workspaceBaseSha256);
+      if (configuration.mount.aot !== undefined && configuration.mount.cpuProfile !== "android-arm64") {
+        previous.aotRuntime.configure(previous.core, configuration.mount.aot, {
+          flatWindowMode: true,
+          smpCoherent: effectiveCpus > 1,
+          sharedMemory: previous.memory.buffer instanceof SharedArrayBuffer,
+        });
+      }
       const replacement:RuntimeState={...previous,smpCpus:effectiveCpus,startup:"scaffold",rootTreeSha256:configuration.mount.rootTreeSha256,workspaceBaseSha256:configuration.mount.workspaceBaseSha256,pendingResult:undefined,coldInterpreterWork:0};
       delete replacement.hostService;delete replacement.rootPersistence;delete replacement.workspacePersistence;delete replacement.vcpuPool;delete replacement.deferredWorkers;
       previous.runtimeProbes?.dispose();previous.jsProcesses?.dispose();
@@ -1027,7 +1083,7 @@ async function ensureManagedRuntime(source: FileMount, startup: "files" | "scaff
   if (runtimeState !== undefined) return runtimeState;
   if (runtimeMounting !== undefined) return runtimeMounting;
   if (storage === undefined) throw filesUnavailable("no-root-filesystem");
-  const mounting = createMountedRuntime(source.rootfs, source.cpuProfile, source.rootTreeSha256, source.workspaceBaseSha256, startup);
+  const mounting = createMountedRuntime(source.rootfs, source.cpuProfile, source.rootTreeSha256, source.workspaceBaseSha256, startup, source.aot);
   runtimeMounting = mounting;
   void mounting.catch(() => { if (runtimeMounting === mounting) runtimeMounting = undefined; });
   return mounting;
@@ -1123,7 +1179,9 @@ function run(active: RuntimeState): void {
   workspaceCommit.pauseIdle();
   try {
     runUserspaceSlice(active, slicePorts);
+    active.jsProcesses?.setGuestActive(runtimeRunScheduled);
   } catch (error) {
+    active.jsProcesses?.setGuestActive(false);
     for (const process of [...processes.values()]) failProcess(process, error);
   } finally { stdin.pump(); }
 }

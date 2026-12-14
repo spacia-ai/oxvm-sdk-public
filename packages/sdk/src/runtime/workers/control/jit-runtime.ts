@@ -75,9 +75,19 @@ import {
   prepareJitModule,
 } from "./jit-module-install.js";
 import type { SystemJitInstallMode } from "../../protocol/system-trace-background-compile.js";
-import type { SystemAotRuntime } from "./aot-runtime.js";
+import type { AotRuntime } from "./aot-runtime.js";
 import { aotInstallEntry, attemptAotInstall, clearJitBindings } from "./jit-aot.js";
 import { recordSystemTrace, systemTraceBase, systemTraceCpu, systemTraceEnabled } from "./trace.js";
+import {
+  type SharedCompiledModuleCache,
+  wasmModuleContentKey,
+} from "../userspace-vcpu-protocol.js";
+
+/** Optional cross-vCPU compiled-module cache + compile boundary hooks for `JitRuntime`. */
+export interface JitCompiledModulePool extends SharedCompiledModuleCache {
+  readonly onBeforeCompile?: () => void;
+  readonly onAfterCompile?: () => void;
+}
 
 const JIT_EXIT_CONTINUE = 0;
 const JIT_EXIT_GUARD = 1;
@@ -114,13 +124,14 @@ export class JitRuntime {
   readonly #install: JitDeferredInstall;
   readonly #translated: JitTranslatedInstall;
   readonly #onDegraded: ((degradation: JitDegradation) => void) | undefined;
+  #compiledModulePool: JitCompiledModulePool | undefined;
   #lastActionInterpreted = false;
 
   /** `onDegraded` hears the JIT leave `active` after a compile or instantiation failure, once
    * per runtime generation. */
   constructor(
     private readonly timingMode: ExecutionTimingMode = { kind: "disabled" },
-    private readonly aotRuntime?: SystemAotRuntime,
+    private readonly aotRuntime?: AotRuntime,
     install: JitDeferredInstall = new JitDeferredInstall(),
     onDegraded?: (degradation: JitDegradation) => void,
     translated: JitTranslatedInstall = new JitTranslatedInstall(),
@@ -142,6 +153,7 @@ export class JitRuntime {
     this.invalidate();
     this.#install.dispose();
     this.#translated.dispose();
+    this.aotRuntime?.dispose();
     return Promise.resolve();
   }
 
@@ -165,6 +177,12 @@ export class JitRuntime {
   /** Selects how Tier-1 modules are installed (diagnostic A/B switch). */
   configureInstall(mode: SystemJitInstallMode): void {
     this.#install.configure(mode);
+  }
+
+  /** Attaches or detaches a cross-vCPU shared compiled-module pool for synchronous and deferred compiles. */
+  setCompiledModulePool(pool: JitCompiledModulePool | undefined): void {
+    this.#compiledModulePool = pool;
+    this.#install.setSharedModules(pool);
   }
 
   /** Whether the guest's slice should end so a compiled module can be installed: one is ready
@@ -291,7 +309,9 @@ export class JitRuntime {
         );
       }
       const bindingKey = `${action.cacheKey.toString(16)}:${action.moduleLength}`;
-      const artifactKey = `${action.artifactCacheKey.toString(16)}:${action.artifactModuleLength}`;
+      const artifactKey = action.moduleLength === 0
+        ? bindingKey
+        : `${action.artifactCacheKey.toString(16)}:${action.artifactModuleLength}`;
       const candidate = loaded.jitBlocks.get(artifactKey);
       cacheHit = candidate !== undefined;
       if (candidate === undefined ||
@@ -505,6 +525,7 @@ export class JitRuntime {
         runtime: this.aotRuntime,
         action,
         imports: jitImports(loaded),
+        includeInstructions: systemTraceEnabled(loaded),
         install: (prepared, pending) => installJitBlock(
           loaded,
           0,
@@ -613,8 +634,23 @@ export class JitRuntime {
         compileMilliseconds = translated.batch.compileMilliseconds / translated.batch.members;
         block = installTranslatedJitModule(loaded, prepared, translated);
       } else {
-        const compiledModule = compileJitModule(moduleBytes);
-        compileMilliseconds = this.elapsed(compileStarted);
+        const pool = this.#compiledModulePool;
+        const contentKey = pool === undefined ? undefined : wasmModuleContentKey(moduleBytes);
+        const cached = contentKey === undefined ? undefined : pool?.lookupKey(contentKey);
+        let compiledModule: WebAssembly.Module;
+        if (cached !== undefined) {
+          compiledModule = cached;
+          compileMilliseconds = 0;
+        } else {
+          pool?.onBeforeCompile?.();
+          try {
+            compiledModule = compileJitModule(moduleBytes);
+          } finally {
+            pool?.onAfterCompile?.();
+          }
+          compileMilliseconds = this.elapsed(compileStarted);
+          if (contentKey !== undefined) pool?.publishKey(contentKey, compiledModule);
+        }
         abortIfCanceled(requestId);
         block = installCompiledJitModule(loaded, prepared, compiledModule, compileMilliseconds);
       }

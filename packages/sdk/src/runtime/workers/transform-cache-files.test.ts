@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { MemoryDirectory } from "./opfs-double.test-support.js";
-import { decodeTransformCacheEntries, type TransformCacheEntry } from "./assistance/transform-cache.js";
+import { decodeTransformCachePayload, type TransformCacheEntry } from "./assistance/transform-cache.js";
 import { readTransformCache, writeTransformCache } from "./transform-cache-files.js";
 
 const encoder = new TextEncoder(), decoder = new TextDecoder();
@@ -34,7 +34,7 @@ describe("transform-cache-files shared content-addressed tier", () => {
     // Brand-new workspace ws-2 in the same scope and image base hits shared cache immediately.
     const hitBytes = await readTransformCache(scopeOne, "ws-2", NAMESPACE, { sharedKey: IMAGE_BASE_A });
     expect(hitBytes).toBeDefined();
-    expect(decodeTransformCacheEntries(JSON.parse(decoder.decode(hitBytes))).map(item => item.key)).toEqual([key1]);
+    expect(decodeTransformCachePayload(JSON.parse(decoder.decode(hitBytes))).map(item => item.key)).toEqual([key1]);
 
     // Different image base or different embedder scope never sees ws-1's entries.
     expect(await readTransformCache(scopeOne, "ws-2", NAMESPACE, { sharedKey: IMAGE_BASE_B })).toBeUndefined();
@@ -44,7 +44,7 @@ describe("transform-cache-files shared content-addressed tier", () => {
     await writeTransformCache(scopeOne, "ws-2", NAMESPACE, encode([entry(key2, "ws2")]), IMAGE_BASE_A);
     const mergedBytes = await readTransformCache(scopeOne, "ws-3", NAMESPACE, { sharedKey: IMAGE_BASE_A });
     expect(mergedBytes).toBeDefined();
-    expect(decodeTransformCacheEntries(JSON.parse(decoder.decode(mergedBytes))).map(item => item.key).sort()).toEqual([key1, key2]);
+    expect(decodeTransformCachePayload(JSON.parse(decoder.decode(mergedBytes))).map(item => item.key).sort()).toEqual([key1, key2]);
   });
 
   it("degrades gracefully on corrupt shared cache and supports pre-seeded image transforms", async () => {
@@ -57,7 +57,7 @@ describe("transform-cache-files shared content-addressed tier", () => {
       readSeed: () => Promise.resolve(encode([entry(keySeed, "seed")])),
     });
     expect(seeded).toBeDefined();
-    expect(decodeTransformCacheEntries(JSON.parse(decoder.decode(seeded))).map(item => item.key)).toEqual([keySeed]);
+    expect(decodeTransformCachePayload(JSON.parse(decoder.decode(seeded))).map(item => item.key)).toEqual([keySeed]);
 
     // Corrupt shared file never blocks reading a healthy workspace-local file.
     const root = await (await scope.getDirectoryHandle("transform-cache", { create: true }))
@@ -70,6 +70,6 @@ describe("transform-cache-files shared content-addressed tier", () => {
     await writeTransformCache(scope, "ws-healthy", NAMESPACE, encode([entry(key1, "healthy")]));
     const recovered = await readTransformCache(scope, "ws-healthy", NAMESPACE, { sharedKey: IMAGE_BASE_A });
     expect(recovered).toBeDefined();
-    expect(decodeTransformCacheEntries(JSON.parse(decoder.decode(recovered))).map(item => item.key)).toEqual([key1]);
+    expect(decodeTransformCachePayload(JSON.parse(decoder.decode(recovered))).map(item => item.key)).toEqual([key1]);
   });
 });

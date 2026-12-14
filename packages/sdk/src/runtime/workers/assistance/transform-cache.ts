@@ -1,6 +1,6 @@
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex } from "@noble/hashes/utils.js";
-import { boolean, exactKeys, record, string } from "../../decode.ts";
+import { boolean, exactKeys, integer, record, string } from "../../decode.ts";
 import type { TransformedSource } from "./compiler.ts";
 import type { ModuleBindings } from "./module-bindings.ts";
 
@@ -18,14 +18,14 @@ import type { ModuleBindings } from "./module-bindings.ts";
  */
 
 /** Changes with any change to what lowering produces for the same input (module-bindings.ts, compiler.ts). */
-export const TRANSFORM_CACHE_FORMAT = 1;
+export const TRANSFORM_CACHE_FORMAT = 2;
 /** A module whose lowered parts are larger than this is lowered every time instead of being kept. */
 export const TRANSFORM_CACHE_ENTRY_MAX_CHARACTERS = 48 * 1024 * 1024;
 /** New entries wait this long for more before they are sent, so one start sends one batch. */
 const PUBLISH_DELAY_MS = 1_000;
 
 /** What linking needs of a module: its bindings without the text that only lowering reads. */
-export type ModuleShape = Omit<ModuleBindings, "code" | "map" | "implementation">;
+export type ModuleShape = Omit<ModuleBindings, "code" | "map" | "implementation" | "prelowered">;
 export interface LoweredModule {
   readonly shape: ModuleShape;
   /** The module's SystemJS registration and its implementation, both as `transformSource` returned them. */
@@ -111,6 +111,28 @@ function shapeOf(bindings: ModuleBindings): ModuleShape {
 
 function size(parts: Pick<LoweredModule, "registration" | "implementation">): number {
   return parts.registration.code.length + parts.registration.map.length + parts.implementation.code.length + parts.implementation.map.length;
+}
+
+/** Approximate UTF-8 footprint of one cached module entry for bounded in-memory pooling. */
+export function estimateTransformEntryBytes(entry: TransformCacheEntry): number {
+  return size(entry.module) + 512;
+}
+
+/** Encodes a versioned transform-cache file envelope; a format bump rejects older files cleanly. */
+export function encodeTransformCacheEnvelope(entries: readonly TransformCacheEntry[]): Uint8Array<ArrayBuffer> {
+  return new Uint8Array(encoder.encode(JSON.stringify({ version: TRANSFORM_CACHE_FORMAT, entries })));
+}
+
+/** Decodes either a versioned envelope or a legacy bare entry array; rejects mismatched versions or extra keys. */
+export function decodeTransformCachePayload(value: unknown): TransformCacheEntry[] {
+  if (Array.isArray(value)) return decodeTransformCacheEntries(value);
+  const envelope = record(value, "transform cache envelope");
+  exactKeys(envelope, ["version", "entries"]);
+  const version = integer(envelope["version"], "transform cache format version", 1);
+  if (version !== TRANSFORM_CACHE_FORMAT) {
+    throw new TypeError(`Unsupported transform cache format version: ${String(version)}`);
+  }
+  return decodeTransformCacheEntries(envelope["entries"]);
 }
 
 /** Entries as the runtime sends them at process start; a malformed one fails the start, never a module. */

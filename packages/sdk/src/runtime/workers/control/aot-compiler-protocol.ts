@@ -1,7 +1,10 @@
-import { exactKeys, integer, record, string } from "../../decode.js";
+import { boolean, exactKeys, integer, record, string } from "../../decode.js";
 import { VMError } from "../../errors.js";
+import type { AotIndexExecutionMode } from "../../core-abi/aot-index.js";
+import type { WasmCodeCacheScope } from "./wasm-code-cache.js";
 
-export const AOT_COMPILER_PROTOCOL_VERSION = 1;
+/** Version 3 carries `sharedMemory` for off-thread AOT Liftoff warm-up alongside `executionMode` and `cacheScope`. */
+export const AOT_COMPILER_PROTOCOL_VERSION = 3;
 
 export interface AotCompilerRequest {
   readonly version: typeof AOT_COMPILER_PROTOCOL_VERSION;
@@ -9,6 +12,9 @@ export interface AotCompilerRequest {
   readonly id: number;
   readonly runtimeEpoch: number;
   readonly catalogGeneration: bigint;
+  readonly executionMode: AotIndexExecutionMode;
+  readonly sharedMemory: boolean;
+  readonly cacheScope: WasmCodeCacheScope | null;
   readonly url: string;
   readonly byteLength: number;
   readonly sha256: string;
@@ -42,25 +48,45 @@ export type AotCompilerResponse =
 export function decodeAotCompilerRequest(value: unknown): AotCompilerRequest {
   const message = record(value, "AOT compiler request");
   exactKeys(message, [
-    "version", "type", "id", "runtimeEpoch", "catalogGeneration", "url",
-    "byteLength", "sha256", "sourceSha256", "memberCount",
+    "version", "type", "id", "runtimeEpoch", "catalogGeneration", "executionMode", "sharedMemory",
+    "cacheScope", "url", "byteLength", "sha256", "sourceSha256", "memberCount",
   ]);
   if (
     integer(message["version"], "AOT compiler protocol") !== AOT_COMPILER_PROTOCOL_VERSION
     || string(message["type"], "AOT compiler request type") !== "compile"
   ) throw protocol("AOT compiler request version or type is invalid");
+  const executionMode = message["executionMode"];
+  if (executionMode !== "system" && executionMode !== "userspace") {
+    throw protocol("AOT compiler execution mode is invalid");
+  }
   return {
     version: AOT_COMPILER_PROTOCOL_VERSION,
     type: "compile",
     id: integer(message["id"], "AOT compiler request ID", 1),
     runtimeEpoch: integer(message["runtimeEpoch"], "AOT runtime epoch", 1),
     catalogGeneration: positiveBigint(message["catalogGeneration"], "AOT catalog generation"),
+    executionMode,
+    sharedMemory: boolean(message["sharedMemory"], "AOT pack shared memory"),
+    cacheScope: decodeCacheScope(message["cacheScope"]),
     url: httpUrl(message["url"]),
     byteLength: integer(message["byteLength"], "AOT pack bytes", 1, 4 * 1024 * 1024),
     sha256: digest(message["sha256"], "AOT pack digest"),
     sourceSha256: digest(message["sourceSha256"], "AOT source digest"),
     memberCount: integer(message["memberCount"], "AOT pack members", 1, 256),
   };
+}
+
+function decodeCacheScope(value: unknown): WasmCodeCacheScope | null {
+  if (value === null) return null;
+  const scope = record(value, "AOT code cache scope");
+  exactKeys(scope, ["engineReleaseId", "jitApiVersion", "cpuKey"]);
+  const engineReleaseId = string(scope["engineReleaseId"], "AOT cache engine release");
+  const cpuKey = string(scope["cpuKey"], "AOT cache CPU key");
+  const jitApiVersion = integer(scope["jitApiVersion"], "AOT cache JIT API version", 1, 0x7fff_ffff);
+  if (!/^[A-Za-z0-9._:-]{1,128}$/u.test(engineReleaseId) || !/^[A-Za-z0-9._:-]{1,128}$/u.test(cpuKey)) {
+    throw protocol("AOT code cache scope identifier is invalid");
+  }
+  return { engineReleaseId, jitApiVersion, cpuKey };
 }
 
 export function decodeAotCompilerResponse(value: unknown): AotCompilerResponse {

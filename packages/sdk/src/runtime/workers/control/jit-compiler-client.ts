@@ -1,9 +1,14 @@
 import { AttentionReceipts, createAttentionCounter, type AttentionCounter } from "../../host-attention.js";
 import {
+  type SharedCompiledModuleCache,
+  wasmModuleContentKey,
+} from "../userspace-vcpu-protocol.js";
+import {
   JIT_COMPILER_PROTOCOL_VERSION,
   type JitCompilerRequest,
   decodeJitCompilerResponse,
 } from "./jit-compiler-protocol.js";
+import type { WasmCodeCacheScope } from "./wasm-code-cache.js";
 
 /** The compiler worker as the execution worker uses it. */
 export interface JitCompilerTransport {
@@ -27,6 +32,8 @@ export interface JitCompilerHost {
   readonly timer: JitCompilerTimer;
   readonly sharedCounter: () => AttentionCounter | null;
   readonly warmEntries?: boolean;
+  readonly sharedModules?: SharedCompiledModuleCache;
+  readonly codeCache?: WasmCodeCacheScope | null;
 }
 
 export interface JitCompilerLimits {
@@ -72,6 +79,8 @@ export class JitCompilerClient {
   readonly #host: JitCompilerHost;
   readonly #limits: JitCompilerLimits;
   readonly #inFlight = new Map<number, number>();
+  readonly #inFlightKeys = new Map<number, string>();
+  #sharedModules: SharedCompiledModuleCache | undefined;
   #results: JitCompileResult[] = [];
   #transport: JitCompilerTransport | undefined;
   #ready: AttentionCounter | null = null;
@@ -85,6 +94,13 @@ export class JitCompilerClient {
   constructor(host: JitCompilerHost, limits: JitCompilerLimits = DEFAULT_JIT_COMPILER_LIMITS) {
     this.#host = host;
     this.#limits = limits;
+    this.#sharedModules = host.sharedModules;
+  }
+
+  /** Attaches or detaches a cross-vCPU shared compiled-module cache (ADR 0032 SMP). */
+  setSharedModules(cache: SharedCompiledModuleCache | undefined): void {
+    this.#sharedModules = cache;
+    if (cache === undefined) this.#inFlightKeys.clear();
   }
 
   /** Why compiles cannot be sent, or null while the client works. */
@@ -106,7 +122,17 @@ export class JitCompilerClient {
   submit(bytes: Uint8Array<ArrayBuffer>): number {
     const id = this.#nextId;
     this.#nextId = this.#nextId === MAX_ID ? 1 : this.#nextId + 1;
+    let contentKey: string | undefined;
+    if (this.#sharedModules !== undefined) {
+      contentKey = wasmModuleContentKey(bytes);
+      const cached = this.#sharedModules.lookupKey(contentKey);
+      if (cached !== undefined) {
+        this.#results.push({ kind: "compiled", id, module: cached, compileMilliseconds: 0 });
+        return id;
+      }
+    }
     this.#inFlight.set(id, this.#host.now());
+    if (contentKey !== undefined) this.#inFlightKeys.set(id, contentKey);
     const transport = this.#connect();
     if (transport === undefined) {
       this.#abandonInFlight("worker-failure");
@@ -155,6 +181,7 @@ export class JitCompilerClient {
   /** Forgets every compile in flight; their late results are ignored. */
   reset(): void {
     this.#inFlight.clear();
+    this.#inFlightKeys.clear();
     this.#results = [];
     this.#epoch = this.#epoch === MAX_ID ? 1 : this.#epoch + 1;
     this.#cancelTimer();
@@ -185,6 +212,7 @@ export class JitCompilerClient {
       type: "attach",
       ready: this.#ready,
       warmEntries: this.#host.warmEntries ?? false,
+      ...(this.#host.codeCache === undefined ? {} : { codeCache: this.#host.codeCache }),
     };
     try {
       transport.postMessage(attach, []);
@@ -206,6 +234,11 @@ export class JitCompilerClient {
     }
     this.#received?.delivered();
     if (response.epoch !== this.#epoch || !this.#inFlight.delete(response.id)) return;
+    const contentKey = this.#inFlightKeys.get(response.id);
+    this.#inFlightKeys.delete(response.id);
+    if (response.type === "compiled" && contentKey !== undefined) {
+      this.#sharedModules?.publishKey(contentKey, response.module);
+    }
     this.#results.push(
       response.type === "compiled"
         ? {
@@ -236,6 +269,7 @@ export class JitCompilerClient {
   #abandonInFlight(reason: JitCompileAbandonReason): void {
     for (const id of this.#inFlight.keys()) this.#results.push({ kind: "abandoned", id, reason });
     this.#inFlight.clear();
+    this.#inFlightKeys.clear();
     this.#cancelTimer();
   }
 
@@ -281,7 +315,10 @@ export class JitCompilerClient {
 
 /** The browser host: a module worker, `performance.now`, `setTimeout` and, when cross-origin
  * isolated, a shared ready counter. */
-export function browserJitCompilerHost(warmEntries = false): JitCompilerHost {
+export function browserJitCompilerHost(
+  warmEntries = false,
+  codeCache?: WasmCodeCacheScope | null,
+): JitCompilerHost {
   let handle: ReturnType<typeof setTimeout> | undefined;
   return {
     createTransport: () => new Worker(
@@ -301,5 +338,6 @@ export function browserJitCompilerHost(warmEntries = false): JitCompilerHost {
     },
     sharedCounter: createAttentionCounter,
     warmEntries,
+    ...(codeCache === undefined ? {} : { codeCache }),
   };
 }

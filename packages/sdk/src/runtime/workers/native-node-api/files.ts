@@ -10,7 +10,7 @@ import type { AssistanceOperation, AssistanceSocketAddress } from "../../protoco
 import type { AssistanceResult, AssistanceStat } from "../../protocol/assistance-reply.js";
 import { NativeFileWatches } from "./watches.js";
 import { nativeOpenFlags, nodeResult, type CompoundFilePort, type CompoundFileReply, type CompoundFileStep } from "../assistance/node-file-operations.js";
-import type { ModulePathInfo } from "../assistance/module-files.js";
+import type { ModuleCandidatesPort, ModulePathInfo } from "../assistance/module-files.js";
 import { linuxErrnoCode } from "../../linux-errno.js";
 
 const AT_SYMLINK_NOFOLLOW = 0x100, AT_EMPTY_PATH = 0x1000;
@@ -21,6 +21,14 @@ type Request = Generator<LinuxOperation<LinuxResult>, AssistanceResult, LinuxRes
 export function nativeModulePathInfo(client: Pick<LinuxClient, "sync">, path: string): ModulePathInfo {
   try { const info = client.sync(operations.pathInfo(path), "owned"); return { path: info.path, mode: info.stat.mode }; }
   catch (error) { return nodeResult(nodeError(error, { kind: "stat", path })); }
+}
+
+export function nativeModuleCandidates(client: Pick<LinuxClient, "sync">): ModuleCandidatesPort {
+  return {
+    resolve(candidates, options) {
+      return client.sync(compoundFileOperations.resolveModuleCandidates(candidates, options), "owned");
+    },
+  };
 }
 
 /** Both call styles execute the same bounded operation sequence. Rust owns Linux semantics. */
@@ -84,6 +92,12 @@ function* perform<T>(request: LinuxOperation<T>): Generator<LinuxOperation<Linux
   const result = yield { ...request, decode: value => value };
   return request.decode(result);
 }
+function* closeDirectory(fd: number, complete: boolean): Generator<LinuxOperation<LinuxResult>, void, LinuxResult> {
+  // Preserve a failed read or cancellation. A transport violation must still surface.
+  try { yield* perform(operations.close(fd)); }
+  catch (error) { if (complete || !(error instanceof LinuxError)) throw error; }
+}
+
 function stat(value: LinuxFileStat & { readonly rdev: bigint; readonly blockSize: bigint; readonly blocks: bigint }): AssistanceStat {
   return { details: { rdev: value.rdev, birthtimeNs: null }, dev: value.device, ino: value.inode, nlink: value.links, mode: value.mode, uid: value.uid, gid: value.gid, size: value.size, blocks: value.blocks, blksize: Number(value.blockSize), atimeNs: value.accessedNs, mtimeNs: value.modifiedNs, ctimeNs: value.changedNs };
 }
@@ -162,13 +176,17 @@ function* fileRequest(input: AssistanceOperation, watches: NativeFileWatches): R
         }
         const entries = listed.entries.filter(entry => entry.name !== "." && entry.name !== "..");
         if (listed.kind === "partial") {
+          let complete = false;
           try {
             for (;;) {
               const next = yield* perform(operations.getdents(listed.fd));
               if (next.length === 0) break;
               for (const entry of next) if (entry.name !== "." && entry.name !== "..") entries.push(entry);
             }
-          } finally { yield* perform(operations.close(listed.fd)); }
+            complete = true;
+          } finally {
+            yield* closeDirectory(listed.fd, complete);
+          }
         }
         return input.kind === "readdir"
           ? { kind: "names", names: entries.map(entry => entry.name) }

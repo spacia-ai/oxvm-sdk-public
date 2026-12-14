@@ -1,4 +1,32 @@
 import { preserveEmptyAsyncFunctions } from "./async-intrinsics.js";
+import type { ModuleShape } from "./transform-cache.js";
+
+export interface LoweredModuleOutput {
+  readonly shape: ModuleShape;
+  readonly registration: TransformedSource;
+  readonly implementation: TransformedSource;
+}
+
+export interface EvalLiteralSpan {
+  readonly start: number;
+  readonly end: number;
+  readonly value: string;
+}
+
+export interface LowerScriptOptions {
+  readonly format?: "commonjs" | "module" | "script";
+  readonly rewriteImport?: boolean;
+  readonly lowerAsync?: boolean;
+  readonly inputSourceMap?: string;
+  readonly collectEvalLiterals?: boolean;
+}
+
+export interface LoweredScriptOutput extends TransformedSource {
+  readonly importName: string;
+  readonly rewritten: boolean;
+  readonly requiresAsyncLowering: boolean;
+  readonly evalLiterals: readonly EvalLiteralSpan[];
+}
 
 /** A pinned compiler's callable boundary; dependency values never escape unchecked. */
 export interface AssistanceCompiler {
@@ -8,6 +36,12 @@ export interface AssistanceCompiler {
    * top-level declaration, and `var` or a function declaration outside function and class
    * bodies. `unparsed` when the compiler cannot parse it. */
   scriptBindings(source: string): ScriptBindings;
+  /** Optional single-pass Rust/Wasm ESM lowerer replacing Babel + double-SWC. */
+  readonly lowerModule?: (source: string, filename: string, sourceMarker?: string) => LoweredModuleOutput;
+  /** Optional single-pass Rust/Wasm CommonJS/script lowerer with in-AST empty-async preservation. */
+  readonly lowerScript?: (source: string, filename: string, options?: LowerScriptOptions) => LoweredScriptOutput;
+  /** Optional direct TypeScript transform pass. */
+  readonly stripTypeScript?: (source: string, sourceUrl?: string) => TransformedSource;
 }
 
 export type ScriptBindings = "none" | "global" | "unparsed";
@@ -131,6 +165,15 @@ export function transformSource(
   filename: string,
   inputSourceMap?: string,
 ): TransformedSource {
+  if (compiler.lowerScript !== undefined && format === "commonjs") {
+    const lowered = compiler.lowerScript(source, filename, {
+      format: "commonjs",
+      rewriteImport: false,
+      lowerAsync: true,
+      ...(inputSourceMap === undefined ? {} : { inputSourceMap }),
+    });
+    return { code: lowered.code, map: lowered.map };
+  }
   const prepared = preserveEmptyAsyncFunctions(source, filename, format, inputSourceMap);
   source = prepared.code;
   inputSourceMap = prepared.map;

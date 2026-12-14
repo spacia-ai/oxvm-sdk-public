@@ -63,6 +63,8 @@ export function bridgeCommand(context: WasiContext, process: ProcessSyncHost | u
       guest.check(outHandle, 4); guest.check(outSizes, 8);
       const spec = decodeRequest(guest.read(pointer, length));
       if (retained + spec.stdoutLimit + spec.stderrLimit > NATIVE.retainedBytes) throw new WasiError(WASI.nomem);
+      // The child reads and writes the same files: it sees what the program wrote, and the program sees its writes.
+      context.fileCache.flushAllAndInvalidate();
       const result = process.runSync(spec);
       if (result.stdout.byteLength > spec.stdoutLimit || result.stderr.byteLength > spec.stderrLimit) throw new RangeError("the host returned more output than the limit");
       const handle = results.add(result);

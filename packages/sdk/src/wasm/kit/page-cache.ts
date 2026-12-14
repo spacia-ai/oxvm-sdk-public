@@ -324,6 +324,24 @@ export class FilePageCache {
     }
   }
 
+  /** Drops any cached pages overlapping `[offset, offset + length)` after a pass-through host write. */
+  invalidateRange(path: string, offset: number, length: number): void {
+    const file = this.#files.get(path);
+    if (file === undefined || length <= 0) return;
+    const end = offset + length;
+    const firstPage = Math.floor(offset / this.#pageBytes);
+    const lastPage = Math.floor((end - 1) / this.#pageBytes);
+    for (let pageIndex = firstPage; pageIndex <= lastPage; pageIndex += 1) {
+      const slot = file.pages.get(pageIndex);
+      if (slot === undefined) continue;
+      file.pages.delete(pageIndex);
+      this.#lru.delete(lruKey(path, pageIndex));
+      this.#totalBytes -= slot.data.byteLength;
+    }
+    if (end > file.writtenEnd) file.writtenEnd = end;
+    if (file.size !== undefined && end > file.size) file.size = end;
+  }
+
   truncate(path: string, length: number): void {
     const file = this.#files.get(path);
     if (file === undefined) return;

@@ -1,6 +1,7 @@
 /// <reference lib="webworker" />
 
 import { decodeCoreRuntimeProfile } from "../core-abi/profile.js";
+import { reuseChanges } from "./userspace-jit-reuse-counters.test-support.js";
 import { encodeUserspaceArguments } from "../userspace-abi.js";
 import { exactKeys, integer, record, string } from "../decode.js";
 import { readExportedView } from "./control/core.js";
@@ -69,6 +70,7 @@ async function run(raw: unknown): Promise<void> {
         residentAdapterCompletions: String(after.jitResidentAdapterCompletions - before.jitResidentAdapterCompletions),
         residentTaskSwitches: String(after.jitResidentTaskSwitches - before.jitResidentTaskSwitches),
         residentHostWaitExits: String(after.jitResidentHostWaitExits - before.jitResidentHostWaitExits),
+        reuse: reuseChanges(before, after),
         tier1Adoptions: String(after.jitTierOneReuseAdoptions - before.jitTierOneReuseAdoptions),
         tier2Adoptions: String(after.jitTierTwoReuseAdoptions - before.jitTierTwoReuseAdoptions),
         validationBytes: String(after.jitTierOneReuseValidationBytes - before.jitTierOneReuseValidationBytes

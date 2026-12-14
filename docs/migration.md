@@ -875,3 +875,20 @@ Userspace API 162 pairs `OXJR 6` (bounded compound file operations `65560..=6556
 Deploy matching engine and SDK builds; mismatched `OXJR` or `USERSPACE_API_VERSION` peers fail
 loudly at initialization or admission. `decodeJSProcessTrace` continues to read historical `OXJT`
 15–25 traces alongside `OXJT 26`.
+
+## Userspace API 164–165: module-resolution batching, Userspace AOT (`OXAI v3`), IPC/socket batching (`OXJR 8`), SMP module broadcast, and N-API operation set 4
+
+- **Userspace API 164 (`OXJR 7`, `OXJT 27`)** adds `resolve-module-candidates` (`65564`) with
+  atomic VFS `mutation_generation` validation for cold CJS/ESM module resolution, plus the
+  single-pass `oxvm-js-lowerer` Wasm module lowerer (`TRANSFORM_CACHE_FORMAT = 2`).
+- **Userspace API 165 (`OXJR 8`, `OXJT 28`)** adds `read-dir-stat` (`65565`) and
+  `recvfrom-drain` (`65566`), mode-neutral Userspace AOT (`OXAI` v3 with `executionMode`,
+  `flatWindowMode`, and `smpCoherent` validation; `AOT_COMPILER_PROTOCOL_VERSION = 2`), default-on
+  `CacheStorage` + `WebAssembly.compileStreaming` disk code caching (`JIT_COMPILER_PROTOCOL_VERSION = 4`,
+  128 MiB LRU keyed by `(engineReleaseId, jitApiVersion, moduleKey, cpuKey)`), multi-vCPU shared
+  module broadcast (`USERSPACE_VCPU_PROTOCOL_VERSION = 2`), opt-in WASI exclusive page caching
+  (`Preopen.exclusive` / `WasiRunOptions.fileCache`, preserving POSIX `"write-through"` defaults),
+  and N-API `BRIDGE_OPERATION_SET` / `NATIVE_OPERATION_SET = 4` batched property/class calls.
+- Deploy matching engine and SDK builds; mismatched `USERSPACE_API_VERSION`, `OXJR`, `OXAI`, or
+  `NATIVE_OPERATION_SET` peers fail loudly. `decodeJSProcessTrace` continues to read historical
+  `OXJT` 15–27 traces alongside `OXJT 28`.

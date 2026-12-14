@@ -50,12 +50,15 @@ function transfer(context: WasiContext, list: number, count: number, out: number
 
 /** fd_read, fd_write, fd_pread and fd_pwrite over the descriptor table. */
 export function streams(context: WasiContext): Readonly<Record<string, ImportFunction>> {
-  const { host } = context;
+  const { host, fileCache } = context;
   const compound = host.at === undefined ? undefined : moduleFileOperations(host.at);
-  const target = (fd: number, right: bigint) => context.table.require(fd, right).host;
   const read = (fd: number, list: number, count: number, out: number): number => {
-    let hostFd;
-    try { hostFd = target(fd, RIGHT.fdRead); } catch (error) { return context.errnoOf(error); }
+    let entry;
+    try {
+      entry = context.table.require(fd, RIGHT.fdRead);
+      if (fileCache.hasFd(entry.host)) fileCache.flush(entry.host);
+    } catch (error) { return context.errnoOf(error); }
+    const hostFd = entry.host;
     return transfer(context, list, count, out, (vector, offset, length) => {
       const bytes = host.fs.read(hostFd, length);
       if (bytes.byteLength > length) throw new RangeError(`host returned ${String(bytes.byteLength)} bytes for a ${String(length)}-byte read`);
@@ -64,14 +67,30 @@ export function streams(context: WasiContext): Readonly<Record<string, ImportFun
     }, compound === undefined ? undefined : lengths => compound.readVectors(hostFd, lengths));
   };
   const write = (fd: number, list: number, count: number, out: number): number => {
-    let hostFd;
-    try { hostFd = target(fd, RIGHT.fdWrite); } catch (error) { return context.errnoOf(error); }
+    let entry;
+    try {
+      entry = context.table.require(fd, RIGHT.fdWrite);
+      if (fileCache.hasFd(entry.host)) fileCache.flushAndEvict(entry.host);
+    } catch (error) { return context.errnoOf(error); }
+    const hostFd = entry.host;
     return transfer(context, list, count, out, (vector, offset, length) => host.fs.write(hostFd, context.memory().read(vector.pointer + offset, length)));
   };
   const pread = (fd: number, list: number, count: number, offset: bigint, out: number): number => {
-    let hostFd;
-    try { hostFd = target(fd, RIGHT.fdRead | RIGHT.fdSeek); context.requireAt(); } catch (error) { return context.errnoOf(error); }
+    let entry;
+    try { entry = context.table.require(fd, RIGHT.fdRead | RIGHT.fdSeek); context.requireAt(); } catch (error) { return context.errnoOf(error); }
     if (offset > 0x7fff_ffff_ffff_ffffn) return WASI.inval;
+    if (entry.kind === "regularFile" && entry.cacheable === true) {
+      const hostFd = entry.host;
+      return transfer(context, list, count, out, (vector, at, length, done) => {
+        const bytes = fileCache.pread(hostFd, length, offset + BigInt(done));
+        if (bytes.byteLength > length) throw new RangeError(`host returned ${String(bytes.byteLength)} bytes for a ${String(length)}-byte pread`);
+        context.memory().write(vector.pointer + at, bytes);
+        return bytes.byteLength;
+      });
+    }
+    const hostFd = entry.host;
+    // An uncached descriptor of a file another descriptor caches reads what that one wrote.
+    if (fileCache.hasFd(hostFd)) { try { fileCache.flush(hostFd); } catch (error) { return context.errnoOf(error); } }
     return transfer(context, list, count, out, (vector, at, length, done) => {
       const bytes = context.at.pread(hostFd, length, offset + BigInt(done));
       if (bytes.byteLength > length) throw new RangeError(`host returned ${String(bytes.byteLength)} bytes for a ${String(length)}-byte pread`);
@@ -83,7 +102,16 @@ export function streams(context: WasiContext): Readonly<Record<string, ImportFun
     let entry;
     try { entry = context.table.require(fd, RIGHT.fdWrite | RIGHT.fdSeek); context.requireAt(); } catch (error) { return context.errnoOf(error); }
     if (offset > 0x7fff_ffff_ffff_ffffn) return WASI.inval;
+    if (entry.kind === "regularFile" && entry.cacheable === true) {
+      const hostFd = entry.host;
+      const canRead = (entry.base & RIGHT.fdRead) !== 0n;
+      return transfer(context, list, count, out, (vector, at, length, done) => {
+        return fileCache.pwrite(hostFd, context.memory().read(vector.pointer + at, length), offset + BigInt(done), canRead);
+      }, undefined, LIMITS.regularFileWriteChunk);
+    }
     const chunk = entry.kind === "regularFile" ? LIMITS.regularFileWriteChunk : LIMITS.ioChunk;
+    // An uncached write to a file another descriptor caches: write its dirty pages first, then drop the stale view.
+    if (fileCache.hasFd(entry.host)) { try { fileCache.flushAndEvict(entry.host); } catch (error) { return context.errnoOf(error); } }
     return transfer(context, list, count, out, (vector, at, length, done) => {
       return context.at.pwrite(entry.host, context.memory().read(vector.pointer + at, length), offset + BigInt(done));
     }, undefined, chunk);

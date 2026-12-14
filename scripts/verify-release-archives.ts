@@ -13,8 +13,9 @@ import { repositoryContentError } from "./repository-layout.ts";
 // Unit tests (`*.test.*`), engine tests (`*.core-test.*`) and their helpers (`*.test-support.*`) never ship.
 const TEST_ENTRY = /\.(?:test|core-test|test-support)\./u;
 
-function compilerWasm(path: string): "esbuild" | "swc" | undefined {
+function compilerWasm(path: string): "esbuild" | "js-lowerer" | "swc" | undefined {
   if (path === "package/assets/compilers/esbuild.wasm" || /^package\/assets\/(?:qualification|runtime-host|snapshot)\/assets\/esbuild-[A-Za-z0-9_-]{8}\.wasm$/u.test(path)) return "esbuild";
+  if (path === "package/assets/compilers/js-lowerer.wasm") return "js-lowerer";
   if (/^package\/assets\/native-process\/assets\/wasm_bg-[A-Za-z0-9_-]{8}\.wasm$/u.test(path)) return "swc";
   return undefined;
 }
@@ -49,7 +50,11 @@ export async function verifyReleaseArchives(root: string, target: "private-previ
   const source: unknown = JSON.parse(await readFile(join(root, "packages/sdk/package.json"), "utf8"));
   const version = string(record(source, "SDK package")["version"], "SDK version");
   const digest = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
-  const compilers = { esbuild: digest(await readFile(join(root, "packages/sdk/assets/compilers/esbuild.wasm"))), swc: digest(await readFile(join(root, "packages/sdk/node_modules/@swc/wasm-web/wasm_bg.wasm"))) };
+  const compilers = {
+    esbuild: digest(await readFile(join(root, "packages/sdk/assets/compilers/esbuild.wasm"))),
+    "js-lowerer": digest(await readFile(join(root, "packages/sdk/assets/compilers/js-lowerer.wasm"))),
+    swc: digest(await readFile(join(root, "packages/sdk/node_modules/@swc/wasm-web/wasm_bg.wasm"))),
+  };
   for (const [name, file] of [["@oxvm/sdk", archives.sdk], ["@oxvm/cli", archives.cli]] as const) {
     const paths = run(root, "tar", ["-tzf", file]).trim().split("\n");
     const manifest: unknown = JSON.parse(run(root, "tar", ["-xzOf", file, "package/package.json"]));

@@ -51,7 +51,10 @@ export const JS_COMPOUND_READ_FILE = 65560;
 export const JS_COMPOUND_WRITE_FILE = 65561;
 export const JS_COMPOUND_READ_DIR = 65562;
 export const JS_COMPOUND_REMOVE_TREE = 65563;
-export const JS_MAX_OPERATION = JS_COMPOUND_REMOVE_TREE;
+export const JS_COMPOUND_RESOLVE_MODULE = 65564;
+export const JS_COMPOUND_READ_DIR_STAT = 65565;
+export const JS_SOCKET_RECV_DRAIN = 65566;
+export const JS_MAX_OPERATION = JS_SOCKET_RECV_DRAIN;
 /** Optional native spawn that starts a fresh Linux session before exec. */
 export const JS_DETACHED_SPAWN_VERSION = 1;
 export function decodeDetachedSpawnVersion(value: unknown): typeof JS_DETACHED_SPAWN_VERSION | undefined {
@@ -133,6 +136,13 @@ export class Writer {
     const byte = integer(value, "u8", 0, 255);
     const start = this.#reserve(1);
     this.#buffer[start] = byte;
+    return this;
+  }
+  u16(value: number): this {
+    const checked = integer(value, "u16", 0, 0xffff);
+    const start = this.#reserve(2);
+    this.#buffer[start] = checked & 0xff;
+    this.#buffer[start + 1] = checked >>> 8;
     return this;
   }
   u32(value: number): this {

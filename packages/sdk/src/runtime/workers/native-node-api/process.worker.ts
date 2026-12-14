@@ -1,6 +1,5 @@
 import { checkNodeCaEnvironment } from "../../node-ca-wire.js";
 import { decodeTransformCacheEntries, ModuleTransforms } from "../assistance/transform-cache.js";
-import * as compilerNamespace from "@swc/wasm-web";
 import { exactKeys, record } from "../../decode.js";
 import { serializeUnknownError, VMError } from "../../errors.js";
 import { decodeJSIdentity, descriptor, decodeDetachedSpawnVersion, JS_PROCESS_PROTOCOL_VERSION, protocol } from "../../js-process/codec.js";
@@ -11,12 +10,12 @@ import { atFiles } from "../../js-process/at-operations.js";
 import { clockHost, randomHost } from "../../js-process/clock-random.js";
 import { decodeTimerServicesVersion, guestTimerClock } from "../../js-process/timer-clock.js";
 import { fileSystemStats } from "../../js-process/filesystem-stat.js";
-import { nativeModulePathInfo } from "./files.js";
+import { nativeModuleCandidates, nativeModulePathInfo } from "./files.js";
 import { process as linuxProcess, umaskOperation } from "../../js-process/process.js";
 import { createProcessUmask } from "../assistance/node-process-umask.js";
 import { LinuxClient } from "../../js-process/transport.js";
 import { decodeNativeProcessProgram } from "../../userspace-command-abi.js";
-import { createLazyCompiler } from "../assistance/compiler.js";
+import { createLazyJsLowererCompiler } from "../assistance/module-lowerer-wasm.js";
 import { restrictProcessControls } from "../assistance/process-controls.js";
 import { runLocalProcess } from "../assistance/process-runtime.js";
 import { NativeBridge, type NativeTransportEvent } from "./bridge.js";
@@ -151,7 +150,7 @@ async function run(input: unknown): Promise<void> {
     attachProxySignals(client, signal => io.receiveSignal(signal));
   }
   const allowed = new Set(program.profile.artifacts.filter(artifact => artifact.kind === "node-api").map(artifact => artifact.path)), launch = nativeArguments(info.args, program.profile.runtime);
-  const compiler = createLazyCompiler(compilerNamespace, start["compilerModule"]);
+  const compiler = createLazyJsLowererCompiler(start["compilerModule"]);
   // A program's main thread reuses the lowered ES modules of its earlier runs; its runtime keeps what it lowers anew.
   const transforms = thread === null && start["transforms"] !== undefined
     ? new ModuleTransforms(decodeTransformCacheEntries(start["transforms"]), batch => { post({ version: JS_PROCESS_PROTOCOL_VERSION, type: "transform-cache", entries: batch.entries, used: batch.used }); })
@@ -189,10 +188,12 @@ async function run(input: unknown): Promise<void> {
       exactPromiseQueries: (program.profile.requiredCapabilities & 1) !== 0,
       umask: createProcessUmask(mask => client.sync(umaskOperation(mask)), program.profile.runtime, thread === null),
       modulePathInfo: path => nativeModulePathInfo(client, path),
+      moduleCandidates: nativeModuleCandidates(client),
       wasiHost: { fs: files, at: atFiles(client), clock: clockHost(client), random: randomHost(client) },
       fileSystems: fileSystemStats(client),
       dnsSockets: processSockets(client, asyncFiles(client)),
       dgramSockets: datagramSockets(client),
+      onReplyTurn: hook => { client.setReplyTurnHook(hook); },
       ownership: { callSync: operation => { client.sync(operation); }, call: operation => client.call(operation) },
       workerThreads: (context, scheduler, process) => {
         if (bridge !== null) { bridge.values.bindAsyncContext(context); bridge.values.bindNativeImmediate(run => { scheduler.nativeImmediate(run); }); }

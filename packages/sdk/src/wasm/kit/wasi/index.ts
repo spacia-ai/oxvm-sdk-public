@@ -8,6 +8,6 @@ export { compile, readProgram, ProgramTooLarge } from "./program.js";
 export { admitShape } from "./shape.js";
 export { AdmissionError } from "./admission.js";
 export { LIMITS } from "./limits.js";
-export { ROOT_PREOPEN, type Preopen } from "./preview1.js";
+export { ROOT_PREOPEN, type Preopen, type WasiFileCacheOptions } from "./preview1.js";
 export { PREVIEW1_IMPORTS, BRIDGE_NAMESPACE, PREVIEW1_NAMESPACE } from "./imports.js";
 export type { WasiHost, WasiRunHost } from "./host.js";

@@ -8,6 +8,7 @@ import {
   decodeArm64CompilationProfile, type Arm64CompilationProfile, type Arm64CompilerTiming,
 } from "../protocol/userspace-arm64-compilation.js";
 import { JitCompilerClient, browserJitCompilerHost, type JitCompilerHost } from "./control/jit-compiler-client.js";
+import type { SharedCompiledModuleCache } from "./userspace-vcpu-protocol.js";
 import type { JitTranslatorClient } from "./control/jit-translator-client.js";
 import type { Core } from "./control/core.js";
 import { JitModuleFailure, engineJitCall, jitDegradationWarning, recordJitFailure } from "./control/jit-health.js";
@@ -153,6 +154,11 @@ export class AndroidArm64Execution {
 
   resultReady(): boolean {
     return this.#compiler.resultReady() || this.#translator?.resultReady() === true;
+  }
+
+  /** Attaches or detaches a cross-vCPU shared compiled-module cache (ADR 0032 SMP). */
+  setSharedModules(cache: SharedCompiledModuleCache | undefined): void {
+    this.#compiler.setSharedModules(cache);
   }
 
   profile(): AndroidArm64ExecutionProfile {

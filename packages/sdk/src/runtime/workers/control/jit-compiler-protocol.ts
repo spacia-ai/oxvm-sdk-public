@@ -2,12 +2,14 @@ import { exactKeys, integer, record, string } from "../../decode.js";
 import { VMError } from "../../errors.js";
 import { MAX_JIT_MODULE_BYTES } from "../../jit-cache.js";
 import { isAttentionCounter, type AttentionCounter } from "../../host-attention.js";
+import type { WasmCodeCacheScope } from "./wasm-code-cache.js";
 
 /** The JIT compiler worker's protocol: translated module bytes in, a compiled
  * `WebAssembly.Module` out. Version 2 adds the browser error's name to a failed compile, so
  * running out of executable code memory is told apart from a rejected module.
- * Version 3 lets Userspace request zero-budget entry warm-up. */
-export const JIT_COMPILER_PROTOCOL_VERSION = 3;
+ * Version 3 lets Userspace request zero-budget entry warm-up.
+ * Version 4 carries an optional `codeCache` scope for SL-12 persistent `compileStreaming` caching. */
+export const JIT_COMPILER_PROTOCOL_VERSION = 4;
 
 /** Bound on the error name a failed compile carries. */
 const MAX_ERROR_NAME = 64;
@@ -20,6 +22,7 @@ export type JitCompilerRequest =
       readonly type: "attach";
       readonly ready: AttentionCounter | null;
       readonly warmEntries: boolean;
+      readonly codeCache?: WasmCodeCacheScope | null;
     }
   | {
       readonly version: typeof JIT_COMPILER_PROTOCOL_VERSION;
@@ -57,7 +60,7 @@ export function decodeJitCompilerRequest(value: unknown): JitCompilerRequest {
   }
   const type = string(message["type"], "JIT compiler request type");
   if (type === "attach") {
-    exactKeys(message, ["version", "type", "ready", "warmEntries"]);
+    exactKeys(message, ["version", "type", "ready", "warmEntries"], ["codeCache"]);
     const ready = message["ready"];
     const warmEntries = message["warmEntries"];
     if (ready !== null && !isAttentionCounter(ready)) {
@@ -66,7 +69,14 @@ export function decodeJitCompilerRequest(value: unknown): JitCompilerRequest {
     if (typeof warmEntries !== "boolean") {
       throw protocol("JIT compiler warm-up flag is invalid");
     }
-    return { version: JIT_COMPILER_PROTOCOL_VERSION, type, ready, warmEntries };
+    const codeCache = decodeOptionalCodeCache(message["codeCache"]);
+    return {
+      version: JIT_COMPILER_PROTOCOL_VERSION,
+      type,
+      ready,
+      warmEntries,
+      ...(codeCache === undefined ? {} : { codeCache }),
+    };
   }
   if (type !== "compile") throw protocol("JIT compiler request type is invalid");
   exactKeys(message, ["version", "type", "id", "epoch", "bytes"]);
@@ -124,6 +134,19 @@ export function decodeJitCompilerResponse(value: unknown): JitCompilerResponse {
     throw protocol("JIT compiler compile time is invalid");
   }
   return { version: JIT_COMPILER_PROTOCOL_VERSION, type, id, epoch, module, compileMilliseconds };
+}
+
+function decodeOptionalCodeCache(value: unknown): WasmCodeCacheScope | null | undefined {
+  if (value === undefined || value === null) return value;
+  const scope = record(value, "JIT compiler code cache scope");
+  exactKeys(scope, ["engineReleaseId", "jitApiVersion", "cpuKey"]);
+  const engineReleaseId = string(scope["engineReleaseId"], "JIT cache engine release");
+  const cpuKey = string(scope["cpuKey"], "JIT cache CPU key");
+  const jitApiVersion = integer(scope["jitApiVersion"], "JIT cache API version", 1, 0x7fff_ffff);
+  if (!/^[A-Za-z0-9._:-]{1,128}$/u.test(engineReleaseId) || !/^[A-Za-z0-9._:-]{1,128}$/u.test(cpuKey)) {
+    throw protocol("JIT compiler code cache scope identifier is invalid");
+  }
+  return { engineReleaseId, jitApiVersion, cpuKey };
 }
 
 function protocol(message: string): VMError {

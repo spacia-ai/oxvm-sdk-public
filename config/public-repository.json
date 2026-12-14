@@ -126,6 +126,7 @@
     "scripts/build-command-interceptor-runtime.ts",
     "scripts/build-command-interceptor-worker.ts",
     "scripts/build-esbuild-wasm.ts",
+    "scripts/build-js-lowerer-wasm.ts",
     "scripts/build-module-frame.ts",
     "scripts/build-module-runner.ts",
     "scripts/check-documentation.ts",
@@ -196,7 +197,8 @@
     "examples/starter/src/",
     "examples/starter/dev/",
     "packages/sdk/legal/",
-    "crates/oxvm-bridge/"
+    "crates/oxvm-bridge/",
+    "crates/oxvm-js-lowerer/"
   ],
   "assets": {
     "examples/starter/public/fonts/archivo.woff2": {

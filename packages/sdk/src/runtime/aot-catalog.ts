@@ -1,4 +1,5 @@
 import {
+  boolean,
   exactKeys,
   integer,
   protocolError,
@@ -8,6 +9,7 @@ import {
 import { decodeEd25519Signature, verifyEd25519 } from "./ed25519.js";
 import { managedImageUrl } from "./managed-image.js";
 import { CORE_API_VERSION, JIT_API_VERSION, JIT_CONTEXT_VERSION } from "./core-abi.js";
+import { USERSPACE_API_VERSION } from "./userspace-abi.js";
 
 const SHA256 = /^[0-9a-f]{64}$/u;
 const IDENTIFIER = /^[a-z0-9][a-z0-9._-]{0,63}$/u;
@@ -44,7 +46,6 @@ export interface AotPackArtifact extends AotArtifact {
 
 interface AotCatalogFields {
   readonly kind: "oxidevm-aot-catalog";
-  readonly runtime: "system";
   readonly machineSha256: string;
   readonly command: string;
   readonly environment: readonly {
@@ -90,9 +91,17 @@ interface CurrentAotCompatibility extends AotCpuCompatibility {
   readonly capabilityRevision: 0 | 1;
 }
 
+interface UserspaceAotCompatibility extends CurrentAotCompatibility {
+  readonly userspaceApi: typeof USERSPACE_API_VERSION;
+  readonly flatWindowMode: boolean;
+  readonly smpCoherent: boolean;
+  readonly sharedMemory: boolean;
+}
+
 type AotVersion =
-  | { readonly schemaVersion: 1; readonly compatibility: HistoricalAotCompatibility }
-  | { readonly schemaVersion: 2; readonly compatibility: CurrentAotCompatibility };
+  | { readonly schemaVersion: 1; readonly runtime: "system"; readonly compatibility: HistoricalAotCompatibility }
+  | { readonly schemaVersion: 2; readonly runtime: "system"; readonly compatibility: CurrentAotCompatibility }
+  | { readonly schemaVersion: 3; readonly runtime: "userspace"; readonly compatibility: UserspaceAotCompatibility };
 
 export type AotCatalog = AotCatalogFields & AotVersion;
 
@@ -109,13 +118,17 @@ export function decodeAotCatalog(value: unknown, catalogUrl: URL): AotCatalog {
     "index", "packs", "provenance", "signing",
   ]);
   const schemaVersion = integer(source["schemaVersion"], "AOT catalog schema");
-  if (schemaVersion !== 1 && schemaVersion !== 2) {
+  if (schemaVersion !== 1 && schemaVersion !== 2 && schemaVersion !== 3) {
     throw protocolError("unsupported AOT catalog schema");
   }
   if (string(source["kind"], "AOT catalog kind") !== "oxidevm-aot-catalog") {
     throw protocolError("managed artifact is not an AOT catalog");
   }
-  if (string(source["runtime"], "AOT catalog runtime") !== "system") {
+  const runtime = string(source["runtime"], "AOT catalog runtime");
+  if (
+    (schemaVersion === 3 && runtime !== "userspace")
+    || (schemaVersion !== 3 && runtime !== "system")
+  ) {
     throw protocolError("AOT catalog runtime is unsupported");
   }
   const command = boundedText(source["command"], "AOT command", MAX_COMMAND_BYTES);
@@ -134,7 +147,6 @@ export function decodeAotCatalog(value: unknown, catalogUrl: URL): AotCatalog {
   return {
     ...version,
     kind: "oxidevm-aot-catalog",
-    runtime: "system",
     machineSha256: digest(source["machineSha256"], "AOT machine identity"),
     command,
     environment,
@@ -235,12 +247,13 @@ function decodeTrainingDigests(value: unknown): AotCatalog["trainingSha256"] {
   ];
 }
 
-function decodeCompatibility(value: unknown, schemaVersion: 1 | 2): AotVersion {
+function decodeCompatibility(value: unknown, schemaVersion: 1 | 2 | 3): AotVersion {
   const compatibility = record(value, "AOT compatibility");
   exactKeys(compatibility, [
     "coreRuntimeKey", "coreApi", "jitApi", "jitContext", "ripMap", "irMap", "cpuProfile",
     "mode", "cpl", "codeAttributes",
-    ...(schemaVersion === 2 ? ["capabilityRevision"] : []),
+    ...(schemaVersion >= 2 ? ["capabilityRevision"] : []),
+    ...(schemaVersion === 3 ? ["userspaceApi", "flatWindowMode", "smpCoherent", "sharedMemory"] : []),
   ]);
   if (
     integer(compatibility["coreApi"], "AOT core API") !== (schemaVersion === 1 ? 7 : CORE_API_VERSION)
@@ -272,13 +285,31 @@ function decodeCompatibility(value: unknown, schemaVersion: 1 | 2): AotVersion {
     ),
   };
   if (schemaVersion === 1) {
-    return { schemaVersion: 1, compatibility: { ...cpu, coreApi: 7, jitApi: 51, jitContext: 31 } };
+    return { schemaVersion: 1, runtime: "system", compatibility: { ...cpu, coreApi: 7, jitApi: 51, jitContext: 31 } };
   }
   const capabilityRevision = integer(compatibility["capabilityRevision"], "AOT capability revision", 0, 1);
+  const current: CurrentAotCompatibility = {
+    ...cpu,
+    coreApi: CORE_API_VERSION,
+    jitApi: JIT_API_VERSION,
+    jitContext: JIT_CONTEXT_VERSION,
+    capabilityRevision: capabilityRevision === 1 ? 1 : 0,
+  };
+  if (schemaVersion === 2) {
+    return { schemaVersion: 2, runtime: "system", compatibility: current };
+  }
+  if (integer(compatibility["userspaceApi"], "AOT Userspace API") !== USERSPACE_API_VERSION) {
+    throw protocolError("AOT catalog Userspace API is incompatible with this runtime");
+  }
   return {
-    schemaVersion: 2,
-    compatibility: { ...cpu, coreApi: CORE_API_VERSION, jitApi: JIT_API_VERSION, jitContext: JIT_CONTEXT_VERSION,
-      capabilityRevision: capabilityRevision === 1 ? 1 : 0,
+    schemaVersion: 3,
+    runtime: "userspace",
+    compatibility: {
+      ...current,
+      userspaceApi: USERSPACE_API_VERSION,
+      flatWindowMode: boolean(compatibility["flatWindowMode"], "AOT flat-window mode"),
+      smpCoherent: boolean(compatibility["smpCoherent"], "AOT SMP coherence"),
+      sharedMemory: boolean(compatibility["sharedMemory"], "AOT shared memory"),
     },
   };
 }

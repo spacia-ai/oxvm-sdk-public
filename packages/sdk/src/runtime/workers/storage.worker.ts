@@ -67,6 +67,7 @@ import { UserspaceRootStorage } from "./userspace-root-storage.js";
 import { StorageMaintenanceScheduler } from "./storage-maintenance.js";
 import { openAccelerationKnowledgeDatabase, readAccelerationKnowledge, writeAccelerationKnowledge, type AccelerationKnowledgeBackend } from "./acceleration-knowledge.js";
 import { readTransformCache, writeTransformCache } from "./transform-cache-files.js";
+import { seedPathsForNamespace } from "./transform-store.js";
 import { StorageVolumes } from "./storage-volumes.js";
 import { retireWorkspaceTransfer } from "./workspace-transfer.js";
 import { descend, parentDirectory, indexedDbWorkspaceStoreBackend, opfsWorkspaceStoreBackend, reserveWorkspaceWrites, indexedDbRead, indexedDbWrite, indexedDbRemove, indexedDbKeys } from "./workspace-backend.js";
@@ -755,27 +756,35 @@ async function handleUserspaceStorage(request: UserspaceStorageRequest, signal: 
       return undefined;
     }
     case "read-transform-cache": {
-      if (storage.kind !== "opfs") return undefined;
-      const sharedKey = preparedUserspace?.workspaceBaseSha256 ?? preparedUserspace?.rootTreeSha256;
       const store = rootfsStore;
+      const seedPaths = seedPathsForNamespace(request.namespace);
+      const readSeed =
+        store === undefined || seedPaths === undefined
+          ? undefined
+          : async (): Promise<Uint8Array<ArrayBuffer> | undefined> => {
+              for (const seedPath of seedPaths) {
+                const bytes = await store.read(seedPath, signal).then(file => file.bytes, () => undefined);
+                if (bytes !== undefined) return bytes;
+              }
+              return undefined;
+            };
+      if (storage.kind !== "opfs") {
+        // Ephemeral / non-OPFS fallback never reads durable user OPFS tiers, only immutable image seeds.
+        return readSeed === undefined ? undefined : await readSeed();
+      }
+      const sharedKey = preparedUserspace?.workspaceBaseSha256 ?? preparedUserspace?.rootTreeSha256;
       return await readTransformCache(storage.oxidevm, storage.workspaceId, request.namespace, {
         ...(sharedKey === undefined ? {} : { sharedKey }),
-        ...(store === undefined
-          ? {}
-          : {
-              readSeed: () =>
-                store.read(`/.oxvm-transform-seed/${request.namespace}.json`, signal).then(
-                  file => file.bytes,
-                  () => undefined,
-                ),
-            }),
+        ...(readSeed === undefined ? {} : { readSeed }),
       });
     }
     case "write-transform-cache": {
-      // Only OPFS keeps them: the IndexedDB fallback lowers every module again.
+      // Only OPFS keeps them: ephemeral / IndexedDB fallback keeps session RAM pooling only.
       if (storage.kind === "opfs") {
         const sharedKey = preparedUserspace?.workspaceBaseSha256 ?? preparedUserspace?.rootTreeSha256;
-        await writeTransformCache(storage.oxidevm, storage.workspaceId, request.namespace, request.data, sharedKey);
+        await writeTransformCache(storage.oxidevm, storage.workspaceId, request.namespace, request.data, {
+          ...(sharedKey === undefined ? {} : { sharedKey }),
+        });
       }
       return undefined;
     }
