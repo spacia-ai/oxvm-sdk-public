@@ -44,7 +44,7 @@ export type NodeSockets = Omit<ReturnType<typeof createSocketDefaults>, "timeout
 export function createNodeSockets(io: NodeSocketIO, context: AsyncContext, scheduler?: ProcessScheduler, networking: SocketNetworking = {}): NodeSockets {
   const defaults = createSocketDefaults(networking.defaults);
   const deliver = <Result>(callback: () => Result): Promise<Result> => scheduler === undefined
-    ? Promise.resolve(callback()) : scheduler.execute(callback);
+    ? Promise.resolve(callback()) : scheduler.executeIO(callback);
   // Every socket read/write/finish/close completion is explicitly delivered through `deliver(...)`,
   // so avoid a redundant pre-delivery scheduler hop when the transport offers `callRaw`.
   const callSocket = (operation: Parameters<NodeSocketIO["call"]>[0], referenced?: boolean, signal?: AbortSignal) =>

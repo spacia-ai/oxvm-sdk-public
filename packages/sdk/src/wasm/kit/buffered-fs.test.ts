@@ -802,4 +802,66 @@ describe("host.kit.posix.bufferedFs and emscriptenFs", () => {
       expect(typeof error === "object" && error !== null && "code" in error ? error.code : undefined).toBe(44); // Emscripten ENOENT = 44
     }
   });
+
+  it("coalesces per-fd fsync, supports ftruncate/stat, and collapses SQLite DELETE-journal IPC in exclusive mode", () => {
+    const runWorkload = (mode: "write-through" | "exclusive") => {
+      const fake = makeFakeHost();
+      const fs = bufferedFs(fake.host, { root: "/data", mode, pageBytes: 4096 });
+      const dbFd = fs.open("/bench.db", 0o102, 0o600);
+      const page = new Uint8Array(4096);
+      page.set(new TextEncoder().encode("SQLite format 3\0"), 0);
+      fs.write(dbFd, page, 0, 4096, 0);
+      fs.fsync(dbFd);
+
+      for (let commit = 0; commit < 50; commit += 1) {
+        const jFd = fs.open("/bench.db-journal", 0o102, 0o600);
+        // Simulate 4 journal page writes + header sync + 4 db page writes + db sync + unlink journal.
+        for (let p = 0; p < 4; p += 1) {
+          const buf = new Uint8Array(4096).fill((commit + p) & 0xff);
+          fs.write(jFd, buf, 0, 4096, p * 4096);
+        }
+        fs.fsync(jFd);
+        for (let p = 1; p <= 4; p += 1) {
+          const buf = new Uint8Array(4096).fill((commit + p + 1) & 0xff);
+          fs.write(dbFd, buf, 0, 4096, p * 4096);
+        }
+        fs.fsync(dbFd);
+        fs.close(jFd);
+        fs.unlink("/bench.db-journal");
+        // Verify cached reads and stat hits after commit.
+        expect(fs.stat("/bench.db").size).toBe(BigInt(5 * 4096));
+        const readBack = new Uint8Array(4096);
+        expect(fs.read(dbFd, readBack, 0, 4096, 4096)).toBe(4096);
+      }
+
+      fs.ftruncate(dbFd, 4096);
+      expect(fs.stat("/bench.db").size).toBe(4096n);
+      fs.fsync(dbFd);
+      fs.close(dbFd);
+      // Exclusive mode turns 4× pwrite + fsync into 1 OXJR 65559 batch per fsync and serves all
+      // post-commit reads + stats from memory (`pread === 0`, `lstat <= 2`).
+      const writeThroughRoundTrips = fake.counts.open + fake.counts.close + fake.counts.pread + fake.counts.pwrite
+        + fake.counts.fsync + fake.counts.fdatasync + fake.counts.lstat + fake.counts.fstat;
+      const exclusiveRoundTrips = fake.counts.open + fake.counts.close + fake.counts.pread + fake.counts.batch
+        + fake.counts.lstat + fake.counts.fstat;
+      return {
+        roundTrips: mode === "exclusive" ? exclusiveRoundTrips : writeThroughRoundTrips,
+        counts: { ...fake.counts },
+        diag: fs.diagnostics(),
+        dbBytes: fake.files.get("/data/bench.db"),
+      };
+    };
+
+    const wt = runWorkload("write-through");
+    const ex = runWorkload("exclusive");
+    expect(ex.dbBytes?.byteLength).toBe(4096);
+    expect(new TextDecoder().decode(ex.dbBytes?.subarray(0, 16))).toBe("SQLite format 3\0");
+    expect(ex.diag.batchCalls).toBe(102);
+    expect(ex.counts.pread).toBe(0);
+    expect(ex.counts.lstat).toBeLessThanOrEqual(2);
+    expect(ex.diag.pageCache.hits).toBeGreaterThan(40);
+    // Exclusive mode collapses 4× pwrite + fsync into 1 batch and serves reads/stats from cache
+    // (1× fstat per O_CREAT file for file-identity tracking keeps total round-trips under 40% of write-through).
+    expect(ex.roundTrips).toBeLessThan(wt.roundTrips * 0.4);
+  });
 });

@@ -6,9 +6,7 @@ import { dirname, join } from "node:path";
 import { defineConfig } from "vite";
 
 const require = createRequire(import.meta.url);
-const compiler = dirname(require.resolve("@swc/wasm-web"));
-const metadata: unknown = JSON.parse(readFileSync(join(compiler, "package.json"), "utf8"));
-assert(typeof metadata === "object" && metadata !== null && "version" in metadata && metadata.version === "1.16.18");
+const lowererWasmBytes = readFileSync(join(import.meta.dirname, "../../assets/compilers/js-lowerer.wasm"));
 const parser: unknown = require("undici/lib/llhttp/llhttp-wasm.js");
 assert(Buffer.isBuffer(parser));
 
@@ -32,7 +30,7 @@ const zstdWasmBytes = readFileSync(zstdWasmPath);
 // The native execution frame enforces `connect-src 'none'`, so broker-compiled Wasm payloads stay in lazy JS chunks.
 const defines = {
   global: "globalThis",
-  NATIVE_COMPILER_WASM_BASE64: JSON.stringify(readFileSync(join(compiler, "wasm_bg.wasm")).toString("base64")),
+  NATIVE_COMPILER_WASM_BASE64: JSON.stringify(lowererWasmBytes.toString("base64")),
   NATIVE_HTTP_PARSER_BASE64: JSON.stringify(parser.toString("base64")),
   NATIVE_BROTLI_WASM_BASE64: JSON.stringify(brotliWasmBytes.toString("base64")),
   NATIVE_SQLITE_WASM_BASE64: JSON.stringify(sqliteWasmBytes.toString("base64")),

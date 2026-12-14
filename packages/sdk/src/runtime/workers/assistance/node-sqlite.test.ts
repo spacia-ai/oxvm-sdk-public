@@ -5,8 +5,11 @@ import { dirname, join } from "node:path";
 import { describe, expect, it, onTestFinished } from "vitest";
 import { record } from "../../decode.js";
 import { VMError } from "../../errors.ts";
+import type { FileDescriptor, LinuxFileStat } from "../../../js-process-types.js";
+import { descriptor, LinuxError } from "../../js-process/codec.js";
+import { bufferedFs, type BufferedFsHost } from "../../../wasm/kit/buffered-fs.js";
 import { createNodeSqlite } from "./node-sqlite.ts";
-import type { SqliteFileHost, SqliteStat } from "./sqlite-vfs.ts";
+import { sqliteFileHostFromBufferedFs, type SqliteFileHost, type SqliteStat } from "./sqlite-vfs.ts";
 
 const require = createRequire(import.meta.url);
 const sqliteWasmPath = join(dirname(require.resolve("@sqlite.org/sqlite-wasm")), "sqlite3.wasm");
@@ -238,5 +241,99 @@ describe("fast-path node:sqlite over sqlite3.wasm", () => {
       if (error instanceof VMError) expect(error.code).toBe("FEATURE_NOT_AVAILABLE");
     }
     db.close();
+  });
+
+  it("persists real sqlite3.wasm DELETE-journal transactions cleanly over bufferedFs(exclusive)", () => {
+    const dir = fs.mkdtempSync(join(os.tmpdir(), "oxvm-sqlite-buffered-"));
+    onTestFinished(() => { fs.rmSync(dir, { recursive: true, force: true }); });
+    const toLinuxStat = (st: fs.BigIntStats): LinuxFileStat => ({
+      device: st.dev, inode: st.ino, links: st.nlink, mode: Number(st.mode),
+      uid: Number(st.uid), gid: Number(st.gid), size: st.size,
+      accessedNs: st.atimeNs, modifiedNs: st.mtimeNs, changedNs: st.ctimeNs,
+    });
+    const toErr = (err: unknown): never => {
+      if (typeof err === "object" && err !== null && "errno" in err && typeof err.errno === "number") {
+        throw new LinuxError(Math.abs(err.errno));
+      }
+      throw err;
+    };
+    const pathOf = (value: string | Uint8Array): string =>
+      typeof value === "string" ? value : new TextDecoder().decode(value);
+    let batchCount = 0;
+    const hostFs: BufferedFsHost = {
+      open: (p, flags = 0, mode = 0o600) => { try { return descriptor(fs.openSync(pathOf(p), flags, mode)); } catch (e) { return toErr(e); } },
+      close: fd => { try { fs.closeSync(fd); } catch (e) { toErr(e); } },
+      seek: () => 0n,
+      read: (fd, count) => { const b = new Uint8Array(count); const n = fs.readSync(fd, b, 0, count, null); return b.subarray(0, n); },
+      write: (fd, bytes) => fs.writeSync(fd, bytes),
+      pread: (fd, count, offset) => {
+        try { const b = new Uint8Array(count); const n = fs.readSync(fd, b, 0, count, Number(offset)); return b.subarray(0, n); }
+        catch (e) { return toErr(e); }
+      },
+      pwrite: (fd, bytes, offset) => {
+        try { return fs.writeSync(fd, bytes, 0, bytes.byteLength, Number(offset)); }
+        catch (e) { return toErr(e); }
+      },
+      fsync: fd => { try { fs.fsyncSync(fd); } catch (e) { toErr(e); } },
+      fdatasync: fd => { try { fs.fdatasyncSync(fd); } catch (e) { toErr(e); } },
+      batch: ops => {
+        batchCount += 1;
+        const results = ops.map((op) => {
+          if (op.kind === "pwrite") return { kind: "pwrite" as const, written: fs.writeSync(op.fd, op.bytes, 0, op.bytes.byteLength, Number(op.offset)) };
+          if (op.kind === "fdatasync") { fs.fdatasyncSync(op.fd); return { kind: "fdatasync" as const }; }
+          if (op.kind === "fsync") { fs.fsyncSync(op.fd); return { kind: "fsync" as const }; }
+          if (op.kind === "close") { fs.closeSync(op.fd); return { kind: "close" as const }; }
+          throw new Error(`unexpected batch op ${op.kind}`);
+        });
+        return { results };
+      },
+      stat: p => { try { return toLinuxStat(fs.statSync(pathOf(p), { bigint: true })); } catch (e) { return toErr(e); } },
+      lstat: p => { try { return toLinuxStat(fs.lstatSync(pathOf(p), { bigint: true })); } catch (e) { return toErr(e); } },
+      fstat: (fd: FileDescriptor) => { try { return toLinuxStat(fs.fstatSync(fd, { bigint: true })); } catch (e) { return toErr(e); } },
+      mkdir: (p, mode) => { try { fs.mkdirSync(pathOf(p), { mode }); } catch (e) { toErr(e); } },
+      rename: (a, b) => { try { fs.renameSync(pathOf(a), pathOf(b)); } catch (e) { toErr(e); } },
+      unlink: (p, directory) => {
+        try { if (directory === true) fs.rmdirSync(pathOf(p)); else fs.unlinkSync(pathOf(p)); }
+        catch (e) { toErr(e); }
+      },
+      readdir: p => fs.readdirSync(pathOf(p)).map(name => ({ name, nameBytes: new TextEncoder().encode(name), type: 8 })),
+      chmod: (p, mode) => { try { fs.chmodSync(pathOf(p), mode); } catch (e) { toErr(e); } },
+      fchmod: (fd, mode) => { try { fs.fchmodSync(fd, mode); } catch (e) { toErr(e); } },
+      truncate: (p, len) => { try { fs.truncateSync(pathOf(p), Number(len)); } catch (e) { toErr(e); } },
+      ftruncate: (fd, len) => { try { fs.ftruncateSync(fd, Number(len)); } catch (e) { toErr(e); } },
+      readlink: p => { try { return fs.readlinkSync(pathOf(p)); } catch (e) { return toErr(e); } },
+      utimes: (p, a, m) => {
+        const now = new Date();
+        fs.utimesSync(pathOf(p), a instanceof Date ? a : now, m instanceof Date ? m : now);
+      },
+    };
+    const buffered = bufferedFs(hostFs, { root: dir, mode: "exclusive", pageBytes: 65536 });
+    const sqliteHost = sqliteFileHostFromBufferedFs(buffered, () => dir);
+    const sqlite = createNodeSqlite({ module: sqliteModule, host: sqliteHost });
+    const dbPath = join(dir, "obl28.db");
+    const db = new sqlite.DatabaseSync(dbPath);
+    db.exec("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;");
+    db.exec("CREATE TABLE ledger (id INTEGER PRIMARY KEY, bucket INTEGER, amount INTEGER); CREATE INDEX idx_b ON ledger(bucket);");
+    const ins = db.prepare("INSERT INTO ledger (id, bucket, amount) VALUES (?, ?, ?)");
+    for (let i = 1; i <= 50; i += 1) ins.run(i, i % 5, (i * 104729) % 1000000);
+    db.close();
+    buffered.flushSync();
+
+    // Verify durable on-disk header & clean reload through an unbuffered host!
+    const diskBytes = fs.readFileSync(dbPath);
+    expect(diskBytes.subarray(0, 16).toString("utf8")).toBe("SQLite format 3\0");
+    expect(batchCount).toBeGreaterThan(0);
+
+    const { host: freshHost } = tempFileHost();
+    const reopened = new (createNodeSqlite({
+      module: sqliteModule,
+      host: { ...freshHost, getcwd: () => dir },
+    })).DatabaseSync(dbPath);
+    const row = record(reopened.prepare("SELECT COUNT(*) AS c, SUM(amount) AS s FROM ledger").get(), "reopened");
+    expect(row["c"]).toBe(50);
+    let expectedSum = 0;
+    for (let i = 1; i <= 50; i += 1) expectedSum += (i * 104729) % 1000000;
+    expect(row["s"]).toBe(expectedSum);
+    reopened.close();
   });
 });

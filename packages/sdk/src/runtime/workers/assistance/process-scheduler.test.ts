@@ -245,3 +245,34 @@ it("keeps the process alive for native immediates, bounds them and drops them on
   expect(ran).toEqual(["first"]);
   expect(() => { scheduler.nativeImmediate(() => undefined); }).toThrow("disposed");
 });
+
+it("dispatches one idle I/O completion directly per external turn and falls back on same-turn bursts (SL-13)", async () => {
+  const context = createAsyncContext();
+  const scheduler = new ProcessScheduler(context, error => { throw error; });
+  const order: string[] = [];
+  try {
+    // Without markExternalTurn, dispatchIO queues normally (preserves mock-test semantics).
+    scheduler.dispatchIO(() => order.push("queued-no-turn"));
+    expect(order).toEqual([]);
+    await scheduler.idle();
+    expect(order).toEqual(["queued-no-turn"]);
+
+    // On a fresh external MessagePort turn, first idle dispatchIO runs synchronously and drains nextTick;
+    // a second dispatchIO in the same turn falls back to enqueue so promises between them still drain.
+    order.length = 0;
+    scheduler.markExternalTurn();
+    scheduler.dispatchIO(() => {
+      order.push("direct-1");
+      scheduler.nextTick(() => order.push("tick-1"));
+      void Promise.resolve().then(() => order.push("promise-1"));
+    });
+    scheduler.dispatchIO(() => order.push("queued-2"));
+    expect(order).toEqual(["direct-1", "tick-1"]);
+    await scheduler.idle();
+    expect(order).toEqual(["direct-1", "tick-1", "promise-1", "queued-2"]);
+
+    // executeIO resolves immediately on a fresh idle turn and preserves return value.
+    scheduler.markExternalTurn();
+    await expect(scheduler.executeIO(() => 42)).resolves.toBe(42);
+  } finally { scheduler.dispose(); }
+});

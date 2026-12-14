@@ -1,6 +1,7 @@
 import type { NativeAddonLoader } from "./node-addon-initializer.js";
 import { VMError } from "../../errors.ts";
-import { moduleIdentity, type LocalModuleFiles, type ModuleDependencyIdentity, type ModulePathInfo, type ModuleSource } from "./module-files.ts";
+import { moduleIdentity, type LocalModuleFiles, type ModuleCandidatesPort, type ModuleDependencyIdentity, type ModulePathInfo, type ModuleSource } from "./module-files.ts";
+import { ModuleResolutionCache } from "./module-resolution-cache.ts";
 import { eraseTypes } from "./node-module-typescript.ts";
 import { hasModuleSyntax } from "./module-detection.ts";
 import { createNodePath } from "./node-path.ts";
@@ -44,14 +45,12 @@ function frozenEntry(name: string): boolean {
 /** Linux owns lookups. Rust publishes the frozen roots (ADR 0026); only metadata inside their
  * frozen entries survives a call, and installed code outside every root is refused. */
 export function createGuestModules(files: GuestModuleFiles, selected?: ModuleDependencyIdentity, loadNative?: NativeAddonLoader, pathInfo?: (path: string) => ModulePathInfo,
-  conditions: readonly string[] = [], build?: ModuleBuild, stripTypesOption?: boolean): LocalModuleFiles & { readonly lookup: ModuleLookup } {
+  conditions: readonly string[] = [], build?: ModuleBuild, stripTypesOption?: boolean, moduleCandidates?: ModuleCandidatesPort): LocalModuleFiles & { readonly lookup: ModuleLookup } {
   const dependencies = selected === undefined ? undefined : Object.freeze({ ...selected });
   const roots = dependencies !== undefined && "profile" in dependencies ? dependencies.roots : undefined;
   const node = dependencies === undefined || !("profile" in dependencies) || dependencies.runtime === "node";
   const stripTypesEnabled = node && stripsTypes(build) && stripTypesOption !== false;
   const paths = createNodePath(() => "/");
-  const canonicalMetadata = new Map<string, ModulePathInfo>();
-  const packageMetadata = new Map<string, Record<string, unknown>>();
   /** The first entry name below the root that holds `path`; roots never overlap. */
   function entry(path: string) {
     const root = roots?.find(candidate => path === candidate.path || path.startsWith(candidate.path + "/"));
@@ -69,12 +68,7 @@ export function createGuestModules(files: GuestModuleFiles, selected?: ModuleDep
     return path.slice(cache.length).split("/").includes("node_modules") ? undefined : cache;
   }
   function immutable(path: string): boolean {
-    return pathInfo !== undefined && paths.normalize(path) === path && frozen(path);
-  }
-  function cache<Value>(owner: Map<string, Value>, path: string, value: Value, canonicalPath = path): void {
-    if (!immutable(path) || !immutable(canonicalPath)) return;
-    if (owner.size >= 32_768) owner.clear();
-    owner.set(path, value);
+    return (pathInfo !== undefined || moduleCandidates !== undefined) && paths.normalize(path) === path && frozen(path);
   }
   function admit(path: string): void {
     if (path.includes("\0") || /[\r\n]/u.test(path)) throw new TypeError("Invalid module path");
@@ -88,50 +82,10 @@ export function createGuestModules(files: GuestModuleFiles, selected?: ModuleDep
     if (path.endsWith(".node") && loadNative === undefined) throw unsupported(path, "native addons are unavailable", "native add-ons");
   }
   const absolute = (specifier: string, parent: string) => paths.resolve(paths.dirname(parent), specifier);
-  function source(path: string): string {
-    const value = files.readFileSync(canonical(path), "utf8");
+  function readUtf8(canonicalPath: string): string {
+    const value = files.readFileSync(canonicalPath, "utf8");
     if (typeof value !== "string") throw new VMError("PROTOCOL_ERROR", "Guest module read did not return UTF-8 text");
     return value;
-  }
-  function metadata(path: string): Record<string, unknown> | undefined {
-    const cached = packageMetadata.get(path);
-    if (cached !== undefined) return cached;
-    let bytes: string;
-    try { bytes = source(path); } catch (error) { if (missing(error)) return undefined; throw error; }
-    let value: unknown;
-    try { value = JSON.parse(bytes); }
-    catch { throw invalidMetadata(path); }
-    if (typeof value !== "object" || value === null || Array.isArray(value)) {
-      throw invalidMetadata(path);
-    }
-    const info: Record<string, unknown> = Object.fromEntries(Object.entries(value));
-    for (const key of ["name", "type"]) {
-      if (Object.hasOwn(info, key) && typeof info[key] !== "string") throw invalidMetadata(path);
-    }
-    if (canonicalMetadata.has(path)) cache(packageMetadata, path, info);
-    return info;
-  }
-  function stat(path: string) {
-    try {
-      if (pathInfo === undefined) return files.statSync(path);
-      const info = inspect(path);
-      return { isFile: () => (info.mode & 0o170000) === 0o100000, isDirectory: () => (info.mode & 0o170000) === 0o040000, canonical: info.path };
-    } catch (error) { if (missing(error)) return undefined; throw error; }
-  }
-  function packagePath(path: string): void {
-    if (liveCache(paths.normalize(path)) !== undefined && stat(path)?.isDirectory() === true) throw unsupported(path, "project caches cannot serve as installed package roots", "a project cache as a package root");
-  }
-  function canonical(path: string): string {
-    return pathInfo === undefined ? validateCanonical(path, files.realpathSync(path)) : inspect(path).path;
-  }
-  function inspect(path: string): ModulePathInfo {
-    const cached = canonicalMetadata.get(path);
-    if (cached !== undefined) return cached;
-    if (pathInfo === undefined) throw new VMError("PROTOCOL_ERROR", "Canonical metadata provider is absent");
-    const info = pathInfo(path);
-    validateCanonical(path, info.path);
-    cache(canonicalMetadata, path, info, info.path);
-    return info;
   }
   function validateCanonical(path: string, result: string): string {
     if (!result.startsWith("/") || result.includes("\0")) throw new VMError("PROTOCOL_ERROR", "Invalid canonical module path");
@@ -140,7 +94,41 @@ export function createGuestModules(files: GuestModuleFiles, selected?: ModuleDep
     admit(result);
     return result;
   }
+  const hasNativeInfo = moduleCandidates !== undefined || pathInfo !== undefined;
+  const resolution = new ModuleResolutionCache({
+    ...(moduleCandidates === undefined ? {} : { port: moduleCandidates }),
+    ...(pathInfo === undefined ? {} : { pathInfo }),
+    readFileUtf8: (path: string): string => readUtf8(hasNativeInfo ? path : canonical(path)),
+    isImmutable: immutable,
+    validateCanonical,
+    admit,
+    invalidMetadata,
+    missing,
+  });
+  function source(path: string): string {
+    return readUtf8(canonical(path));
+  }
+  function metadata(path: string, turnPackages?: ReadonlyMap<string, Record<string, unknown>>): Record<string, unknown> | undefined {
+    return resolution.readPackageJson(path, turnPackages);
+  }
+  function stat(path: string) {
+    try {
+      if (!resolution.hasNativeInfo) return files.statSync(path);
+      const info = resolution.inspect(path);
+      if (info === undefined) return undefined;
+      return { isFile: () => (info.mode & 0o170000) === 0o100000, isDirectory: () => (info.mode & 0o170000) === 0o040000, canonical: info.path };
+    } catch (error) { if (missing(error)) return undefined; throw error; }
+  }
+  function packagePath(path: string): void {
+    if (liveCache(paths.normalize(path)) !== undefined && stat(path)?.isDirectory() === true) throw unsupported(path, "project caches cannot serve as installed package roots", "a project cache as a package root");
+  }
+  function canonical(path: string): string {
+    return !resolution.hasNativeInfo ? validateCanonical(path, files.realpathSync(path)) : resolution.requireInfo(path).path;
+  }
   function file(path: string): string | undefined {
+    if (resolution.hasNativeInfo) {
+      return resolution.resolveFileAndDir([path, `${path}.js`, `${path}.json`, `${path}.node`]).file;
+    }
     for (const candidate of [path, `${path}.js`, `${path}.json`, `${path}.node`]) {
       const info = stat(candidate);
       if (info?.isFile() === true) {
@@ -151,9 +139,21 @@ export function createGuestModules(files: GuestModuleFiles, selected?: ModuleDep
     return undefined;
   }
   function commonjs(path: string, directoryOnly = false): string | undefined {
-    const direct = directoryOnly ? undefined : file(path);
-    if (direct !== undefined) return direct;
-    if (stat(path)?.isDirectory() !== true) return undefined;
+    let isDir: boolean;
+    if (!directoryOnly) {
+      if (resolution.hasNativeInfo) {
+        const probed = resolution.resolveFileAndDir([path, `${path}.js`, `${path}.json`, `${path}.node`]);
+        if (probed.file !== undefined) return probed.file;
+        isDir = probed.firstIsDir;
+      } else {
+        const direct = file(path);
+        if (direct !== undefined) return direct;
+        isDir = stat(path)?.isDirectory() === true;
+      }
+    } else {
+      isDir = stat(path)?.isDirectory() === true;
+    }
+    if (!isDir) return undefined;
     const main = metadata(`${path}/package.json`)?.["main"];
     if (typeof main === "string" && main.length !== 0) {
       const target = absolute(main, `${path}/package.json`);
@@ -162,13 +162,23 @@ export function createGuestModules(files: GuestModuleFiles, selected?: ModuleDep
     }
     return file(`${path}/index`);
   }
-  function scope(parent: string): { root: string; info: Record<string, unknown> } | undefined {
-    for (let root = paths.dirname(parent); ; root = paths.dirname(root)) {
-      if (paths.basename(root) === "node_modules") return undefined;
-      const info = metadata(paths.join(root, "package.json"));
-      if (info !== undefined) return { root, info };
-      if (root === "/") return undefined;
+  function ancestorPackageJsons(startDirectory: string): { readonly dirs: readonly string[]; readonly files: readonly string[] } {
+    const dirs: string[] = [];
+    const pkgFiles: string[] = [];
+    for (let root = startDirectory; ; root = paths.dirname(root)) {
+      if (paths.basename(root) === "node_modules") break;
+      dirs.push(root);
+      pkgFiles.push(paths.join(root, "package.json"));
+      if (root === "/") break;
     }
+    return { dirs, files: pkgFiles };
+  }
+  function scope(parent: string): { root: string; info: Record<string, unknown> } | undefined {
+    const ancestors = ancestorPackageJsons(paths.dirname(parent));
+    const found = resolution.resolveFirstPackageJson(ancestors.files);
+    if (found === undefined) return undefined;
+    const root = ancestors.dirs[found.index];
+    return root === undefined ? undefined : { root, info: found.info };
   }
   function exact(path: string, kind: "require" | "import"): string | undefined {
     const value = stat(path);
@@ -225,21 +235,25 @@ export function createGuestModules(files: GuestModuleFiles, selected?: ModuleDep
           const result = mapped(own.root, own.info["exports"], subpath, kind, false, depth);
           if (result !== undefined) return result;
         } else {
+          const candidateRoots: string[] = [];
           for (let directory = paths.dirname(parent); ; directory = paths.dirname(directory)) {
             if (paths.basename(directory) !== "node_modules") {
-              const root = paths.join(directory, "node_modules", name);
-              packagePath(root);
-              const info = metadata(paths.join(root, "package.json"));
-              if (info?.["exports"] !== undefined && info["exports"] !== null) {
-                const result = mapped(root, info["exports"], subpath, kind, false, depth);
-                if (result !== undefined) return result;
-                break;
-              }
-              const path = paths.join(root, subpath);
-              const result = kind === "require" || subpath === "." ? commonjs(path) : exact(path, kind);
-              if (result !== undefined) return result;
+              candidateRoots.push(paths.join(directory, "node_modules", name));
             }
             if (directory === "/") break;
+          }
+          const turnPackages = resolution.prefetchBareRoots(candidateRoots, subpath, kind);
+          for (const root of candidateRoots) {
+            packagePath(root);
+            const info = metadata(paths.join(root, "package.json"), turnPackages);
+            if (info?.["exports"] !== undefined && info["exports"] !== null) {
+              const result = mapped(root, info["exports"], subpath, kind, false, depth);
+              if (result !== undefined) return result;
+              break;
+            }
+            const path = paths.join(root, subpath);
+            const result = kind === "require" || subpath === "." ? commonjs(path) : exact(path, kind);
+            if (result !== undefined) return result;
           }
           if ("profile" in dependencies && (kind === "require" || dependencies.runtime === "bun")) {
             for (const directory of dependencies.moduleSearchPaths) {
@@ -314,16 +328,14 @@ export function createGuestModules(files: GuestModuleFiles, selected?: ModuleDep
         if ((!typed && extension !== ".js" && extension !== "") || !hasModuleSyntax(text, path)) return { source: text, format: "commonjs" };
         return { source: text, format: "module", ...(typelessPackage === undefined ? {} : { typelessPackage }) };
       };
-      for (let directory = paths.dirname(path); ; directory = paths.dirname(directory)) {
-        if (paths.basename(directory) === "node_modules") return detected();
-        const packageJSON = `${directory === "/" ? "" : directory}/package.json`, info = metadata(packageJSON);
-        if (info !== undefined) {
-          if (info["type"] === "module") return { source: text, format: "module" };
-          if (info["type"] === "commonjs") return { source: text, format: "commonjs" };
-          return detected(path.split("/").includes("node_modules") ? undefined : packageJSON);
-        }
-        if (directory === "/") return detected();
+      const ancestors = ancestorPackageJsons(paths.dirname(path));
+      const found = resolution.resolveFirstPackageJson(ancestors.files);
+      if (found !== undefined) {
+        if (found.info["type"] === "module") return { source: text, format: "module" };
+        if (found.info["type"] === "commonjs") return { source: text, format: "commonjs" };
+        return detected(path.split("/").includes("node_modules") ? undefined : found.path);
       }
+      return detected();
     },
   };
 }

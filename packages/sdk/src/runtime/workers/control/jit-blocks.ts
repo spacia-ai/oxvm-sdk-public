@@ -390,6 +390,12 @@ function assertAliasArtifactIdentity(
   block: JitBlock,
   identity: Pick<CompiledJitAction, "artifactCacheKey" | "artifactModuleLength">,
 ): void {
+  if (block.artifact.kind === "aot") {
+    if (identity.artifactCacheKey === 0n) {
+      throw new VMError("VM_FAULT", "AOT artifact identity is invalid");
+    }
+    return;
+  }
   if (block.artifactCacheKey !== identity.artifactCacheKey
     || block.key !== `${identity.artifactCacheKey.toString(16)}:${identity.artifactModuleLength}`) {
     throw new VMError("VM_FAULT", "JIT artifact identity changed before registration");

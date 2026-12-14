@@ -43,7 +43,7 @@ describe("TransformStore", () => {
     expect((await next.load(program))?.map(item => item.key)).toEqual([a, b]);
   });
 
-  it("drops entries the latest run no longer used", async () => {
+  it("retains previously lowered entries non-destructively when a restart wrapper uses only a subset", async () => {
     const files = memoryFiles(), store = new TransformStore(files, RELEASE, () => undefined);
     const a = "a".repeat(64), b = "b".repeat(64);
     store.keep(program, { entries: [entry(a), entry(b)], used: [a, b] });
@@ -52,7 +52,7 @@ describe("TransformStore", () => {
     await later.load(program);
     later.keep(program, { entries: [], used: [b] });
     await vi.runAllTimersAsync();
-    expect((await new TransformStore(files, RELEASE, () => undefined).load(program))?.map(item => item.key)).toEqual([b]);
+    expect((await new TransformStore(files, RELEASE, () => undefined).load(program))?.map(item => item.key)).toEqual([a, b]);
   });
 
   it("reads an unreadable file as none and reports why", async () => {

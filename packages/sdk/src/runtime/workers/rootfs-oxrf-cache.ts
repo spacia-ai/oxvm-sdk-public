@@ -27,6 +27,12 @@ export interface CachedEvidenceRef {
   readonly bytes: number;
 }
 
+export interface CachedAotRef {
+  readonly url: string;
+  readonly sha256: string;
+  readonly bytes: number;
+}
+
 export interface VerifiedOxrfReceipt {
   readonly version: typeof RECEIPT_VERSION;
   readonly oxrfVersion: number;
@@ -51,6 +57,7 @@ export interface VerifiedOxrfReceipt {
   readonly nativeUtilities?: NativeUtilitySuite;
   readonly snapshots?: PreparedUserspaceRootfs["snapshots"];
   readonly resources?: UserspaceRootfsManifest["resources"];
+  readonly aot?: CachedAotRef;
   readonly evidence: readonly [CachedEvidenceRef, CachedEvidenceRef, CachedEvidenceRef, CachedEvidenceRef];
 }
 
@@ -108,6 +115,9 @@ export async function writeVerifiedOxrfCache(backend: Backend, input: OxrfCacheW
       })),
     }),
     ...(input.manifest.resources === undefined ? {} : { resources: input.manifest.resources }),
+    ...(input.manifest.aot === undefined ? {} : {
+      aot: { url: input.manifest.aot.url.href, sha256: input.manifest.aot.sha256, bytes: input.manifest.aot.bytes },
+    }),
     evidence: [
       { sha256: provenance.sbom.sha256, bytes: provenance.sbom.bytes },
       { sha256: provenance.notices.sha256, bytes: provenance.notices.bytes },
@@ -420,7 +430,7 @@ function decodeReceipt(value: unknown): VerifiedOxrfReceipt {
       "id", "versionId", "cpuProfile", "rootTreeSha256", "fileCount", "totalBytes",
       "runtimes", "evidence",
     ],
-    ["workspaceBaseSha256", "nativeUtilities", "snapshots", "resources", "packsSha256", "packsBytes"],
+    ["workspaceBaseSha256", "nativeUtilities", "snapshots", "resources", "packsSha256", "packsBytes", "aot"],
   );
   if (integer(raw["version"], "receipt version") !== RECEIPT_VERSION) throw new Error("version");
   const cpuProfile = raw["cpuProfile"];
@@ -462,7 +472,18 @@ function decodeReceipt(value: unknown): VerifiedOxrfReceipt {
     ...(raw["nativeUtilities"] === undefined ? {} : { nativeUtilities: decodeNativeUtilitySuite(raw["nativeUtilities"]) }),
     ...(raw["snapshots"] === undefined ? {} : { snapshots: decodeCachedSnapshots(raw["snapshots"]) }),
     ...(raw["resources"] === undefined ? {} : { resources: decodeCachedResources(raw["resources"]) }),
+    ...(raw["aot"] === undefined ? {} : { aot: decodeCachedAotRef(raw["aot"]) }),
     evidence,
+  };
+}
+
+function decodeCachedAotRef(value: unknown): CachedAotRef {
+  const item = record(value, "aot");
+  exactKeys(item, ["url", "sha256", "bytes"]);
+  return {
+    url: string(item["url"], "aot url"),
+    sha256: sha256String(item["sha256"]),
+    bytes: integer(item["bytes"], "aot bytes", 1),
   };
 }
 

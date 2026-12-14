@@ -31,6 +31,11 @@ export interface ModuleBindings {
   readonly code: string;
   readonly map: string;
   readonly implementation: { readonly code: string; readonly map: string };
+  /** Present when the single-pass Rust/Wasm lowerer produced both lowered parts during graph walk. */
+  readonly prelowered?: {
+    readonly registration: { readonly code: string; readonly map: string };
+    readonly implementation: { readonly code: string; readonly map: string };
+  };
   /** The module itself awaits at top level, so `require()` of a graph containing it is refused (Node's
    * ERR_REQUIRE_ASYNC_MODULE) before any module of that graph runs. */
   readonly topLevelAwait: boolean;

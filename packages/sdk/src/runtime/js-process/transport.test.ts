@@ -266,3 +266,30 @@ it("accepts split signalPort replies/nudges and posts external attention notices
     await vi.waitFor(() => expect(noticed).toBe(1));
   } finally { client.dispose(); service.port2.close(); signalChannel.port2.close(); notices.port2.close(); }
 });
+
+it("suppresses external attention notices when mailbox word 3 marks the guest idle (SL-13)", async () => {
+  const service = new MessageChannel(), signalChannel = new MessageChannel(), notices = new MessageChannel();
+  const mailbox = new SharedArrayBuffer(JS_MAILBOX_BYTES), header = new Int32Array(mailbox, 0, 4);
+  const client = new LinuxClient(service.port1, mailbox, undefined, { signalPort: signalChannel.port1, attention: notices.port1 });
+  let noticed = 0;
+  let replyTurns = 0;
+  client.setReplyTurnHook(() => { replyTurns += 1; });
+  notices.port2.onmessage = () => { noticed += 1; }; notices.port2.start();
+  service.port2.onmessage = (event: MessageEvent<unknown>) => {
+    const request = record(event.data, "request"), sequence = integer(request["sequence"], "sequence", 1);
+    service.port2.postMessage({ version: JS_PROCESS_PROTOCOL_VERSION, type: "reply", sequence, errno: 0, value: 0n, payload: new Uint8Array() });
+  }; service.port2.start();
+  try {
+    // Word 3 = 1 suppresses attention notices while keeping replies and reply-turn hooks working.
+    Atomics.store(header, 3, 1);
+    await client.call(operation(0, new Writer().u64(0).u64(1), () => undefined));
+    expect(replyTurns).toBe(1);
+    await new Promise(resolve => { setTimeout(resolve, 20); });
+    expect(noticed).toBe(0);
+    // Word 3 = 0 re-enables attention notices immediately.
+    Atomics.store(header, 3, 0);
+    await client.call(operation(0, new Writer().u64(0).u64(1), () => undefined));
+    expect(replyTurns).toBe(2);
+    await vi.waitFor(() => expect(noticed).toBe(1));
+  } finally { client.dispose(); service.port2.close(); signalChannel.port2.close(); notices.port2.close(); }
+});

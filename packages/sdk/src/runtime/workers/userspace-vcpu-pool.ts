@@ -4,10 +4,15 @@ import type { UserspaceJitTier } from "../jit-tier-option.js";
 import { callUserspaceU32 as call } from "./userspace-exports.js";
 import {
   USERSPACE_VCPU_PROTOCOL_VERSION,
+  type SharedCompiledModuleCache,
   type UserspaceVcpuAttach,
+  type UserspaceVcpuSharedModuleCommand,
   type UserspaceVcpuTarget,
   decodeUserspaceVcpuEvent,
+  wasmModuleContentKey,
 } from "./userspace-vcpu-protocol.js";
+
+const MAX_SHARED_MODULES = 2_048;
 
 export interface UserspaceVcpuPoolOptions {
   readonly module: WebAssembly.Module;
@@ -35,9 +40,11 @@ interface WorkerEntry {
  * Userspace VM runtime. Never silently restarts a worker that failed inside engine code;
  * instead triggers the shared fatal-stop barrier and surfaces one typed `VMError`.
  */
-export class UserspaceVcpuPool {
+export class UserspaceVcpuPool implements SharedCompiledModuleCache {
   readonly #workers: WorkerEntry[] = [];
   readonly #wake: AttentionCounter | null;
+  readonly #moduleEpoch: AttentionCounter | null;
+  readonly #sharedModules = new Map<string, WebAssembly.Module>();
   readonly #receipts: AttentionReceipts | undefined;
   readonly #onWake: () => void;
   readonly #onFatal: (error: VMError) => void;
@@ -50,8 +57,9 @@ export class UserspaceVcpuPool {
     this.#onWake = options.onWake;
     this.#onFatal = options.onFatal;
     this.#wake = createAttentionCounter();
+    this.#moduleEpoch = createAttentionCounter();
     this.#receipts = this.#wake === null ? undefined : new AttentionReceipts(this.#wake);
-    if (this.#wake === null || options.cpus <= 1) return;
+    if (this.#wake === null || this.#moduleEpoch === null || options.cpus <= 1) return;
 
     for (let vcpu = 1; vcpu < options.cpus; vcpu += 1) {
       const worker = new Worker(
@@ -81,6 +89,7 @@ export class UserspaceVcpuPool {
         target: options.target,
         jitTier: options.jitTier,
         wake: this.#wake,
+        moduleEpoch: this.#moduleEpoch,
       };
       worker.postMessage(attach);
     }
@@ -88,6 +97,31 @@ export class UserspaceVcpuPool {
 
   get workerCount(): number {
     return this.#workers.length;
+  }
+
+  get sharedModulesCount(): number {
+    return this.#sharedModules.size;
+  }
+
+  lookupKey(key: string): WebAssembly.Module | undefined {
+    const cached = this.#sharedModules.get(key);
+    if (cached !== undefined) {
+      this.#sharedModules.delete(key);
+      this.#sharedModules.set(key, cached);
+    }
+    return cached;
+  }
+
+  publishKey(key: string, module: WebAssembly.Module): void {
+    this.#recordAndBroadcastModule(key, module, undefined);
+  }
+
+  lookupModule(bytes: Uint8Array): WebAssembly.Module | undefined {
+    return this.lookupKey(wasmModuleContentKey(bytes));
+  }
+
+  broadcastModule(bytes: Uint8Array, module: WebAssembly.Module): void {
+    this.publishKey(wasmModuleContentKey(bytes), module);
   }
 
   hasPendingWake(): boolean {
@@ -130,6 +164,39 @@ export class UserspaceVcpuPool {
       entry.worker.terminate();
     }
     this.#workers.length = 0;
+    this.#sharedModules.clear();
+  }
+
+  #recordAndBroadcastModule(
+    key: string,
+    module: WebAssembly.Module,
+    sourceVcpu: number | undefined,
+  ): void {
+    if (this.#disposed || this.#failed) return;
+    if (this.#sharedModules.has(key)) return;
+    if (this.#sharedModules.size >= MAX_SHARED_MODULES) {
+      const oldest = this.#sharedModules.keys().next().value;
+      if (oldest !== undefined) this.#sharedModules.delete(oldest);
+    }
+    this.#sharedModules.set(key, module);
+    if (this.#draining || this.#workers.length === 0 || this.#moduleEpoch === null) return;
+    const command: UserspaceVcpuSharedModuleCommand = {
+      version: USERSPACE_VCPU_PROTOCOL_VERSION,
+      type: "shared-module",
+      key,
+      module,
+    };
+    let sent = false;
+    for (const entry of this.#workers) {
+      if (entry.vcpu === sourceVcpu || entry.detached) continue;
+      try {
+        entry.worker.postMessage(command);
+        sent = true;
+      } catch {
+        // Worker may be closing; crash/detach handlers own teardown.
+      }
+    }
+    if (sent) Atomics.add(this.#moduleEpoch, 0, 1);
   }
 
   #signalShutdown(instance?: Pick<WebAssembly.Instance, "exports">): void {
@@ -166,6 +233,11 @@ export class UserspaceVcpuPool {
         break;
       case "wake":
         if (!this.#draining) this.#onWake();
+        break;
+      case "shared-module":
+        if (!this.#draining) {
+          this.#recordAndBroadcastModule(decoded.key, decoded.module, decoded.vcpu);
+        }
         break;
       case "failed":
         entry.detached = true;

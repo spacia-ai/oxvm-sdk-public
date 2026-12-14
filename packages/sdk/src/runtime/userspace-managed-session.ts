@@ -75,8 +75,13 @@ export class UserspaceManagedSession {
       if (engineReady !== undefined) await engineReady;
       const rootfs = prepared.metadata.slice();
       await this.#host.control.request("configure-userspace-checkpoints", {
-        mount: { rootTreeSha256: prepared.rootTreeSha256, workspaceBaseSha256: prepared.workspaceBaseSha256 ?? prepared.rootTreeSha256,
-          cpuProfile: prepared.cpuProfile, rootfs },
+        mount: {
+          rootTreeSha256: prepared.rootTreeSha256,
+          workspaceBaseSha256: prepared.workspaceBaseSha256 ?? prepared.rootTreeSha256,
+          cpuProfile: prepared.cpuProfile,
+          rootfs,
+          ...(prepared.aot === undefined ? {} : { aot: prepared.aot }),
+        },
         destination: { manifestUrl: href, trusted },
       }, { signal: cancellation, transfer: [rootfs.buffer], cancellation: "settled" });
       this.#configured = true;

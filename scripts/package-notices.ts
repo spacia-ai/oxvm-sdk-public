@@ -72,6 +72,14 @@ export async function generatePackageNotices(root: string, name: "sdk" | "cli"):
   assert.equal(hash(await readFile(join(root, "packages/sdk/node_modules/@swc/wasm-web/wasm_bg.wasm"))), swc["wasmSHA256"], "SWC compiler differs from its nested license inventory");
   notices.push(`Nested SWC compiler notices\n${compilerNotices.toString()}`);
   components.push(...checkedCompilerComponents(record(JSON.parse(compilerSBOM.toString()), "compiler SBOM")["components"], allowed));
+  const lowererProvenance = record(JSON.parse(await readFile(join(root, "packages/sdk/assets/compilers/js-lowerer.provenance.json"), "utf8")), "js-lowerer provenance");
+  const lowererNotices = await readFile(join(root, "packages/sdk/assets/compilers/js-lowerer-NOTICES.txt"));
+  const lowererSBOM = await readFile(join(root, "packages/sdk/assets/compilers/js-lowerer-sbom.cdx.json"));
+  assert.equal(hash(lowererNotices), lowererProvenance["noticesSHA256"], "js-lowerer notices changed without a new provenance build");
+  assert.equal(hash(lowererSBOM), lowererProvenance["sbomSHA256"], "js-lowerer SBOM changed without a new provenance build");
+  assert.equal(hash(await readFile(join(root, "packages/sdk/assets/compilers/js-lowerer.wasm"))), lowererProvenance["wasmSHA256"], "js-lowerer.wasm differs from its provenance");
+  notices.push(`Nested js-lowerer compiler notices\n${lowererNotices.toString()}`);
+  components.push(...checkedCompilerComponents(record(JSON.parse(lowererSBOM.toString()), "js-lowerer SBOM")["components"], allowed));
   for (const file of ["node-util.ts", "node-warnings.ts", "node-util-style.ts", "node-async-hooks.ts"]) {
     const source = await readFile(join(root, "packages/sdk/src/runtime/workers/assistance", file), "utf8"), header = /^\/\*[\s\S]*?\*\//u.exec(source)?.[0];
     assert(header?.includes("Permission is hereby granted") === true, `Node-derived source lost its notice: ${file}`); notices.push(`${file}: Node.js-derived source, MIT\n${header}`);

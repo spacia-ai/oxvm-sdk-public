@@ -15,6 +15,7 @@ const NO_TARGET = U64_MAX - 1n;
 const SOURCE_ANCHOR_LENGTH = 64;
 
 export type AotIndexPhase = "command" | "ready" | "first-request" | "warm-request" | "rebuild";
+export type AotIndexExecutionMode = "system" | "userspace";
 
 export interface AotIndexSpan {
   readonly imageOffset: bigint;
@@ -51,9 +52,22 @@ export interface AotIndexPack {
 }
 
 export interface DecodedAotIndex {
+  readonly executionMode: AotIndexExecutionMode;
+  readonly flatWindowMode: boolean;
+  readonly smpCoherent: boolean;
+  readonly sharedMemory: boolean;
   readonly sources: readonly string[];
   readonly packs: readonly AotIndexPack[];
   readonly members: readonly AotIndexMember[];
+}
+
+export interface DecodeAotIndexOptions {
+  /**
+   * When `false`, validates every span record, ordering constraint, non-overlap check, and member
+   * fingerprint directly over the binary buffer without materializing `AotIndexSpan` objects.
+   * Individual members can still be decoded on demand via `decodeAotMemberSpans`.
+   */
+  readonly includeSpans?: boolean;
 }
 
 interface RawMember extends Omit<AotIndexMember, "spans"> {
@@ -61,13 +75,31 @@ interface RawMember extends Omit<AotIndexMember, "spans"> {
   readonly spanCount: number;
 }
 
-export function decodeAotIndex(bytes: Uint8Array): DecodedAotIndex {
+export function decodeAotIndex(bytes: Uint8Array, options?: DecodeAotIndexOptions): DecodedAotIndex {
   if (bytes.byteLength < HEADER_LENGTH || bytes.byteLength > MAX_INDEX_BYTES) throw invalid("length");
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   if (text(bytes.subarray(0, 4)) !== "OXAI") throw invalid("magic");
-  if (![1, 2].includes(view.getUint16(4, true)) || view.getUint16(6, true) !== HEADER_LENGTH) throw invalid("version");
+  const version = view.getUint16(4, true);
+  if (![1, 2, 3].includes(version) || view.getUint16(6, true) !== HEADER_LENGTH) throw invalid("version");
   if (view.getUint32(8, true) !== bytes.byteLength) throw invalid("length");
-  if (bytes.subarray(48, 64).some((byte) => byte !== 0)) throw invalid("reserved header");
+  let executionMode: AotIndexExecutionMode = "system";
+  let flatWindowMode = false;
+  let smpCoherent = false;
+  let sharedMemory = false;
+  if (version === 3) {
+    const modeByte = view.getUint8(48);
+    if (modeByte === 0) executionMode = "system";
+    else if (modeByte === 1) executionMode = "userspace";
+    else throw invalid("execution mode");
+    const flags = view.getUint8(49);
+    if ((flags & ~0x07) !== 0) throw invalid("execution flags");
+    flatWindowMode = (flags & 0x01) !== 0;
+    smpCoherent = (flags & 0x02) !== 0;
+    sharedMemory = (flags & 0x04) !== 0;
+    if (bytes.subarray(50, 64).some((byte) => byte !== 0)) throw invalid("reserved header");
+  } else if (bytes.subarray(48, 64).some((byte) => byte !== 0)) {
+    throw invalid("reserved header");
+  }
   const sourceCount = view.getUint16(12, true);
   const packCount = view.getUint16(14, true);
   const memberCount = view.getUint32(16, true);
@@ -94,6 +126,8 @@ export function decodeAotIndex(bytes: Uint8Array): DecodedAotIndex {
     || dataOffset !== expectedData || dataOffset + byteCount !== bytes.byteLength
   ) throw invalid("table layout");
 
+  const includeSpans = options?.includeSpans ?? true;
+  const minimumDataStart = sourceCount * SOURCE_ANCHOR_LENGTH;
   const sources = decodeSources(
     bytes,
     view,
@@ -104,35 +138,93 @@ export function decodeAotIndex(bytes: Uint8Array): DecodedAotIndex {
   );
   const packs = decodePacks(bytes, view, packsOffset, packCount, sources.length, memberCount);
   const rawMembers = decodeMembers(bytes, view, membersOffset, memberCount, sources.length, packs.length, spanCount);
-  const spans = decodeSpans(
-    bytes,
-    view,
-    spansOffset,
-    spanCount,
-    dataOffset,
-    byteCount,
-    sourceCount * SOURCE_ANCHOR_LENGTH,
-  );
   const expectedPackMembers = new Uint16Array(packs.length);
-  const members = rawMembers.map((member, index) => {
-    const pack = packs[member.packIndex];
-    if (
-      pack === undefined || member.sourceIndex !== pack.sourceIndex
-      || index < pack.memberStart || index >= pack.memberStart + pack.memberCount
-      || member.packMemberIndex !== expectedPackMembers[member.packIndex]
-    ) throw invalid("member-to-pack identity");
-    expectedPackMembers[member.packIndex] = (expectedPackMembers[member.packIndex] ?? 0) + 1;
-    const memberSpans = spans.slice(member.spanStart, member.spanStart + member.spanCount);
-    validateMemberSpans(member, memberSpans);
-    const { spanStart: _spanStart, spanCount: _spanCount, ...identity } = member;
-    void _spanStart;
-    void _spanCount;
-    return { ...identity, spans: memberSpans };
-  });
+
+  let members: AotIndexMember[];
+  if (includeSpans) {
+    const dataCopy = bytes.slice(dataOffset, dataOffset + byteCount);
+    const spans = decodeSpans(view, spansOffset, spanCount, dataCopy, byteCount, minimumDataStart);
+    members = rawMembers.map((member, index) => {
+      const pack = packs[member.packIndex];
+      if (
+        pack === undefined || member.sourceIndex !== pack.sourceIndex
+        || index < pack.memberStart || index >= pack.memberStart + pack.memberCount
+        || member.packMemberIndex !== expectedPackMembers[member.packIndex]
+      ) throw invalid("member-to-pack identity");
+      expectedPackMembers[member.packIndex] = (expectedPackMembers[member.packIndex] ?? 0) + 1;
+      const memberSpans = spans.slice(member.spanStart, member.spanStart + member.spanCount);
+      validateMemberSpans(member, memberSpans);
+      const { spanStart: _spanStart, spanCount: _spanCount, ...identity } = member;
+      void _spanStart;
+      void _spanCount;
+      return { ...identity, spans: memberSpans };
+    });
+  } else {
+    validateAllSpanRecordsInPlace(view, spansOffset, spanCount, byteCount, minimumDataStart);
+    members = rawMembers.map((member, index) => {
+      const pack = packs[member.packIndex];
+      if (
+        pack === undefined || member.sourceIndex !== pack.sourceIndex
+        || index < pack.memberStart || index >= pack.memberStart + pack.memberCount
+        || member.packMemberIndex !== expectedPackMembers[member.packIndex]
+      ) throw invalid("member-to-pack identity");
+      expectedPackMembers[member.packIndex] = (expectedPackMembers[member.packIndex] ?? 0) + 1;
+      validateMemberSpansInPlace(bytes, view, spansOffset, dataOffset, member);
+      const { spanStart: _spanStart, spanCount: _spanCount, ...identity } = member;
+      void _spanStart;
+      void _spanCount;
+      return { ...identity, spans: [] };
+    });
+  }
   if (packs.some((pack, index) => expectedPackMembers[index] !== pack.memberCount)) {
     throw invalid("pack member coverage");
   }
-  return { sources, packs, members };
+  return { executionMode, flatWindowMode, smpCoherent, sharedMemory, sources, packs, members };
+}
+
+/**
+ * Decodes the spans of a single validated member from a raw `OXAI` index buffer without
+ * materializing the entire span table.
+ */
+export function decodeAotMemberSpans(bytes: Uint8Array, memberIndex: number): readonly AotIndexSpan[] {
+  if (bytes.byteLength < HEADER_LENGTH || !Number.isInteger(memberIndex) || memberIndex < 0) {
+    throw invalid("member span lookup");
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const memberCount = view.getUint32(16, true);
+  const spanCount = view.getUint32(20, true);
+  const byteCount = view.getUint32(24, true);
+  const membersOffset = view.getUint32(36, true);
+  const spansOffset = view.getUint32(40, true);
+  const dataOffset = view.getUint32(44, true);
+  if (memberIndex >= memberCount || dataOffset + byteCount !== bytes.byteLength) {
+    throw invalid("member span lookup");
+  }
+  const memberStart = membersOffset + memberIndex * MEMBER_LENGTH;
+  const count = view.getUint16(memberStart + 30, true);
+  const firstSpan = view.getUint32(memberStart + 32, true);
+  if (firstSpan + count > spanCount) throw invalid("member span bounds");
+  const out = new Array<AotIndexSpan>(count);
+  for (let i = 0; i < count; i += 1) {
+    const start = spansOffset + (firstSpan + i) * SPAN_LENGTH;
+    const dataStart = view.getUint32(start + 8, true);
+    const byteLength = view.getUint16(start + 12, true);
+    if (byteLength < 1 || byteLength > 15 || dataStart + byteLength > byteCount) {
+      throw invalid("span record");
+    }
+    out[i] = {
+      imageOffset: view.getBigUint64(start, true),
+      fileOffset: view.getBigUint64(start + 40, true),
+      bytes: bytes.slice(dataOffset + dataStart, dataOffset + dataStart + byteLength),
+      blockIndex: view.getUint16(start + 14, true),
+      semantic: view.getUint32(start + 16, true),
+      instructionForm: view.getUint16(start + 20, true),
+      edgeKind: view.getUint8(start + 22),
+      target: view.getBigUint64(start + 24, true),
+      continuation: view.getBigUint64(start + 32, true),
+    };
+  }
+  return out;
 }
 
 function decodeSources(
@@ -248,15 +340,15 @@ function decodeMembers(
 }
 
 function decodeSpans(
-  bytes: Uint8Array,
   view: DataView,
   offset: number,
   count: number,
-  dataOffset: number,
+  dataCopy: Uint8Array<ArrayBuffer>,
   dataLength: number,
   minimumDataStart: number,
 ): AotIndexSpan[] {
-  return Array.from({ length: count }, (_, index) => {
+  const out = new Array<AotIndexSpan>(count);
+  for (let index = 0; index < count; index += 1) {
     const start = offset + index * SPAN_LENGTH;
     const dataStart = view.getUint32(start + 8, true);
     const byteLength = view.getUint16(start + 12, true);
@@ -268,10 +360,10 @@ function decodeSpans(
       || dataStart + byteLength > dataLength
       || view.getUint8(start + 23) !== 0 || !validEdge(edgeKind, target, continuation)
     ) throw invalid("span record");
-    return {
+    out[index] = {
       imageOffset: view.getBigUint64(start, true),
       fileOffset: view.getBigUint64(start + 40, true),
-      bytes: bytes.slice(dataOffset + dataStart, dataOffset + dataStart + byteLength),
+      bytes: dataCopy.subarray(dataStart, dataStart + byteLength),
       blockIndex: view.getUint16(start + 14, true),
       semantic: view.getUint32(start + 16, true),
       instructionForm: view.getUint16(start + 20, true),
@@ -279,28 +371,129 @@ function decodeSpans(
       target,
       continuation,
     };
-  });
+  }
+  return out;
 }
 
 function validateMemberSpans(member: RawMember, spans: readonly AotIndexSpan[]): void {
   if (spans[0]?.imageOffset !== member.entryOffset) throw invalid("member entry span");
-  const ranges: { readonly start: bigint; readonly end: bigint }[] = [];
-  const fingerprint: number[] = [];
   let previousBlock = 0;
-  for (const [index, span] of spans.entries()) {
+  let previousEnd = 0n;
+  let monotonic = true;
+  let hash = 0xcbf2_9ce4_8422_2325n;
+  let hashedBytes = 0;
+  for (let index = 0; index < spans.length; index += 1) {
+    const span = spans[index];
+    if (span === undefined) throw invalid("member span");
     if (index === 0 ? span.blockIndex !== 0 : span.blockIndex < previousBlock) throw invalid("span block ordering");
     previousBlock = span.blockIndex;
     const end = span.imageOffset + BigInt(span.bytes.byteLength);
     if (end > U64_MAX) throw invalid("span address overflow");
-    ranges.push({ start: span.imageOffset, end });
-    fingerprint.push(...span.bytes.subarray(0, Math.max(0, 32 - fingerprint.length)));
+    if (index > 0 && span.imageOffset < previousEnd) monotonic = false;
+    previousEnd = end;
+    if (hashedBytes < 32) {
+      const limit = Math.min(span.bytes.byteLength, 32 - hashedBytes);
+      for (let i = 0; i < limit; i += 1) {
+        const byte = span.bytes[i] ?? 0;
+        hash = BigInt.asUintN(64, (hash ^ BigInt(byte)) * 0x0000_0100_0000_01b3n);
+      }
+      hashedBytes += limit;
+    }
   }
-  ranges.sort((left, right) => left.start < right.start ? -1 : left.start > right.start ? 1 : 0);
-  if (ranges.some((range, index) => {
-    const previous = index === 0 ? undefined : ranges[index - 1];
-    return previous !== undefined && previous.end > range.start;
-  })) throw invalid("overlapping spans");
-  if (fnv1a64(fingerprint) !== member.fingerprint) throw invalid("entry fingerprint");
+  if (!monotonic) {
+    const ranges = spans.map((span) => ({
+      start: span.imageOffset,
+      end: span.imageOffset + BigInt(span.bytes.byteLength),
+    }));
+    ranges.sort((left, right) => (left.start < right.start ? -1 : left.start > right.start ? 1 : 0));
+    for (let index = 1; index < ranges.length; index += 1) {
+      const previous = ranges[index - 1];
+      const current = ranges[index];
+      if (previous !== undefined && current !== undefined && previous.end > current.start) {
+        throw invalid("overlapping spans");
+      }
+    }
+  }
+  if (hash !== member.fingerprint) throw invalid("entry fingerprint");
+}
+
+function validateAllSpanRecordsInPlace(
+  view: DataView,
+  offset: number,
+  count: number,
+  dataLength: number,
+  minimumDataStart: number,
+): void {
+  for (let index = 0; index < count; index += 1) {
+    const start = offset + index * SPAN_LENGTH;
+    const dataStart = view.getUint32(start + 8, true);
+    const byteLength = view.getUint16(start + 12, true);
+    const edgeKind = view.getUint8(start + 22);
+    const target = view.getBigUint64(start + 24, true);
+    const continuation = view.getBigUint64(start + 32, true);
+    if (
+      dataStart < minimumDataStart || byteLength < 1 || byteLength > 15
+      || dataStart + byteLength > dataLength
+      || view.getUint8(start + 23) !== 0 || !validEdge(edgeKind, target, continuation)
+    ) throw invalid("span record");
+  }
+}
+
+function validateMemberSpansInPlace(
+  bytes: Uint8Array,
+  view: DataView,
+  spansOffset: number,
+  dataOffset: number,
+  member: RawMember,
+): void {
+  if (member.spanCount === 0) throw invalid("member entry span");
+  const firstStart = spansOffset + member.spanStart * SPAN_LENGTH;
+  if (view.getBigUint64(firstStart, true) !== member.entryOffset) throw invalid("member entry span");
+  let previousBlock = 0;
+  let previousEnd = 0n;
+  let monotonic = true;
+  let hash = 0xcbf2_9ce4_8422_2325n;
+  let hashedBytes = 0;
+  for (let index = 0; index < member.spanCount; index += 1) {
+    const start = spansOffset + (member.spanStart + index) * SPAN_LENGTH;
+    const imageOffset = view.getBigUint64(start, true);
+    const dataStart = view.getUint32(start + 8, true);
+    const byteLength = view.getUint16(start + 12, true);
+    const blockIndex = view.getUint16(start + 14, true);
+    if (index === 0 ? blockIndex !== 0 : blockIndex < previousBlock) throw invalid("span block ordering");
+    previousBlock = blockIndex;
+    const end = imageOffset + BigInt(byteLength);
+    if (end > U64_MAX) throw invalid("span address overflow");
+    if (index > 0 && imageOffset < previousEnd) monotonic = false;
+    previousEnd = end;
+    if (hashedBytes < 32) {
+      const limit = Math.min(byteLength, 32 - hashedBytes);
+      const base = dataOffset + dataStart;
+      for (let i = 0; i < limit; i += 1) {
+        const byte = bytes[base + i] ?? 0;
+        hash = BigInt.asUintN(64, (hash ^ BigInt(byte)) * 0x0000_0100_0000_01b3n);
+      }
+      hashedBytes += limit;
+    }
+  }
+  if (!monotonic) {
+    const ranges = new Array<{ readonly start: bigint; readonly end: bigint }>(member.spanCount);
+    for (let index = 0; index < member.spanCount; index += 1) {
+      const start = spansOffset + (member.spanStart + index) * SPAN_LENGTH;
+      const imageOffset = view.getBigUint64(start, true);
+      const byteLength = view.getUint16(start + 12, true);
+      ranges[index] = { start: imageOffset, end: imageOffset + BigInt(byteLength) };
+    }
+    ranges.sort((left, right) => (left.start < right.start ? -1 : left.start > right.start ? 1 : 0));
+    for (let index = 1; index < ranges.length; index += 1) {
+      const previous = ranges[index - 1];
+      const current = ranges[index];
+      if (previous !== undefined && current !== undefined && previous.end > current.start) {
+        throw invalid("overlapping spans");
+      }
+    }
+  }
+  if (hash !== member.fingerprint) throw invalid("entry fingerprint");
 }
 
 function validEdge(kind: number, target: bigint, continuation: bigint): boolean {
@@ -315,12 +508,6 @@ function phaseAt(value: number): AotIndexPhase {
   const decoded = phase[value];
   if (decoded === undefined) throw invalid("pack phase");
   return decoded;
-}
-
-function fnv1a64(bytes: readonly number[]): bigint {
-  let hash = 0xcbf2_9ce4_8422_2325n;
-  for (const byte of bytes) hash = BigInt.asUintN(64, (hash ^ BigInt(byte)) * 0x0000_0100_0000_01b3n);
-  return hash;
 }
 
 function checkedEnd(start: number, count: number, length: number): number {

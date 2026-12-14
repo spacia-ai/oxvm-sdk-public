@@ -3,6 +3,7 @@ import type { ProcessRuntimeIO } from "./process-io.js";
 import { linuxSignalConstants } from "../../process-signals.js";
 import { linuxErrnoConstants } from "../../linux-errno.js";
 import { createOsExtras } from "./node-os-extras.js";
+import { createAvailableParallelism } from "./node-os-parallelism.js";
 import { nodeUtil } from "./node-util.js";
 
 const monotonicNow = performance.now.bind(performance);
@@ -50,10 +51,7 @@ export function createNodeOs(files: LinuxFiles, env: Readonly<Record<string, str
     version: () => read("/proc/sys/kernel/version").trimEnd(),
     hostname: () => read("/proc/sys/kernel/hostname").trimEnd(),
     totalmem: () => memory("MemTotal"), freemem: () => memory("MemAvailable"),
-    availableParallelism() {
-      if (cpuStats().length === 1) return 1;
-      throw new VMError("FEATURE_NOT_AVAILABLE", "os.availableParallelism requires affinity and quota support for multiple guest CPUs", { api: "os.availableParallelism", backend: "assisted-node" });
-    },
+    availableParallelism: createAvailableParallelism(files, () => cpuStats().length),
     cpus() {
       const stats = cpuStats();
       const info = optional("/proc/cpuinfo") ?? "";

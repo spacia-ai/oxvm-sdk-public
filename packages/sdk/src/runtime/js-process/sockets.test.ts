@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { VMError } from "../errors.js";
 import { datagram, datagramSocket, datagramSockets, decodeAddress, encodeAddress } from "./sockets.js";
 import { Writer, type LinuxOperation } from "./codec.js";
 import type { ClientSockets } from "../../wasm/capabilities.js";
@@ -103,5 +104,22 @@ describe("a program's own UDP socket (OXJR 49, 42, 51, 52, 54 and 44 on a datagr
     expect(await sockets.receive(fd, 1024, new AbortController().signal)).toEqual({ bytes: Uint8Array.of(9), source: local });
     await sockets.close(fd);
     expect(calls).toEqual(["sync 41", "sync 49", "sync 42", "sync 42", "sync 54", "sync 51", "sync 44", "call 44", "call 45 cancellable", "call 3"]);
+  });
+
+  it("encodes and decodes OXJR 8 receiveDrain (65566) batches and rejects invalid counts", () => {
+    const op = datagram.receiveDrain(5, 1024, 16);
+    expect(op.number).toBe(65566);
+    const addr = encodeAddress(local);
+    const payload = new Writer().u32(2)
+      .u32(addr.byteLength).raw(addr).u32(2).raw(Uint8Array.of(10, 11))
+      .u32(0).u32(1).raw(Uint8Array.of(42))
+      .finish();
+    expect(op.decode({ value: 2n, bytes: payload })).toEqual([
+      { bytes: Uint8Array.of(10, 11), source: local },
+      { bytes: Uint8Array.of(42), source: null },
+    ]);
+    expect(() => datagram.receiveDrain(5, 1024, 0)).toThrow(VMError);
+    expect(() => datagram.receiveDrain(5, 1024, 33)).toThrow(VMError);
+    expect(() => op.decode({ value: 1n, bytes: payload })).toThrow(VMError);
   });
 });

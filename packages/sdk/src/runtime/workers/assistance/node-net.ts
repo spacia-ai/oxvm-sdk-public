@@ -39,7 +39,9 @@ type NodeNet = ReturnType<typeof createNodeSockets> & {
 export function createNodeNet(io: NodeSocketIO, context: AsyncContext, scheduler?: ProcessScheduler, networking?: SocketNetworking): NodeNet {
   const plain = createNodeSockets(io, context, scheduler, networking);
   const deliver = <Result>(callback: () => Result): Promise<Result> => scheduler === undefined
-    ? Promise.resolve(callback()) : scheduler.execute(callback);
+    ? Promise.resolve(callback()) : scheduler.executeIO(callback);
+  const callSocket = (operation: Parameters<NodeSocketIO["call"]>[0], referenced?: boolean, signal?: AbortSignal) =>
+    scheduler !== undefined && io.callRaw !== undefined ? io.callRaw(operation, referenced, signal) : io.call(operation, referenced, signal);
   const nextTick = (callback: () => void) => {
     if (scheduler === undefined) queueMicrotask(callback); else scheduler.nextTick(callback);
   };
@@ -170,7 +172,7 @@ export function createNodeNet(io: NodeSocketIO, context: AsyncContext, scheduler
       try {
         const listener = this.#listener;
         if (listener?.kind === "unix") await io.unixSockets?.close(listener);
-        else if (listener !== undefined) nodeResult(await io.call({ kind: "socket-close", fd: listener.fd }));
+        else if (listener !== undefined) nodeResult(await callSocket({ kind: "socket-close", fd: listener.fd }));
       } catch (error) { await deliver(() => this.emit("error", streamError(error))); }
       finally {
         this.#listener = undefined;
@@ -212,7 +214,7 @@ async function openListener(io: NodeSocketIO, address: ReturnType<typeof listenA
     if (io.unixSockets === undefined) throw new VMError("PROTOCOL_ERROR", "Unix socket owner is absent");
     return io.unixSockets.listen(address, backlog);
   }
-  const result = nodeResult(await io.call({ kind: "socket-listen", address, backlog }, false));
+  const result = nodeResult(await (io.callRaw ?? io.call).call(io, { kind: "socket-listen", address, backlog }, false));
   if (result.kind !== "socket" || result.peer !== null) throw new VMError("PROTOCOL_ERROR", "Linux did not return a listener");
   return result;
 }
@@ -222,7 +224,7 @@ async function acceptSocket(io: NodeSocketIO, listener: Listener): Promise<numbe
     if (io.unixSockets === undefined) throw new VMError("PROTOCOL_ERROR", "Unix socket owner is absent");
     return io.unixSockets.accept(listener);
   }
-  const result = nodeResult(await io.call({ kind: "socket-accept", fd: listener.fd }, false));
+  const result = nodeResult(await (io.callRaw ?? io.call).call(io, { kind: "socket-accept", fd: listener.fd }, false));
   if (result.kind !== "socket" || result.peer === null) throw new VMError("PROTOCOL_ERROR", "Invalid accepted Linux socket");
   return result.fd;
 }

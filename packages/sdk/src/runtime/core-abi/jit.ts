@@ -147,15 +147,20 @@ export function decodeJitAction(bytes: Uint8Array): CoreJitAction {
   cursor.finish("JIT action");
 
   if (kind === 0 || kind === 2) {
-    const releasedOrAotArtifact = moduleLength === 0
+    const releasedOrPendingAotArtifact = moduleLength === 0
       && artifactCacheKey === cacheKey
       && artifactModuleLength === 0;
+    const cachedUserspaceAotArtifact = kind === 0
+      && owner
+      && moduleLength === 0
+      && artifactCacheKey !== 0n
+      && artifactModuleLength > 0;
     if (
       instructionCount === 0 ||
       contextLength !== JIT_CONTEXT_LENGTH ||
       maximumInstructions === 0 ||
       interpretReason !== 0 ||
-      (!releasedOrAotArtifact && (
+      (!releasedOrPendingAotArtifact && !cachedUserspaceAotArtifact && (
         moduleLength === 0
         || artifactCacheKey === 0n
         || artifactModuleLength === 0

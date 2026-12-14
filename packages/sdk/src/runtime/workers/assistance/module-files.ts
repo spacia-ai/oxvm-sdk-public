@@ -9,6 +9,7 @@ export type ModuleFormat = "commonjs" | "module" | "json";
  * syntax detection made the file an ES module, outside `node_modules`: importing it prints Node's warning. */
 export interface ModuleSource { readonly source: string; readonly format: ModuleFormat; readonly typelessPackage?: string }
 export interface ModulePathInfo { readonly path: string; readonly mode: number }
+export type { ModuleCandidatesPort } from "./module-resolution-cache.ts";
 /**
  * A module's identity. Node keys an imported module by its whole URL, so `file:///a.js?v=1` and `file:///a.js?v=2` are
  * two modules of one file. An identity is the file's path, followed for such a URL by NUL (which no Linux path

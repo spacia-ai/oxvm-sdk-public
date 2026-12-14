@@ -25,6 +25,8 @@ export interface LinuxClientChannels {
   readonly signalPort?: MessagePort;
   /** Advisory cross-origin attention notice port (native split-port mode). */
   readonly attention?: MessagePort | null;
+  /** Invoked at the start of each MessagePort reply macrotask so ProcessScheduler can skip redundant bounces. */
+  readonly onReplyTurn?: () => void;
 }
 
 /** A worker owns transport promises. Rust owns all pending Linux operations. */
@@ -47,12 +49,14 @@ export class LinuxClient {
   /** JS process protocol 5: the driver's signal buffer, absent for a native process (engine ADR 0027). */
   readonly #signals: SignalBuffer | undefined;
   #onSignals: ((arrivals: readonly SignalArrival[]) => void) | undefined;
+  #onReplyTurn: (() => void) | undefined;
   constructor(readonly port: MessagePort, mailbox: SharedArrayBuffer, signals?: SharedArrayBuffer, channels?: LinuxClientChannels) {
     if (mailbox.byteLength !== JS_MAILBOX_BYTES) protocol("Invalid Linux mailbox size");
     this.#header = new Int32Array(mailbox, 0, 4); this.#body = new Uint8Array(mailbox, 16); this.#bodyView = new DataView(mailbox, 16); this.#attention = jsMailboxAttention(mailbox);
     this.#signals = signals === undefined ? undefined : signalBuffer(signals);
     this.#signalPort = channels?.signalPort;
     this.#attentionPort = channels?.attention ?? null;
+    this.#onReplyTurn = channels?.onReplyTurn;
     const attach = (target: MessagePort): void => {
       target.onmessage = event => { try { this.#receive(event.data); } catch (error) { this.dispose(error instanceof Error ? error : new VMError("PROTOCOL_ERROR", "Linux reply failed")); } };
       target.onmessageerror = () => this.dispose(new VMError("PROTOCOL_ERROR", "Linux reply could not be decoded"));
@@ -61,12 +65,16 @@ export class LinuxClient {
     attach(port);
     if (this.#signalPort !== undefined) attach(this.#signalPort);
   }
+  /** Registers a hook notified at the start of each MessagePort reply turn. */
+  setReplyTurnHook(hook: (() => void) | undefined): void { this.#onReplyTurn = hook; }
   #next(): number { if (this.#closed) throw new VMError("ABORTED", "JS process transport is closed"); const sequence = integer(this.#sequence + 1, "Linux request sequence", 1, 0x7fff_ffff); this.#sequence = sequence; return sequence; }
   #post(send: () => void): void {
     if (this.#attentionPort !== null) {
-      // Queue the request before waking the advisory notice worker.
+      // Queue the request before waking the advisory notice worker; skip when the driver reports an idle guest.
       send();
-      this.#attentionPort.postMessage(null);
+      if (Atomics.load(this.#header, 3) === 0) {
+        this.#attentionPort.postMessage(null);
+      }
       return;
     }
     postCounted(this.#attention, send);
@@ -194,6 +202,7 @@ export class LinuxClient {
     const sequence = integer(reply["sequence"], "Linux reply sequence", 1), errno = integer(reply["errno"], "Linux errno", 0, 4095);
     const pending = this.#pending.get(sequence); if (pending === undefined) protocol("Unexpected Linux completion");
     this.#pending.delete(sequence); this.#cancellations.delete(sequence); pending.cleanup();
+    this.#onReplyTurn?.();
     if (errno !== 0) pending.reject(new LinuxError(errno));
     else pending.resolve({ value: reply["value"], bytes: reply["payload"] });
     this.#drainCancellation();

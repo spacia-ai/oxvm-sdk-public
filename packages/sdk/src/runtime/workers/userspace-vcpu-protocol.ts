@@ -6,17 +6,54 @@ import { decodeUserspaceJitTier, type UserspaceJitTier } from "../jit-tier-optio
 /**
  * Protocol between the primary Userspace worker (`vcpu 0`) and secondary ADR 0032 guest CPU
  * workers (`vcpu 1..7`). Each secondary worker joins the shared `WebAssembly.Memory`, attaches
- * its own thread-local vCPU slot, executes checked-out guest tasks concurrently, and signals
- * `wake` whenever the primary worker must drain output, exits, or host requests.
+ * its own thread-local vCPU slot, executes checked-out guest tasks concurrently, shares compiled
+ * `WebAssembly.Module` objects across vCPUs, and signals `wake` whenever the primary worker must
+ * drain output, exits, or host requests.
  */
-export const USERSPACE_VCPU_PROTOCOL_VERSION = 1;
+export const USERSPACE_VCPU_PROTOCOL_VERSION = 2;
 
 const MAX_GUEST_CPUS = 8;
 const MAX_ERROR_NAME = 64;
 const MAX_SOURCE_LENGTH = 4_096;
+const MAX_MODULE_KEY_LENGTH = 128;
 
 export type UserspaceVcpuTarget = "x86_64" | "android-arm64";
 export type UserspaceVcpuFailurePhase = "instantiate" | "engine";
+
+/** Shared content-addressed cache of compiled JIT `WebAssembly.Module` objects across guest vCPUs. */
+export interface SharedCompiledModuleCache {
+  lookupKey(key: string): WebAssembly.Module | undefined;
+  publishKey(key: string, module: WebAssembly.Module): void;
+}
+
+/**
+ * Fast, deterministic 128-bit content fingerprint for raw Wasm JIT module bytes.
+ * Used as the cross-vCPU dedup key before transferring `bytes.buffer` to compiler workers.
+ */
+export function wasmModuleContentKey(bytes: Uint8Array): string {
+  let h0 = 0x811c9dc5;
+  let h1 = 0x9e3779b9;
+  let h2 = 0x85ebca6b;
+  let h3 = 0xc2b2ae35;
+  const length = bytes.byteLength;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, length);
+  const words = length >>> 2;
+  for (let i = 0; i < words; i += 1) {
+    const word = view.getUint32(i << 2, true);
+    h0 = Math.imul(h0 ^ word, 0x01000193);
+    h1 = Math.imul(h1 ^ ((word << 13) | (word >>> 19)), 0x85ebca6b);
+    h2 = Math.imul(h2 ^ ((word << 7) | (word >>> 25)) ^ i, 0xc2b2ae35);
+    h3 = Math.imul(h3 ^ word ^ (h0 >>> 16), 0x27d4eb2d);
+  }
+  for (let i = words << 2; i < length; i += 1) {
+    const b = bytes[i] ?? 0;
+    h0 = Math.imul(h0 ^ b, 0x01000193);
+    h1 = Math.imul(h1 ^ (b + i), 0x85ebca6b);
+    h2 = Math.imul(h2 ^ (b << 3), 0xc2b2ae35);
+    h3 = Math.imul(h3 ^ b ^ (h1 >>> 13), 0x27d4eb2d);
+  }
+  return `${length.toString(16)}:${(h0 >>> 0).toString(16)}:${(h1 >>> 0).toString(16)}:${(h2 >>> 0).toString(16)}:${(h3 >>> 0).toString(16)}`;
+}
 
 export interface UserspaceVcpuAttach {
   readonly version: typeof USERSPACE_VCPU_PROTOCOL_VERSION;
@@ -28,12 +65,29 @@ export interface UserspaceVcpuAttach {
   readonly target: UserspaceVcpuTarget;
   readonly jitTier: UserspaceJitTier;
   readonly wake: AttentionCounter;
+  readonly moduleEpoch: AttentionCounter;
 }
+
+export interface UserspaceVcpuSharedModuleCommand {
+  readonly version: typeof USERSPACE_VCPU_PROTOCOL_VERSION;
+  readonly type: "shared-module";
+  readonly key: string;
+  readonly module: WebAssembly.Module;
+}
+
+export type UserspaceVcpuCommand = UserspaceVcpuAttach | UserspaceVcpuSharedModuleCommand;
 
 export type UserspaceVcpuEvent =
   | { readonly version: typeof USERSPACE_VCPU_PROTOCOL_VERSION; readonly type: "started"; readonly vcpu: number }
   | { readonly version: typeof USERSPACE_VCPU_PROTOCOL_VERSION; readonly type: "detached"; readonly vcpu: number }
   | { readonly version: typeof USERSPACE_VCPU_PROTOCOL_VERSION; readonly type: "wake"; readonly vcpu: number }
+  | {
+      readonly version: typeof USERSPACE_VCPU_PROTOCOL_VERSION;
+      readonly type: "shared-module";
+      readonly vcpu: number;
+      readonly key: string;
+      readonly module: WebAssembly.Module;
+    }
   | {
       readonly version: typeof USERSPACE_VCPU_PROTOCOL_VERSION;
       readonly type: "failed";
@@ -45,12 +99,12 @@ export type UserspaceVcpuEvent =
 
 export function decodeUserspaceVcpuAttach(value: unknown): UserspaceVcpuAttach {
   const message = record(value, "Userspace vCPU attach request");
-  exactKeys(message, ["version", "type", "vcpu", "module", "memory", "source", "target", "jitTier", "wake"]);
+  exactKeys(message, ["version", "type", "vcpu", "module", "memory", "source", "target", "jitTier", "wake", "moduleEpoch"]);
   if (message["version"] !== USERSPACE_VCPU_PROTOCOL_VERSION || message["type"] !== "attach") {
     throw protocol("Userspace vCPU attach version or type is invalid");
   }
   const vcpu = integer(message["vcpu"], "Userspace vCPU index", 1, MAX_GUEST_CPUS - 1);
-  const { module, memory, wake } = message;
+  const { module, memory, wake, moduleEpoch } = message;
   if (!(module instanceof WebAssembly.Module)) throw protocol("Userspace vCPU engine module is invalid");
   if (!(memory instanceof WebAssembly.Memory) || !(memory.buffer instanceof SharedArrayBuffer)) {
     throw protocol("Userspace vCPU engine memory must be shared");
@@ -65,6 +119,7 @@ export function decodeUserspaceVcpuAttach(value: unknown): UserspaceVcpuAttach {
   }
   const jitTier = decodeUserspaceJitTier(message["jitTier"]);
   if (!isAttentionCounter(wake)) throw protocol("Userspace vCPU wake counter is invalid");
+  if (!isAttentionCounter(moduleEpoch)) throw protocol("Userspace vCPU module epoch counter is invalid");
   return {
     version: USERSPACE_VCPU_PROTOCOL_VERSION,
     type: "attach",
@@ -75,7 +130,30 @@ export function decodeUserspaceVcpuAttach(value: unknown): UserspaceVcpuAttach {
     target,
     jitTier,
     wake,
+    moduleEpoch,
   };
+}
+
+export function decodeUserspaceVcpuCommand(value: unknown): UserspaceVcpuCommand {
+  const message = record(value, "Userspace vCPU command");
+  if (integer(message["version"], "Userspace vCPU protocol") !== USERSPACE_VCPU_PROTOCOL_VERSION) {
+    throw protocol("Userspace vCPU command version is invalid");
+  }
+  const type = string(message["type"], "Userspace vCPU command type");
+  if (type === "attach") return decodeUserspaceVcpuAttach(message);
+  if (type === "shared-module") {
+    exactKeys(message, ["version", "type", "key", "module"]);
+    const key = string(message["key"], "Userspace vCPU shared module key");
+    if (key.length === 0 || key.length > MAX_MODULE_KEY_LENGTH) {
+      throw protocol("Userspace vCPU shared module key is invalid");
+    }
+    const { module } = message;
+    if (!(module instanceof WebAssembly.Module)) {
+      throw protocol("Userspace vCPU shared module payload is invalid");
+    }
+    return { version: USERSPACE_VCPU_PROTOCOL_VERSION, type: "shared-module", key, module };
+  }
+  throw protocol("Userspace vCPU command type is invalid");
 }
 
 export function decodeUserspaceVcpuEvent(value: unknown): UserspaceVcpuEvent {
@@ -88,6 +166,18 @@ export function decodeUserspaceVcpuEvent(value: unknown): UserspaceVcpuEvent {
   if (type === "started" || type === "detached" || type === "wake") {
     exactKeys(message, ["version", "type", "vcpu"]);
     return { version: USERSPACE_VCPU_PROTOCOL_VERSION, type, vcpu };
+  }
+  if (type === "shared-module") {
+    exactKeys(message, ["version", "type", "vcpu", "key", "module"]);
+    const key = string(message["key"], "Userspace vCPU shared module key");
+    if (key.length === 0 || key.length > MAX_MODULE_KEY_LENGTH) {
+      throw protocol("Userspace vCPU shared module key is invalid");
+    }
+    const { module } = message;
+    if (!(module instanceof WebAssembly.Module)) {
+      throw protocol("Userspace vCPU shared module payload is invalid");
+    }
+    return { version: USERSPACE_VCPU_PROTOCOL_VERSION, type: "shared-module", vcpu, key, module };
   }
   if (type === "failed") {
     exactKeys(message, ["version", "type", "vcpu", "phase", "errorName", "reason"]);

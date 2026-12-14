@@ -22,6 +22,8 @@ export interface DgramSockets {
   send(fd: number, bytes: Uint8Array, destination: LinuxSocketAddress | null): Promise<number>;
   /** Waits for one datagram; aborting the signal ends the wait with a rejection. */
   receive(fd: number, max: number, signal: AbortSignal): Promise<{ readonly bytes: Uint8Array; readonly source: LinuxSocketAddress | null }>;
+  /** Waits for one datagram and drains up to `maxDatagrams - 1` ready datagrams in one IPC call. */
+  receiveDrain?(fd: number, max: number, maxDatagrams: number, signal: AbortSignal): Promise<readonly { readonly bytes: Uint8Array; readonly source: LinuxSocketAddress | null }[]>;
   close(fd: number): Promise<void>;
 }
 /** How the sockets join the process: its UDP sockets, a hold on its event loop and its callback queue. */
@@ -85,6 +87,7 @@ export function createDgramHandles(ports: DgramPorts): { create(family: "ipv4" |
     const version = family === "ipv4" ? 4 : 6;
     let descriptor: number | undefined, closed = false, referenced = true, hold: (() => void) | undefined;
     let receiver: AbortController | undefined, loop: Promise<void> = Promise.resolve();
+    const inflightSends = new Set<Promise<void>>();
     let queuedBytes = 0, queuedCount = 0;
     /** A receiving socket keeps the process alive unless it was unref'd. */
     const updateHold = (): void => {
@@ -124,9 +127,17 @@ export function createDgramHandles(ports: DgramPorts): { create(family: "ipv4" |
       const stopped = (): boolean => signal.aborted;
       while (!stopped()) {
         try {
-          const datagram = await sockets.receive(fd, MAX_DATAGRAM, signal);
-          // The next receive is asked for once this datagram has been heard, so a slow listener holds back Linux's queue, not this one.
-          await delivered(signal, () => { message(datagram.bytes, named(datagram.source)); });
+          if (sockets.receiveDrain !== undefined) {
+            const batch = await sockets.receiveDrain(fd, MAX_DATAGRAM, 16, signal);
+            for (const datagram of batch) {
+              if (stopped()) return;
+              await delivered(signal, () => { message(datagram.bytes, named(datagram.source)); });
+            }
+          } else {
+            const datagram = await sockets.receive(fd, MAX_DATAGRAM, signal);
+            // The next receive is asked for once this datagram has been heard, so a slow listener holds back Linux's queue, not this one.
+            await delivered(signal, () => { message(datagram.bytes, named(datagram.source)); });
+          }
         } catch (error) {
           if (stopped()) return;
           if (!(error instanceof LinuxError)) { const failure = error instanceof Error ? error : new TypeError("A datagram receive failed without an error"); dispatch(() => { throw failure; }); return; }
@@ -174,6 +185,18 @@ export function createDgramHandles(ports: DgramPorts): { create(family: "ipv4" |
         if (descriptor === undefined) { done?.(EBADF, 0, false); return; }
         const fd = descriptor, target = destination === null ? null : address(destination.address, destination.port);
         if (typeof target === "number") { done?.(target, 0, false); return; }
+        // A fire-and-forget send without a callback avoids a blocking cross-origin sync RTT while
+        // preserving FIFO delivery order and keeping the fd open until settled.
+        if (done === undefined && sockets.receiveDrain !== undefined) {
+          const release = retain();
+          const pending: Promise<void> = sockets.send(fd, bytes, target).then(() => undefined, (error: unknown) => {
+            if (error instanceof LinuxError) return;
+            const failure = error instanceof Error ? error : new TypeError("A datagram send failed without an error");
+            dispatch(() => { throw failure; });
+          }).finally(() => { inflightSends.delete(pending); release(); });
+          inflightSends.add(pending);
+          return;
+        }
         // libuv's uv_udp_try_send: the datagram leaves at once unless Linux would have to wait.
         let sent: number | undefined, refused = 0;
         try { sent = sockets.sendNow(fd, bytes, target); } catch (error) { refused = errnoOf(error); }
@@ -207,8 +230,12 @@ export function createDgramHandles(ports: DgramPorts): { create(family: "ipv4" |
         if (closed) return;
         closed = true;
         receiver?.abort(); receiver = undefined; updateHold();
-        // The wait for a datagram is cancelled first: Linux keeps a socket whose receive is still pending.
-        if (descriptor !== undefined) { discard(descriptor, loop); descriptor = undefined; }
+        // The wait for a datagram and any fire-and-forget sends settle first: Linux keeps a socket whose receive is still pending.
+        if (descriptor !== undefined) {
+          const wait = inflightSends.size === 0 ? loop : Promise.all([loop, ...inflightSends]).then(() => undefined);
+          discard(descriptor, wait);
+          descriptor = undefined;
+        }
       },
     };
   }

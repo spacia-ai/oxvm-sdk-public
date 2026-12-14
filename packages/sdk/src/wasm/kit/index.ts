@@ -18,7 +18,7 @@ export type { Gate } from "./gate.js";
 export type { NativeRunHost, NativeRunRequest, NativeRunResult } from "./native-run.js";
 export type { BlockingIo } from "./tls.js";
 export type { EmscriptenNetwork } from "./emscripten-network.js";
-export type { Preopen, WasiHost, WasiIO, WasiRunHost, WasiRunOptions } from "./wasi/index.js";
+export type { Preopen, WasiFileCacheOptions, WasiHost, WasiIO, WasiRunHost, WasiRunOptions } from "./wasi/index.js";
 
 /**
  * Helpers the runner hands every adapter as `host.kit`. They hold no state of their own, so an

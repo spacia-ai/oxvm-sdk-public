@@ -1,6 +1,6 @@
 import type { FileDescriptor, LinuxFiles, LinuxSocketAddress, LinuxSockets } from "../../js-process-types.js";
 import { integer } from "../decode.js";
-import { descriptor, noValue, operation, protocol, Reader, value, Writer, type LinuxOperation } from "./codec.js";
+import { descriptor, JS_SOCKET_RECV_DRAIN, noValue, operation, protocol, Reader, value, Writer, type LinuxOperation } from "./codec.js";
 import type { LinuxClient } from "./transport.js";
 
 export function encodeAddress(address: LinuxSocketAddress): Uint8Array<ArrayBuffer> {
@@ -80,6 +80,7 @@ export function sockets(client: LinuxClient, files: LinuxFiles): LinuxSockets {
 }
 
 const SOCK_DGRAM = 2, MSG_PEEK = 0x2, MSG_DONTWAIT = 0x40, MSG_NOSIGNAL = 0x4000;
+export const MAX_RECV_DRAIN_DATAGRAMS = 32;
 /** One datagram and the address it came from. */
 export interface ReceivedDatagram { readonly bytes: Uint8Array; readonly source: LinuxSocketAddress | null }
 
@@ -106,6 +107,36 @@ export const datagram = {
       if (bytes.byteLength > count || result.value !== BigInt(bytes.byteLength)) protocol("Invalid datagram receive result");
       return { bytes: bytes.slice(), source: length === 0 ? null : decodeAddress(source) };
     }),
+  /** OXJR 65566 (Userspace API 165): recvfrom + immediate non-blocking drain of up to 32 ready datagrams. */
+  receiveDrain: (
+    fd: number,
+    count: number,
+    maxDatagrams = 16,
+    options: { readonly dontWait?: boolean; readonly peek?: boolean } = {},
+  ): LinuxOperation<readonly ReceivedDatagram[]> => {
+    const maxCount = integer(count, "datagram count", 0, 64 * 1024);
+    const maxBatch = integer(maxDatagrams, "datagram drain limit", 1, MAX_RECV_DRAIN_DATAGRAMS);
+    const flags = (options.dontWait === true ? MSG_DONTWAIT : 0) | (options.peek === true ? MSG_PEEK : 0);
+    return operation(JS_SOCKET_RECV_DRAIN, new Writer().u64(fd).u64(maxCount).u64(flags).u32(maxBatch), result => {
+      const reader = new Reader(result.bytes);
+      const drained = reader.u32();
+      if (drained < 1 || drained > maxBatch || result.value !== BigInt(drained)) {
+        protocol("Invalid datagram drain count");
+      }
+      const out: ReceivedDatagram[] = [];
+      for (let index = 0; index < drained; index += 1) {
+        const addrLen = reader.u32();
+        if (addrLen > 128) protocol("Oversized datagram source address");
+        const source = reader.raw(addrLen);
+        const dataLen = reader.u32();
+        if (dataLen > maxCount) protocol("Oversized drained datagram payload");
+        const bytes = reader.raw(dataLen);
+        out.push({ bytes: bytes.slice(), source: addrLen === 0 ? null : decodeAddress(source) });
+      }
+      reader.end();
+      return out;
+    });
+  },
 } as const;
 
 /**
@@ -144,6 +175,8 @@ export interface DatagramSockets {
   send(fd: number, bytes: Uint8Array, destination: LinuxSocketAddress | null): Promise<number>;
   /** Waits for one datagram; aborting the signal cancels the wait. */
   receive(fd: number, max: number, signal: AbortSignal): Promise<ReceivedDatagram>;
+  /** Waits for one datagram and drains up to `maxDatagrams - 1` ready datagrams in one IPC call. */
+  receiveDrain?(fd: number, max: number, maxDatagrams: number, signal: AbortSignal): Promise<readonly ReceivedDatagram[]>;
   close(fd: number): Promise<void>;
 }
 export function datagramSockets(client: Pick<LinuxClient, "sync" | "call">): DatagramSockets {
@@ -157,6 +190,7 @@ export function datagramSockets(client: Pick<LinuxClient, "sync" | "call">): Dat
     sendNow: (fd, bytes, destination) => client.sync(datagramSocket.send(fd, bytes, destination, true)),
     send: (fd, bytes, destination) => client.call(datagramSocket.send(fd, bytes, destination, false)),
     receive: (fd, max, signal) => client.call(datagram.receiveFrom(fd, max), signal),
+    receiveDrain: (fd, max, maxDatagrams, signal) => client.call(datagram.receiveDrain(fd, max, maxDatagrams), signal),
     close: fd => client.call(operation(3, new Writer().u64(fd), noValue)),
   };
 }

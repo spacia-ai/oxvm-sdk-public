@@ -49,10 +49,19 @@ export function installGeneratedFunctions(compiler: AssistanceCompiler, realmVal
     if (imports && policy.importModule === undefined) throw new TypeError("Dynamic imports in generated functions are not supported");
     const filename = `/generated/function-${++sequence}.js`;
     sources.registerApplication(filename, source, true);
-    const script = lowerScriptImports(source, filename);
-    const transformed = transformSource(compiler, script.code, "commonjs", filename, script.map);
+    let importName: string;
+    let transformed: { readonly code: string; readonly map: string };
+    if (compiler.lowerScript !== undefined) {
+      const lowered = compiler.lowerScript(source, filename, { format: "commonjs", rewriteImport: true, lowerAsync: true });
+      importName = lowered.importName;
+      transformed = { code: lowered.code, map: lowered.map };
+    } else {
+      const script = lowerScriptImports(source, filename);
+      importName = script.importName;
+      transformed = transformSource(compiler, script.code, "commonjs", filename, script.map);
+    }
     const evaluator: unknown = Reflect.apply(NativeFunction, undefined, [
-      ...(imports ? [script.importName] : []), `${sources.emit(transformed, filename, "generated-function")}\nreturn anonymous;`,
+      ...(imports ? [importName] : []), `${sources.emit(transformed, filename, "generated-function")}\nreturn anonymous;`,
     ]);
     if (typeof evaluator !== "function") throw new TypeError("Invalid generated function evaluator");
     const result: unknown = Reflect.apply(evaluator, undefined, imports ? [generatedImport] : []);

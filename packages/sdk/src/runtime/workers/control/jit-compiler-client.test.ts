@@ -274,6 +274,26 @@ describe("JIT compiler protocol", () => {
       ready: null,
       warmEntries: true,
     })).toEqual({ version: JIT_COMPILER_PROTOCOL_VERSION, type: "attach", ready: null, warmEntries: true });
+    expect(decodeJitCompilerRequest({
+      version: JIT_COMPILER_PROTOCOL_VERSION,
+      type: "attach",
+      ready: null,
+      warmEntries: true,
+      codeCache: { engineReleaseId: "rel-1", jitApiVersion: 165, cpuKey: "userspace-x86_64" },
+    })).toEqual({
+      version: JIT_COMPILER_PROTOCOL_VERSION,
+      type: "attach",
+      ready: null,
+      warmEntries: true,
+      codeCache: { engineReleaseId: "rel-1", jitApiVersion: 165, cpuKey: "userspace-x86_64" },
+    });
+    expect(() => decodeJitCompilerRequest({
+      version: JIT_COMPILER_PROTOCOL_VERSION,
+      type: "attach",
+      ready: null,
+      warmEntries: true,
+      codeCache: { engineReleaseId: "bad/slash", jitApiVersion: 165, cpuKey: "x86" },
+    })).toThrow("JIT compiler code cache scope identifier is invalid");
     expect(() => decodeJitCompilerRequest({
       version: JIT_COMPILER_PROTOCOL_VERSION,
       type: "attach",

@@ -297,7 +297,9 @@ export function createStripTypeScriptTypes(ports: TypeScriptPorts = {}): (code: 
         jsc: { parser: { syntax: "typescript", decorators: true }, target: "esnext", transform: { verbatimModuleSyntax: true, useDefineForClassFields: true }, preserveAllComments: true },
       });
     } catch (error) {
-      const message = (error instanceof Error ? error.message : String(error)).split("\n").map(line => line.trim()).find(line => line.startsWith("x "))?.slice(2);
+      const raw = error instanceof Error ? error.message : String(error);
+      const miette = raw.split("\n").map(line => line.trim()).find(line => line.startsWith("x "))?.slice(2);
+      const message = miette ?? (error instanceof SyntaxError && raw !== "" ? raw : undefined);
       throw syntaxError("ERR_INVALID_TYPESCRIPT_SYNTAX", message ?? "Invalid TypeScript syntax");
     }
   }

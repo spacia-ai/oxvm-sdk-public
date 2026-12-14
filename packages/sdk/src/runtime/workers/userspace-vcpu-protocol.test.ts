@@ -3,7 +3,9 @@ import { resolveUserspaceCpus } from "./userspace-settings.js";
 import {
   USERSPACE_VCPU_PROTOCOL_VERSION,
   decodeUserspaceVcpuAttach,
+  decodeUserspaceVcpuCommand,
   decodeUserspaceVcpuEvent,
+  wasmModuleContentKey,
 } from "./userspace-vcpu-protocol.js";
 
 describe("Userspace ADR 0032 vCPU worker protocol & CPU sizing", () => {
@@ -18,10 +20,16 @@ describe("Userspace ADR 0032 vCPU worker protocol & CPU sizing", () => {
     );
   });
 
-  it("decodes valid vCPU attach and event messages and rejects malformed inputs", () => {
-    const module = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));
+  it("decodes valid vCPU attach, shared-module commands, and events while rejecting malformed inputs", () => {
+    const wasmBytes = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]);
+    const module = new WebAssembly.Module(wasmBytes);
     const memory = new WebAssembly.Memory({ initial: 1, maximum: 2, shared: true });
     const wake = new Int32Array(new SharedArrayBuffer(4));
+    const moduleEpoch = new Int32Array(new SharedArrayBuffer(4));
+
+    const key = wasmModuleContentKey(wasmBytes);
+    expect(key).toBe(wasmModuleContentKey(new Uint8Array(wasmBytes)));
+    expect(key).not.toBe(wasmModuleContentKey(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 1])));
 
     const attach = {
       version: USERSPACE_VCPU_PROTOCOL_VERSION,
@@ -33,9 +41,29 @@ describe("Userspace ADR 0032 vCPU worker protocol & CPU sizing", () => {
       target: "android-arm64",
       jitTier: "tier2",
       wake,
+      moduleEpoch,
     };
     expect(decodeUserspaceVcpuAttach(attach)).toEqual(attach);
+    expect(decodeUserspaceVcpuCommand(attach)).toEqual(attach);
 
+    expect(decodeUserspaceVcpuCommand({
+      version: USERSPACE_VCPU_PROTOCOL_VERSION,
+      type: "shared-module",
+      key,
+      module,
+    })).toEqual({
+      version: USERSPACE_VCPU_PROTOCOL_VERSION,
+      type: "shared-module",
+      key,
+      module,
+    });
+
+    expect(() => decodeUserspaceVcpuAttach({ ...attach, version: 1 })).toThrow(
+      expect.objectContaining({ code: "PROTOCOL_ERROR" }),
+    );
+    expect(() => decodeUserspaceVcpuAttach({ ...attach, moduleEpoch: new Int32Array(1) })).toThrow(
+      expect.objectContaining({ code: "PROTOCOL_ERROR" }),
+    );
     expect(() => decodeUserspaceVcpuAttach({ ...attach, vcpu: 0 })).toThrow(
       expect.objectContaining({ code: "PROTOCOL_ERROR" }),
     );
@@ -64,6 +92,28 @@ describe("Userspace ADR 0032 vCPU worker protocol & CPU sizing", () => {
       type: "wake",
       vcpu: 3,
     })).toEqual({ version: USERSPACE_VCPU_PROTOCOL_VERSION, type: "wake", vcpu: 3 });
+
+    expect(decodeUserspaceVcpuEvent({
+      version: USERSPACE_VCPU_PROTOCOL_VERSION,
+      type: "shared-module",
+      vcpu: 1,
+      key,
+      module,
+    })).toEqual({
+      version: USERSPACE_VCPU_PROTOCOL_VERSION,
+      type: "shared-module",
+      vcpu: 1,
+      key,
+      module,
+    });
+
+    expect(() => decodeUserspaceVcpuEvent({
+      version: USERSPACE_VCPU_PROTOCOL_VERSION,
+      type: "shared-module",
+      vcpu: 1,
+      key: "",
+      module,
+    })).toThrow(expect.objectContaining({ code: "PROTOCOL_ERROR" }));
 
     expect(decodeUserspaceVcpuEvent({
       version: USERSPACE_VCPU_PROTOCOL_VERSION,

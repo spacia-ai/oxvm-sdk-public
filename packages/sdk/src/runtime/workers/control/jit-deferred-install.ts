@@ -4,6 +4,7 @@ import type { SystemJitInstallMode } from "../../protocol/system-trace-backgroun
 import { assertStatus, callNumber, type Core } from "./core.js";
 import type { CompiledJitAction } from "./jit-blocks.js";
 import type { JitCompileResult, JitCompilerClient } from "./jit-compiler-client.js";
+import type { SharedCompiledModuleCache } from "../userspace-vcpu-protocol.js";
 import { jitLinkSignature, linkJitModules, MAX_LINKED_BYTES } from "./jit-link.js";
 import { recordCompileLatency } from "./telemetry.js";
 import {
@@ -134,6 +135,11 @@ export class JitDeferredInstall {
     if (mode === "immediate" && this.#hasModules()) this.#abandonAll = true;
     this.#mode = mode;
     this.#recordedFor = undefined;
+  }
+
+  /** Attaches or detaches a cross-vCPU shared compiled-module cache on the underlying compiler client. */
+  setSharedModules(cache: SharedCompiledModuleCache | undefined): void {
+    this.#compiler?.setSharedModules(cache);
   }
 
   /** Writes the install mode into `loaded`'s profile the first time `loaded` runs with it. */

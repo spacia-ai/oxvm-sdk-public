@@ -1,5 +1,7 @@
+import { generateKeyPairSync, sign } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { CORE_API_VERSION, JIT_API_VERSION, JIT_CONTEXT_VERSION } from "./core-abi.js";
+import { USERSPACE_API_VERSION } from "./userspace-abi.js";
 
 import {
   canonicalAotCatalogBytes,
@@ -143,5 +145,47 @@ describe("AOT catalog", () => {
       },
       new URL("https://profiles.example/aot/catalog.json"),
     )).toThrow(/bytes/u);
+  });
+
+  it("decodes and verifies schemaVersion 3 Userspace AOT catalogs and rejects cross-mode mismatches", async () => {
+    const keys = generateKeyPairSync("ed25519");
+    const base = catalog();
+    const rawUserspace = {
+      ...base,
+      schemaVersion: 3,
+      runtime: "userspace",
+      compatibility: {
+        ...base.compatibility,
+        coreApi: CORE_API_VERSION,
+        jitApi: JIT_API_VERSION,
+        jitContext: JIT_CONTEXT_VERSION,
+        capabilityRevision: 1,
+        userspaceApi: USERSPACE_API_VERSION,
+        flatWindowMode: true,
+        smpCoherent: false,
+        sharedMemory: true,
+      },
+    };
+    const decoded = decodeAotCatalog(rawUserspace, new URL("https://profiles.example/aot/catalog.json"));
+    expect(decoded.schemaVersion).toBe(3);
+    expect(decoded.runtime).toBe("userspace");
+    if (decoded.schemaVersion !== 3) throw new Error("expected schema 3");
+    expect(decoded.compatibility.sharedMemory).toBe(true);
+    const signature = sign(null, canonicalAotCatalogBytes(decoded), keys.privateKey).toString("base64url");
+    const signed = decodeAotCatalog(
+      { ...rawUserspace, signing: { ...rawUserspace.signing, signature } },
+      new URL("https://profiles.example/aot/catalog.json"),
+    );
+    const jwk = keys.publicKey.export({ format: "jwk" });
+    const publicKey = Uint8Array.from(Buffer.from(jwk.x ?? "", "base64url"));
+    await expect(verifyAotCatalog(signed, { keyId: signed.signing.keyId, publicKey })).resolves.toBeUndefined();
+    expect(() => decodeAotCatalog(
+      { ...rawUserspace, runtime: "system" },
+      new URL("https://profiles.example/aot/catalog.json"),
+    )).toThrow(/runtime/u);
+    expect(() => decodeAotCatalog(
+      { ...rawUserspace, compatibility: { ...rawUserspace.compatibility, userspaceApi: USERSPACE_API_VERSION - 1 } },
+      new URL("https://profiles.example/aot/catalog.json"),
+    )).toThrow(/Userspace API/u);
   });
 });

@@ -1,0 +1,38 @@
+[package]
+name = "oxvm-js-lowerer"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+rustc-hash = "2"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+swc_atoms = "=10.0.0"
+swc_common = { version = "=26.0.0", features = ["sourcemap"] }
+swc_ecma_ast = "=29.0.2"
+swc_ecma_codegen = "=32.0.3"
+swc_ecma_parser = { version = "=46.0.0", features = ["typescript"] }
+swc_ecma_transformer = "=22.0.0"
+swc_ecma_transforms_base = { version = "=50.0.0", features = ["inline-helpers"] }
+swc_ecma_transforms_typescript = "=56.0.0"
+swc_ecma_utils = "=35.0.3"
+swc_ecma_visit = "=29.0.0"
+swc_sourcemap = "=10.0.2"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = "0.4"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(getrandom_backend, values("custom"))'] }

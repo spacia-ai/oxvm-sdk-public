@@ -15,10 +15,16 @@ import {
   type JitCompilerResponse,
   decodeJitCompilerRequest,
 } from "./control/jit-compiler-protocol.js";
+import {
+  WASM_CODE_CACHE_MIN_DYNAMIC_BYTES,
+  WasmCodeCache,
+} from "./control/wasm-code-cache.js";
+import { wasmModuleContentKey } from "./userspace-vcpu-protocol.js";
 
 let ready: AttentionCounter | null = null;
 let warmEntries = false;
 let scratch: WebAssembly.ModuleImports | undefined;
+let codeCache: WasmCodeCache | undefined;
 
 self.addEventListener("message", (event: MessageEvent<unknown>) => {
   let request: JitCompilerRequest;
@@ -31,6 +37,13 @@ self.addEventListener("message", (event: MessageEvent<unknown>) => {
   if (request.type === "attach") {
     ready = request.ready;
     warmEntries = request.warmEntries;
+    codeCache = request.codeCache === undefined || request.codeCache === null
+      ? undefined
+      : new WasmCodeCache({ scope: request.codeCache });
+    return;
+  }
+  if (codeCache !== undefined && request.bytes.byteLength >= WASM_CODE_CACHE_MIN_DYNAMIC_BYTES) {
+    void compileCached(request, codeCache);
     return;
   }
   try {
@@ -39,6 +52,37 @@ self.addEventListener("message", (event: MessageEvent<unknown>) => {
     fail(error);
   }
 });
+
+async function compileCached(
+  request: Extract<JitCompilerRequest, { readonly type: "compile" }>,
+  cache: WasmCodeCache,
+): Promise<void> {
+  const started = performance.now();
+  let response: JitCompilerResponse;
+  try {
+    const key = wasmModuleContentKey(request.bytes);
+    const result = await cache.compileBytesOrLoad(key, request.bytes);
+    if (warmEntries) warmModuleEntries(result.module);
+    response = {
+      version: JIT_COMPILER_PROTOCOL_VERSION,
+      type: "compiled",
+      id: request.id,
+      epoch: request.epoch,
+      module: result.module,
+      compileMilliseconds: performance.now() - started,
+    };
+  } catch (error) {
+    response = {
+      version: JIT_COMPILER_PROTOCOL_VERSION,
+      type: "failed",
+      id: request.id,
+      epoch: request.epoch,
+      errorName: error instanceof Error ? error.name.slice(0, 64) : "non-Error",
+      reason: error instanceof Error ? error.message : "non-Error JIT compiler failure",
+    };
+  }
+  postCounted(ready, () => { self.postMessage(response); });
+}
 
 function fail(error: unknown): void {
   self.postMessage({

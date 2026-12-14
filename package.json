@@ -1,6 +1,6 @@
 {
   "name": "oxvm-sdk-workspace",
-  "version": "0.0.46",
+  "version": "0.0.47",
   "private": true,
   "type": "module",
   "license": "Apache-2.0",

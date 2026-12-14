@@ -1,6 +1,12 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { UserspaceVcpuPool } from "./userspace-vcpu-pool.js";
-import { USERSPACE_VCPU_PROTOCOL_VERSION, decodeUserspaceVcpuAttach } from "./userspace-vcpu-protocol.js";
+import {
+  USERSPACE_VCPU_PROTOCOL_VERSION,
+  decodeUserspaceVcpuAttach,
+  decodeUserspaceVcpuCommand,
+  wasmModuleContentKey,
+} from "./userspace-vcpu-protocol.js";
+import { JitCompilerClient } from "./control/jit-compiler-client.js";
 
 class FakeWorker {
   readonly listeners = new Map<string, Set<EventListener>>();
@@ -89,5 +95,86 @@ describe("UserspaceVcpuPool drain lifecycle", () => {
     expect(onFatal).not.toHaveBeenCalled();
     expect(created.every(worker => worker.terminated)).toBe(true);
     expect(pool.workerCount).toBe(0);
+  });
+
+  it("broadcasts compiled WebAssembly.Module objects across vCPUs, bumps moduleEpoch, and skips duplicate compiles in JitCompilerClient", () => {
+    const created: FakeWorker[] = [];
+    vi.stubGlobal("crossOriginIsolated", true);
+    vi.stubGlobal("Worker", class MockWorker extends FakeWorker {
+      constructor() {
+        super();
+        created.push(this);
+      }
+    });
+
+    const pool = new UserspaceVcpuPool({
+      module: new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0])),
+      memory: new WebAssembly.Memory({ initial: 1, maximum: 2, shared: true }),
+      source: "/oxidevm_userspace_shared.wasm",
+      cpus: 3,
+      target: "x86_64",
+      jitTier: "tier2",
+      onWake: vi.fn(),
+      onFatal: vi.fn(),
+    });
+    const attach1 = decodeUserspaceVcpuAttach(created[0]?.messages[0]);
+    const attach2 = decodeUserspaceVcpuAttach(created[1]?.messages[0]);
+    expect(attach1.moduleEpoch).toBe(attach2.moduleEpoch);
+    expect(Atomics.load(attach1.moduleEpoch, 0)).toBe(0);
+
+    const bytesA = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]);
+    const compiledA = new WebAssembly.Module(bytesA);
+    pool.broadcastModule(bytesA, compiledA);
+    expect(Atomics.load(attach1.moduleEpoch, 0)).toBe(1);
+    expect(pool.lookupModule(bytesA)).toBe(compiledA);
+    expect(created[0]?.messages).toHaveLength(2);
+    expect(created[1]?.messages).toHaveLength(2);
+    expect(decodeUserspaceVcpuCommand(created[0]?.messages[1])).toEqual({
+      version: USERSPACE_VCPU_PROTOCOL_VERSION,
+      type: "shared-module",
+      key: wasmModuleContentKey(bytesA),
+      module: compiledA,
+    });
+
+    // Duplicate broadcast is a no-op (no duplicate postMessage or epoch bump).
+    pool.broadcastModule(bytesA, compiledA);
+    expect(Atomics.load(attach1.moduleEpoch, 0)).toBe(1);
+    expect(created[0]?.messages).toHaveLength(2);
+
+    // Module compiled on vCPU 1 forwards only to vCPU 2 and is cached for vCPU 0.
+    const bytesB = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 0, 4, 116, 101, 115, 116]);
+    const compiledB = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));
+    const keyB = wasmModuleContentKey(bytesB);
+    created[0]?.emitMessage({
+      version: USERSPACE_VCPU_PROTOCOL_VERSION,
+      type: "shared-module",
+      vcpu: 1,
+      key: keyB,
+      module: compiledB,
+    });
+    expect(Atomics.load(attach1.moduleEpoch, 0)).toBe(2);
+    expect(created[0]?.messages).toHaveLength(2);
+    expect(created[1]?.messages).toHaveLength(3);
+    expect(pool.lookupKey(keyB)).toBe(compiledB);
+
+    // JitCompilerClient resolves cached bytes with zero worker compiles.
+    const transportCreates = vi.fn();
+    const client = new JitCompilerClient({
+      createTransport: () => {
+        transportCreates();
+        throw new Error("should not spawn transport on shared module hit");
+      },
+      now: () => 0,
+      timer: { arm: () => undefined, cancel: () => undefined },
+      sharedCounter: () => null,
+      sharedModules: pool,
+    });
+    const compileId = client.submit(bytesA.slice());
+    expect(transportCreates).not.toHaveBeenCalled();
+    expect(client.take()).toEqual([
+      { kind: "compiled", id: compileId, module: compiledA, compileMilliseconds: 0 },
+    ]);
+
+    pool.dispose();
   });
 });

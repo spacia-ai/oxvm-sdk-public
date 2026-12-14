@@ -75,7 +75,7 @@ import { createProcessKill, deliverProcessSignal, installProcessIpc, installSign
 import { createForkedChildren } from "./node-fork.ts";
 import { deliverProcessException } from "./node-exceptions.js";
 import { createIpcChannel } from "./node-ipc.ts";
-import type { ModuleDependencyIdentity, ModulePathInfo } from "./module-files.js";
+import type { ModuleCandidatesPort, ModuleDependencyIdentity, ModulePathInfo } from "./module-files.js";
 import type { AssistanceCompiler } from "./compiler.js";
 import type { ProcessRuntimeIO } from "./process-io.js";
 import { createAsyncContext } from "./async-context.js";
@@ -142,6 +142,7 @@ export interface ProcessRuntime {
   readonly nodeCa?: NodeCaEvidence;
   readonly umask?: (mask?: unknown) => number;
   readonly modulePathInfo?: (path: string) => ModulePathInfo;
+  readonly moduleCandidates?: ModuleCandidatesPort;
   /** The Linux ports `node:wasi` runs on. Without them the built-in is not provided. */
   readonly wasiHost?: WasiHost;
   /** Filesystem statistics from Linux, for `fs.statfs`. */
@@ -181,6 +182,8 @@ export interface ProcessRuntime {
   readonly exactPromiseQueries?: boolean;
   readonly workerThreads?: WorkerThreadFactory;
   readonly tty?: Readonly<Record<string, unknown>>;
+  /** Optional hook to notify ProcessScheduler when a real external MessagePort reply macrotask starts (SL-13). */
+  readonly onReplyTurn?: (hook: () => void) => void;
 }
 
 /** The shared Node runtime uses Linux services supplied by its admitted process owner. */
@@ -196,7 +199,8 @@ export async function runLocalProcess(start: LocalProcessStart, io: ProcessRunti
   if ((start.env["EXPERIMENTAL_DEBUG_MEMORY_USAGE"] ?? "") !== "") unavailableNodeApi("Next memory debugging");
   const context = createAsyncContext();
   const scheduler = new ProcessScheduler(context, error => io.fail(error), () => input.hasReferences || timers.hasReferences || io.hasPending || children.hasPending || forked.hasPending || ipcReferenced() || (threads?.hasPending ?? false) || stdout.writableLength !== 0 || stderr.writableLength !== 0);
-  io.setCallbackScheduler(callback => scheduler.enqueue(callback));
+  runtime.onReplyTurn?.(() => { scheduler.markExternalTurn(); });
+  io.setCallbackScheduler(callback => scheduler.dispatchIO(callback));
   const restore: (() => void)[] = [];
   const directory = createProcessDirectory(operation => io.callSync(operation), start.cwd, runtime.metadata.isMainThread ?? true);
   const dependencyWrites = keepingDependencyWrites();
@@ -205,7 +209,7 @@ export async function runLocalProcess(start: LocalProcessStart, io: ProcessRunti
   const files = createSyncFiles(dependencyWrites.sync(operation => io.callSync(operation)), directory.cwd, io.openModes, inspectArgument, compoundFiles);
   const asynchronous = createAsyncFiles(dependencyWrites.asynchronous(operation => io.call(operation)), directory.cwd, context, () => io.retain(), callback => scheduler.enqueue(callback), { ...(io.openModes === undefined ? {} : { openModes: io.openModes }), inspect: inspectArgument, ...(compoundFiles === undefined ? {} : { compound: compoundFiles }) });
   const addons = runtime.loadNative === undefined ? undefined : refusingAddonLoader(runtime.loadNative);
-  const admitted = refusingModules(createGuestModules(files, start.dependencies, addons === undefined ? undefined : (...input) => addons.load(...input), runtime.modulePathInfo, executionOptions.conditions, runtime.metadata, executionOptions.stripTypes)), modules = admitted.modules;
+  const admitted = refusingModules(createGuestModules(files, start.dependencies, addons === undefined ? undefined : (...input) => addons.load(...input), runtime.modulePathInfo, executionOptions.conditions, runtime.metadata, executionOptions.stripTypes, runtime.moduleCandidates)), modules = admitted.modules;
   const input = createInputStream(context);
   io.setInput(bytes => input.receive(bytes).catch((error: unknown) => { io.applicationException(error); }));
   const children = createNativeChildren(io, context, start.env, scheduler);
@@ -499,7 +503,7 @@ export async function runLocalProcess(start: LocalProcessStart, io: ProcessRunti
       // Loaded on first use: the module changes how every emitter is created and how uncaught errors are routed.
       domain: lazy(() => deferNodeDomain({ events: events.module, createHook: (callbacks: unknown) => asyncHooks.createHook(callbacks), process, install: (reset: () => void) => { restore.push(reset); } })),
       ...(dgramSockets === undefined ? {} : { dgram: lazy(() => createNodeDgram({
-        sockets: dgramSockets, retain: () => io.retain(), dispatch: callback => { scheduler.enqueue(callback); }, nextTick: callback => { scheduler.nextTick(callback); },
+        sockets: dgramSockets, retain: () => io.retain(), dispatch: callback => { scheduler.dispatchIO(callback); }, nextTick: callback => { scheduler.nextTick(callback); },
         lookup: getDns().lookup, warn: (message, type, code) => { process.emitWarning(message, type, code); },
       })) }),
       "util/types": eager(runtime.exactPromiseQueries === true ? exactPromiseUtilTypes : nodeUtilTypes),

@@ -808,17 +808,18 @@ it("forwards OXCS signal notices and accepts signaled exits for proxy native lau
     notices.push(signalNotice(2, 0b01));
     driver.reconcile();
     await vi.waitFor(() => expect(syncReceived).toEqual([
+      { version: JS_PROCESS_PROTOCOL_VERSION, type: "attention", active: false },
       { version: JS_PROCESS_PROTOCOL_VERSION, type: "signal-notice", signal: 2, interrupt: false, code: 0, sender: 2, uid: 1000, value: 0n },
     ]));
     // Sync reply and signal-fenced / EINTR async reply both travel FIFO on syncPort, while normal async replies go directly on servicePort.
     native.completions.push(completion(1, 0, Uint8Array.of(7)));
     service.postMessage({ version: JS_PROCESS_PROTOCOL_VERSION, type: "request", sequence: 1, sync: true, operation: 79, payload: new Uint8Array() });
-    await vi.waitFor(() => expect(syncReceived).toHaveLength(2));
-    expect(syncReceived[1]).toEqual({ version: JS_PROCESS_PROTOCOL_VERSION, type: "reply", sequence: 1, errno: 0, value: 1n, payload: Uint8Array.of(7) });
+    await vi.waitFor(() => expect(syncReceived).toHaveLength(3));
+    expect(syncReceived[2]).toEqual({ version: JS_PROCESS_PROTOCOL_VERSION, type: "reply", sequence: 1, errno: 0, value: 1n, payload: Uint8Array.of(7) });
     native.completions.push(completion(2, 4));
     service.postMessage({ version: JS_PROCESS_PROTOCOL_VERSION, type: "request", sequence: 2, sync: false, operation: 0, payload: new Writer().u64(0).u64(4).finish() });
-    await vi.waitFor(() => expect(syncReceived).toHaveLength(3));
-    expect(syncReceived[2]).toEqual({ version: JS_PROCESS_PROTOCOL_VERSION, type: "relayed-reply", sequence: 2, errno: 4, value: 0n, payload: new Uint8Array() });
+    await vi.waitFor(() => expect(syncReceived).toHaveLength(4));
+    expect(syncReceived[3]).toEqual({ version: JS_PROCESS_PROTOCOL_VERSION, type: "relayed-reply", sequence: 2, errno: 4, value: 0n, payload: new Uint8Array() });
     native.completions.push(completion(3, 0, Uint8Array.of(9)));
     service.postMessage({ version: JS_PROCESS_PROTOCOL_VERSION, type: "request", sequence: 3, sync: false, operation: 79, payload: new Uint8Array() });
     await vi.waitFor(() => expect(serviceReceived).toEqual([
@@ -872,13 +873,79 @@ it("delivers inline submit completions for compound ops without extra command/ne
   port.onmessage = event => { replies.push(event.data); };
   port.start();
   try {
-    for (const [index, op] of ([65560, 65561, 65562, 65563] as const).entries()) {
+    for (const [index, op] of ([65560, 65561, 65562, 65563, 65564] as const).entries()) {
       port.postMessage({ version: JS_PROCESS_PROTOCOL_VERSION, type: "request", sequence: index + 1, sync: false, operation: op, payload: new Uint8Array([1]) });
     }
-    await vi.waitFor(() => expect(replies).toHaveLength(4));
-    expect(native.submitted).toEqual([65560, 65561, 65562, 65563]);
+    await vi.waitFor(() => expect(replies).toHaveLength(5));
+    expect(native.submitted).toEqual([65560, 65561, 65562, 65563, 65564]);
     expect(native.commandCalls()).toBe(0);
     expect(native.nextCalls()).toBe(0);
     expect(wakes).toBe(0);
   } finally { native.retire(); driver.reconcile(); await running; }
+});
+
+it.each(["sequence", "generation", "incarnation", "pid", "replay"] as const)(
+  "rejects a wrong inline %s before it consumes a different pending request", async fault => {
+    vi.stubGlobal("Worker", TestWorker);
+    const native = runtime({ inlineReply: (_operation, sequence) => {
+      if (sequence === 1 && fault !== "replay") return undefined;
+      const bytes = completion(fault === "sequence" || fault === "replay" ? 1 : 2, 0, Uint8Array.of(0));
+      const view = new DataView(bytes.buffer, bytes.byteOffset);
+      if (fault === "generation") view.setBigUint64(8, 2n, true);
+      if (fault === "incarnation") view.setBigUint64(16, 2n, true);
+      if (fault === "pid") view.setUint32(32, 4, true);
+      return bytes;
+    } });
+    const driver = new JsProcessWorkers({ runtime: native, interceptor: "https://example.test/tsc.js",
+      active: () => true, wake: () => {} });
+    const running = driver.run(request, new AbortController().signal);
+    const port = TestWorker.latest?.port;
+    if (port === undefined) throw new Error("Missing worker service port");
+    const received: unknown[] = [];
+    port.onmessage = ({ data }: MessageEvent<unknown>) => { received.push(data); };
+    try {
+      for (const sequence of [1, 2]) {
+        port.postMessage({ version: JS_PROCESS_PROTOCOL_VERSION, type: "request",
+          sequence, sync: false, operation: 65560, payload: new Uint8Array([1]) });
+        if (sequence === 1 && fault === "replay") await vi.waitFor(() => expect(received).toHaveLength(1));
+      }
+      await vi.waitFor(() => expect(native.submitted.length).toBeGreaterThanOrEqual(2));
+      await vi.waitFor(() => expect(native.exits()).toBe(1));
+      expect(received).toEqual(fault === "replay" ? [expect.objectContaining({ type: "reply", sequence: 1 })] : []);
+    } finally { native.retire(); driver.reconcile(); await running; driver.dispose(); }
+  });
+
+it.each([true, false])("delivers one ready request with sync=%s and no wake, poll or duplicate", async sync => {
+  vi.stubGlobal("Worker", TestWorker);
+  const bytes = Uint8Array.of(0, 7, 9);
+  const native = runtime({ inlineReply: (_operation, sequence) => completion(sequence, 0, bytes) });
+  let wakes = 0;
+  const driver = new JsProcessWorkers({ runtime: native, interceptor: "https://example.test/tsc.js",
+    active: () => true, wake: () => { wakes++; } });
+  const running = driver.run(request, new AbortController().signal);
+  const port = TestWorker.latest?.port, buffer = TestWorker.latest?.mailbox;
+  if (port === undefined || buffer === undefined) throw new Error("Missing process channel");
+  const header = new Int32Array(buffer, 0, 4);
+  const replies: unknown[] = [];
+  port.onmessage = ({ data }: MessageEvent<unknown>) => { replies.push(data); };
+  try {
+    port.postMessage({ version: JS_PROCESS_PROTOCOL_VERSION, type: "request",
+      sequence: 1, sync, operation: 65560, payload: new Uint8Array([1]) });
+    if (sync) {
+      await vi.waitFor(() => expect(Atomics.load(header, 0)).toBe(1));
+      expect(Atomics.load(header, 1)).toBe(15);
+      expect(Atomics.load(header, 2)).toBe(1);
+      expect(new DataView(buffer).getUint32(16, true)).toBe(0);
+      expect(new DataView(buffer).getBigUint64(20, true)).toBe(3n);
+      expect(new Uint8Array(buffer, 28, 3)).toEqual(bytes);
+      expect(replies).toEqual([]);
+    } else {
+      await vi.waitFor(() => expect(replies).toEqual([{
+        version: JS_PROCESS_PROTOCOL_VERSION, type: "reply", sequence: 1, errno: 0, value: 3n, payload: bytes,
+      }]));
+      expect(Atomics.load(header, 0)).toBe(0);
+    }
+    expect(native.submitted).toEqual([65560]);
+    expect([native.commandCalls(), native.nextCalls(), wakes]).toEqual([0, 0, 0]);
+  } finally { native.retire(); driver.reconcile(); await running; driver.dispose(); }
 });

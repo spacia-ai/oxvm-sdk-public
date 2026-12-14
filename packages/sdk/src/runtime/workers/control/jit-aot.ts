@@ -5,7 +5,7 @@ import { callNumber } from "./core.js";
 import { synchronizeJitDispatchGeneration } from "./jit-runtime-helpers.js";
 import { releaseJitCodeMember } from "./jit-code-budget.js";
 import { clearDormantJitBlocks } from "./jit-dormant.js";
-import type { PreparedAotMember, SystemAotRuntime } from "./aot-runtime.js";
+import type { AotRuntime, PreparedAotMember } from "./aot-runtime.js";
 
 type InstallAction = Extract<CoreJitAction, { readonly kind: "install" }>;
 type InstallEntry = Pick<
@@ -16,7 +16,7 @@ type InstallEntry = Pick<
 
 interface AotInstallPorts {
   readonly loaded: Core;
-  readonly runtime: SystemAotRuntime;
+  readonly runtime: AotRuntime;
   readonly action: InstallAction;
   readonly install: (
     prepared: PreparedAotMember,
@@ -24,6 +24,7 @@ interface AotInstallPorts {
   ) => JitBlock;
   readonly rollback: (block: JitBlock) => void;
   readonly imports: WebAssembly.Imports;
+  readonly includeInstructions?: boolean;
 }
 
 export function attemptAotInstall(ports: AotInstallPorts): boolean {
@@ -36,7 +37,7 @@ export function attemptAotInstall(ports: AotInstallPorts): boolean {
   ) throw new VMError("VM_FAULT", "AOT pending identity does not match its install action");
   let installed: JitBlock | undefined;
   try {
-    const prepared = ports.runtime.resolve(pending, ports.imports);
+    const prepared = ports.runtime.resolve(pending, ports.imports, ports.includeInstructions);
     if (prepared === undefined) {
       ports.runtime.decline(ports.loaded, pending);
       return true;

@@ -31,6 +31,8 @@ export class ProcessScheduler {
   #posted = false;
   #disposed = false;
   #depth = 0;
+  #turnToken = 0;
+  #lastDirectTurn = 0;
   #waiting: PromiseWithResolvers<undefined> | undefined;
 
   constructor(context: AsyncContext, failed: (error: unknown) => void, externalWork: () => boolean = () => false) {
@@ -142,6 +144,75 @@ export class ProcessScheduler {
     this.#admit();
     this.#callbacks.push(this.#callback("OxideVMCallback", callback));
     this.#wake();
+  }
+
+  /** Marks the start of a fresh external browser macrotask (e.g. a MessagePort reply) so one
+   * idle I/O completion can execute directly without bouncing through a second MessageChannel hop. */
+  markExternalTurn(): void {
+    this.#turnToken = (this.#turnToken + 1) & 0x7fff_ffff;
+    if (this.#turnToken === 0) this.#turnToken = 1;
+  }
+
+  #canDispatchDirectly(): boolean {
+    return !this.#disposed
+      && !this.#posted
+      && this.#depth === 0
+      && this.#ticks.length === 0
+      && this.#callbacks.length === 0
+      && this.#checkBatch.length === 0
+      && this.#native.length === 0
+      && !this.#immediates.some(entry => entry.referenced)
+      && this.#turnToken !== 0
+      && this.#lastDirectTurn !== this.#turnToken;
+  }
+
+  /** Runs an I/O completion immediately when the scheduler is idle on a fresh external macrotask,
+   * otherwise queues it normally to preserve exact nextTick/Promise/setImmediate checkpoints. */
+  dispatchIO(callback: () => void): void {
+    if (!this.#canDispatchDirectly()) {
+      this.enqueue(callback);
+      return;
+    }
+    this.#lastDirectTurn = this.#turnToken;
+    const entry = this.#callback("OxideVMCallback", callback);
+    try {
+      this.run(entry.run);
+    } catch (error) {
+      let failure = error;
+      try { if (this.handleException(error)) return; } catch (caught) { failure = caught; }
+      this.dispose();
+      this.#failed(failure);
+    } finally {
+      this.#changed();
+      this.#wake();
+    }
+  }
+
+  executeIO<Result>(callback: () => Result): Promise<Result> {
+    if (!this.#canDispatchDirectly()) {
+      return this.execute(callback);
+    }
+    this.#lastDirectTurn = this.#turnToken;
+    let outcome: { readonly ok: true; readonly value: Result } | { readonly ok: false; readonly error: Error } | undefined;
+    const entry = this.#callback("OxideVMCallback", () => {
+      try { outcome = { ok: true, value: callback() }; }
+      catch (error) {
+        outcome = {
+          ok: false,
+          error: error instanceof Error ? error : deserializeError(serializeUnknownError(error)),
+        };
+      }
+    });
+    try {
+      this.run(entry.run);
+    } finally {
+      this.#changed();
+      this.#wake();
+    }
+    if (outcome === undefined) {
+      return Promise.reject(new VMError("ABORTED", "Process scheduler I/O callback did not settle"));
+    }
+    return outcome.ok ? Promise.resolve(outcome.value) : Promise.reject(outcome.error);
   }
 
   execute<Result>(callback: () => Result): Promise<Result> {

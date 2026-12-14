@@ -9,28 +9,40 @@ import {
 const digest = "ab".repeat(32);
 
 describe("AOT compiler protocol", () => {
-  it("strictly decodes a bounded compile request", () => {
+  it("strictly decodes a bounded compile request with executionMode, sharedMemory, and cacheScope", () => {
     expect(decodeAotCompilerRequest({
       version: AOT_COMPILER_PROTOCOL_VERSION,
       type: "compile",
       id: 1,
       runtimeEpoch: 2,
       catalogGeneration: 3n,
+      executionMode: "userspace",
+      sharedMemory: true,
+      cacheScope: { engineReleaseId: "rel-1", jitApiVersion: 165, cpuKey: "userspace-x86-64-v3" },
       url: "https://example.test/aot/pack.wasm",
       byteLength: 1024,
       sha256: digest,
       sourceSha256: digest,
       memberCount: 4,
-    })).toMatchObject({ id: 1, runtimeEpoch: 2, catalogGeneration: 3n });
+    })).toMatchObject({
+      id: 1,
+      runtimeEpoch: 2,
+      catalogGeneration: 3n,
+      executionMode: "userspace",
+      sharedMemory: true,
+    });
   });
 
-  it("rejects untrusted URLs and extra request fields", () => {
+  it("rejects untrusted URLs, invalid execution modes, non-boolean sharedMemory, and extra request fields", () => {
     const request = {
       version: AOT_COMPILER_PROTOCOL_VERSION,
       type: "compile",
       id: 1,
       runtimeEpoch: 1,
       catalogGeneration: 1n,
+      executionMode: "system",
+      sharedMemory: false,
+      cacheScope: null,
       url: "file:///tmp/pack.wasm",
       byteLength: 1,
       sha256: digest,
@@ -38,6 +50,16 @@ describe("AOT compiler protocol", () => {
       memberCount: 1,
     };
     expect(() => decodeAotCompilerRequest(request)).toThrow(/HTTP/u);
+    expect(() => decodeAotCompilerRequest({
+      ...request,
+      url: "https://example.test/pack.wasm",
+      executionMode: "kernel",
+    })).toThrow(/execution mode/u);
+    expect(() => decodeAotCompilerRequest({
+      ...request,
+      url: "https://example.test/pack.wasm",
+      sharedMemory: "yes",
+    })).toThrow(/shared memory/u);
     expect(() => decodeAotCompilerRequest({
       ...request,
       url: "https://example.test/pack.wasm",

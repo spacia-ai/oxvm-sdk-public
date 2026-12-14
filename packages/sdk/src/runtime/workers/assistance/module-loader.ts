@@ -3,10 +3,10 @@ import { FunctionSources } from "./function-sources.ts";
 import { record, string } from "../../decode.ts";
 import { VMError } from "../../errors.ts";
 import { type AssistanceCompiler, transformSource } from "./compiler.ts";
-import { lowerModuleBindings } from "./module-bindings.ts";
+import { lowerModuleBindings, type ModuleBindings } from "./module-bindings.ts";
 import { commonJSView, createModuleRecord, linkModuleGraph, type ModuleRecord } from "./module-records.ts";
 import { instantiateModule } from "./module-execution.ts";
-import { lowerScriptImports } from "./script-imports.ts";
+import { lowerScriptWithCompiler } from "./script-imports.ts";
 import { lowerEvaluatedSource } from "./evaluated-sources.ts";
 import type { ModuleTransforms } from "./transform-cache.ts";
 import { createCommonJSLoader, isNodeBuiltin } from "./commonjs.ts";
@@ -210,7 +210,7 @@ export function createLocalModuleLoader(
     if (parent?.endsWith("/__oxidevm_resolve__.cjs") === true) return resolve(request, parent);
     return hooks.resolve(request, parent, "require");
   }, admit, (sourceText, path, module, require) => {
-    let script = lowerScriptImports(sourceText, path, files, code => lowerEvaluatedSource(compiler, code, path));
+    let script = lowerScriptWithCompiler(compiler, sourceText, path, files, code => lowerEvaluatedSource(compiler, code, path));
     sources.registerApplication(path, sourceText);
     if (script.memoryException) onNextMemoryException?.(path);
     const compile = (body: string) => new Evaluator("exports", "require", "module", "__filename", "__dirname", script.importName, body);
@@ -222,7 +222,7 @@ export function createLocalModuleLoader(
         original = true;
       } catch (error) {
         if (prototypeOf(error) !== syntaxErrorPrototype) throw error;
-        if (script.bypassed) script = lowerScriptImports(sourceText, path, files, code => lowerEvaluatedSource(compiler, code, path), true);
+        if (script.bypassed) script = lowerScriptWithCompiler(compiler, sourceText, path, files, code => lowerEvaluatedSource(compiler, code, path), true);
       }
     }
     const body = original ? sources.emitScript(script.code, path, "commonjs")
@@ -295,6 +295,20 @@ export function createLocalModuleLoader(
     return meta;
   }
 
+  function analyzeModule(source: string, file: string, marker: string | undefined): ModuleBindings {
+    if (compiler.lowerModule !== undefined) {
+      const lowered = compiler.lowerModule(source, file, marker);
+      return {
+        ...lowered.shape,
+        code: "",
+        map: "",
+        implementation: { code: "", map: "" },
+        prelowered: { registration: lowered.registration, implementation: lowered.implementation },
+      };
+    }
+    return lowerModuleBindings(source, file, marker);
+  }
+
   /** Makes a module's record and those of its imports. Each question to the hooks is a step: `require` answers it
    * at once, and an `import` under `module.register()` hooks awaits it. */
   function* walk(path: string, attributes: Readonly<Record<string, string>>, scope: WalkScope): Walk<ModuleRecord> {
@@ -325,7 +339,7 @@ export function createLocalModuleLoader(
     const marker = input.format === "module" && !path.startsWith("node:") ? functionSources.register(source) : undefined;
     // Lowering reads only this text, so the wrappers written above for built-ins, CommonJS and JSON are kept too.
     const key = transforms?.key(file, marker, source);
-    const bindings = key === undefined || transforms === undefined ? lowerModuleBindings(source, file, marker) : transforms.bindings(key, () => lowerModuleBindings(source, file, marker));
+    const bindings = key === undefined || transforms === undefined ? analyzeModule(source, file, marker) : transforms.bindings(key, () => analyzeModule(source, file, marker));
     const module = createModuleRecord(path, bindings, input.format,
       input.format === "json" ? commonjs.importJSON(file, input.source) : undefined);
     if (key !== undefined) transformKeys.set(module, key);
@@ -393,7 +407,7 @@ export function createLocalModuleLoader(
     if (known !== undefined) return known;
     const { system, register, getRegister } = ensureSystem();
     const { path } = moduleLocation(module.path);
-    const lowerParts = (definition: ModuleRecord["definition"]) => ({
+    const lowerParts = (definition: ModuleRecord["definition"]) => definition.prelowered ?? ({
       registration: transformSource(compiler, definition.code, "module", path, definition.map),
       implementation: transformSource(compiler, definition.implementation.code, "commonjs", path, definition.implementation.map),
     });
@@ -532,7 +546,7 @@ export function createLocalModuleLoader(
       const entry = commonjs.createEvalEntry(filename);
       for (const [name, value] of Object.entries(entry)) install(name, value);
       try {
-        const script = lowerScriptImports(source, entry.__filename);
+        const script = lowerScriptWithCompiler(compiler, source, entry.__filename);
         if (script.map !== undefined) install(script.importName, (specifier: unknown, options?: unknown) => importLocal(specifier, entry.module.filename, options));
         // Eval uses script grammar and its original UTF16 text, without Function's wrapper.
         const code = script.map === undefined ? sources.emitScript(script.code, entry.__filename)
@@ -550,7 +564,7 @@ export function createLocalModuleLoader(
       const evalPath = `${currentDirectory().replace(/\/$/u, "")}/${filename}`;
       sources.registerApplication(evalPath, source);
       const marker = functionSources.register(source);
-      const root = createModuleRecord(evalPath, lowerModuleBindings(source, evalPath, marker), "module");
+      const root = createModuleRecord(evalPath, analyzeModule(source, evalPath, marker), "module");
       const created: string[] = [evalPath];
       modules.set(evalPath, root);
       try {

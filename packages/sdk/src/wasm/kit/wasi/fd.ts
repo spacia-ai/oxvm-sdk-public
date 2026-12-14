@@ -40,6 +40,9 @@ export function descriptorFunctions(context: WasiContext): Readonly<Record<strin
       const entry = table.require(fd, offset === 0n && origin === "current" ? RIGHT.fdTell : RIGHT.fdSeek);
       if (entry.kind === "stream" && entry.terminal) throw new WasiError(WASI.spipe);
       memory().check(out, 8);
+      if (origin === "end" && context.fileCache.hasFd(entry.host)) {
+        context.fileCache.flush(entry.host);
+      }
       memory().setU64(out, host.fs.seek(entry.host, BigInt.asIntN(64, offset), origin));
     }),
     fd_tell: (fd: number, out: number) => context.guarded(() => {
@@ -61,7 +64,13 @@ export function descriptorFunctions(context: WasiContext): Readonly<Record<strin
       // Linux fcntl(F_SETFL) changes only O_APPEND and O_NONBLOCK; the sync flags are fixed at open.
       if ((fdflags & ~(FDFLAG.append | FDFLAG.nonblock)) !== 0) throw new WasiError(WASI.notsup);
       const current = context.at.statusFlags(entry.host);
-      context.at.setStatusFlags(entry.host, (current & ~(LINUX.O_APPEND | LINUX.O_NONBLOCK)) | linuxStatusFlags(fdflags));
+      const nextFlags = (current & ~(LINUX.O_APPEND | LINUX.O_NONBLOCK)) | linuxStatusFlags(fdflags);
+      context.at.setStatusFlags(entry.host, nextFlags);
+      if (entry.kind === "regularFile") {
+        context.fileCache.flushAndEvict(entry.host);
+        entry.cacheable = entry.exclusive === true
+          && (nextFlags & (LINUX.O_APPEND | LINUX.O_SYNC | LINUX.O_DSYNC | LINUX.O_NONBLOCK)) === 0;
+      }
     }),
     fd_fdstat_set_rights: (fd: number, base: bigint, inheriting: bigint) => context.guarded(() => {
       const entry = table.get(fd);
@@ -71,20 +80,38 @@ export function descriptorFunctions(context: WasiContext): Readonly<Record<strin
     }),
     fd_filestat_get: (fd: number, out: number) => context.guarded(() => {
       const entry = table.require(fd, entry_rights(table.get(fd).kind));
-      writeFilestat(memory(), out, host.fs.fstat(entry.host));
+      const stat = host.fs.fstat(entry.host);
+      if (entry.kind === "regularFile" && context.fileCache.hasFd(entry.host)) {
+        const minSize = context.fileCache.minSize(entry.host);
+        if (minSize > stat.size) {
+          writeFilestat(memory(), out, { ...stat, size: minSize });
+          return;
+        }
+      }
+      writeFilestat(memory(), out, stat);
     }),
     fd_filestat_set_size: (fd: number, size: bigint) => context.guarded(() => {
       const entry = table.require(fd, RIGHT.fdFilestatSetSize);
       if (size > 0x7fff_ffff_ffff_ffffn) throw new WasiError(WASI.fbig);
+      if (context.fileCache.hasFd(entry.host)) context.fileCache.flush(entry.host);
       host.fs.ftruncate(entry.host, size);
+      context.fileCache.truncate(entry.host, size);
     }),
     fd_filestat_set_times: (fd: number, atim: bigint, mtim: bigint, flags: number) => context.guarded(() => {
       const entry = table.require(fd, RIGHT.fdFilestatSetTimes);
       const [access, modification] = timesOf(atim, mtim, flags);
+      if (context.fileCache.hasFd(entry.host)) context.fileCache.flush(entry.host);
       context.at.utimensAt(entry.host, new Uint8Array(), access, modification, LINUX.AT_EMPTY_PATH);
     }),
-    fd_sync: (fd: number) => context.guarded(() => { host.fs.fsync(table.require(fd, RIGHT.fdSync).host); }),
-    fd_datasync: (fd: number) => context.guarded(() => { context.at.fdatasync(table.require(fd, RIGHT.fdDatasync).host); }),
+    fd_sync: (fd: number) => context.guarded(() => {
+      const entry = table.require(fd, RIGHT.fdSync);
+      context.fileCache.flush(entry.host, "fsync");
+    }),
+    fd_datasync: (fd: number) => context.guarded(() => {
+      context.requireAt();
+      const entry = table.require(fd, RIGHT.fdDatasync);
+      context.fileCache.flush(entry.host, "fdatasync");
+    }),
     // Advice is optional on Linux too, but the engine serves no fadvise: report it as unsupported, never as done.
     fd_advise: (fd: number) => context.guarded(() => { table.require(fd, RIGHT.fdAdvise); throw new WasiError(WASI.notsup); }),
     fd_allocate: (fd: number) => context.guarded(() => { table.require(fd, RIGHT.fdAllocate); throw new WasiError(WASI.notsup); }),

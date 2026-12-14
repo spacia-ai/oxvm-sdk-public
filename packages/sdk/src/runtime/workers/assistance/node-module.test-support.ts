@@ -1,9 +1,9 @@
 import { readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
-import { dirname, join } from "node:path";
-import * as compilerNamespace from "@swc/wasm-web";
+import { join } from "node:path";
 import { record, string } from "../../decode.js";
-import { initializeCompiler, type AssistanceCompiler } from "./compiler.js";
+import type { AssistanceCompiler } from "./compiler.js";
+import { initializeJsLowererCompiler } from "./module-lowerer-wasm.js";
 import { createGuestModules } from "./guest-modules.js";
 import { createLocalModuleLoader, type ModuleProcess } from "./module-loader.js";
 
@@ -51,12 +51,13 @@ export function linuxFiles({ files, links }: Tree) {
 }
 
 let compiler: Promise<{ readonly compiler: AssistanceCompiler; readonly system: string }> | undefined;
-/** The pinned SWC compiler and SystemJS, as the worker bundle carries them. */
+/** The pinned Rust/Wasm lowerer and SystemJS, as the native-process worker bundle carries them. */
 export function toolchain(): Promise<{ readonly compiler: AssistanceCompiler; readonly system: string }> {
   compiler ??= (async () => {
-    const require = createRequire(import.meta.url), root = dirname(require.resolve("@swc/wasm-web"));
+    const require = createRequire(import.meta.url);
+    const wasmPath = join(import.meta.dirname, "../../../../assets/compilers/js-lowerer.wasm");
     return {
-      compiler: initializeCompiler(compilerNamespace, await WebAssembly.compile(await readFile(join(root, "wasm_bg.wasm")))),
+      compiler: initializeJsLowererCompiler(await WebAssembly.compile(await readFile(wasmPath))),
       system: await readFile(require.resolve("systemjs/dist/s.js"), "utf8"),
     };
   })();

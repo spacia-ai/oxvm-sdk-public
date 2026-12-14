@@ -4,12 +4,22 @@ import type { AtFiles, WasiHost } from "./host.js";
 import { GuestFault, type GuestMemory } from "./memory.js";
 import { WasiError } from "./context-error.js";
 import type { DescriptorTable } from "./descriptors.js";
+import { WasiFileCache } from "./file-cache.js";
 
 export { WasiError } from "./context-error.js";
 
 /** What every Preview1 function shares in one run: the host ports, the guest's memory and the descriptor table. */
 export class WasiContext {
-  constructor(readonly host: WasiHost, readonly memory: () => GuestMemory, readonly table: DescriptorTable) {}
+  readonly fileCache: WasiFileCache;
+
+  constructor(
+    readonly host: WasiHost,
+    readonly memory: () => GuestMemory,
+    readonly table: DescriptorTable,
+    fileCache?: WasiFileCache,
+  ) {
+    this.fileCache = fileCache ?? new WasiFileCache(host);
+  }
 
   /** The `files.at` port, or NOSYS when this SDK does not provide it. */
   get at(): AtFiles {
