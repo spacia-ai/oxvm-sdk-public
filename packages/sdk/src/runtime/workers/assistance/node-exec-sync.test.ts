@@ -13,7 +13,7 @@ it("validates synchronous options before spawning and inherits the current envir
   inherited.VALUE = "after";
   expect(exec("/bin/tool", ["literal a b"], { input: "abc", windowsHide: true })).toEqual(Buffer.from([65, 0, 66]));
   expect(calls[0]).toEqual([{ kind: "spawn", command: "/bin/tool", args: ["literal a b"], cwd: ".", env: { PATH: "/bin", VALUE: "after" } }, new TextEncoder().encode("abc"), 1024 * 1024]);
-  for (const option of [{ timeout: 1 }, { stdio: "inherit" }, { shell: true }, { maxBuffer: Infinity }, { maxBuffer: 0 }, { encoding: "hex" }, { input: new Uint8Array(16 * 1024 * 1024 + 1) }]) expect(() => exec("tool", [], option)).toThrow();
+  for (const option of [{ uid: 0 }, { stdio: "inherit" }, { shell: true }, { maxBuffer: Infinity }, { maxBuffer: 0 }, { encoding: "hex" }, { timeout: -1 }, { killSignal: "UNKNOWN" }, { input: new Uint8Array(16 * 1024 * 1024 + 1) }]) expect(() => exec("tool", [], option)).toThrow();
   expect(calls).toHaveLength(1);
 });
 
@@ -25,6 +25,8 @@ it("preserves synchronous status, signals, bounded output and binary error prope
   expect(failure()).toMatchObject({ pid: 3, status: 2, signal: null, stdout: Buffer.from(bytes), stderr: Buffer.from(stderr) });
   result = { ...result, status: null, signal: 15, error: "ENOBUFS" };
   expect(failure({ encoding: "utf8" })).toMatchObject({ code: "ENOBUFS", errno: -105, status: null, signal: "SIGTERM", stdout: "output", stderr: "warning" });
+  result = { ...result, status: null, signal: 15, error: "ETIMEDOUT" };
+  expect(failure({ encoding: "utf8", timeout: 50 })).toMatchObject({ code: "ETIMEDOUT", errno: -110, status: null, signal: "SIGTERM", stdout: "output", stderr: "warning" });
 });
 
 it("forwards original stderr bytes before decoding execFileSync output", () => {
@@ -74,6 +76,6 @@ it("suppresses parent stderr only for explicitly piped synchronous stdio", () =>
 it("rejects unqualified synchronous shell options before native effects", () => {
   let calls = 0;
   const api = createNodeExec(() => undefined, () => { calls++; return { pid: 8, status: 0, signal: null, stdout: new Uint8Array(), stderr: new Uint8Array() }; });
-  for (const options of [{ timeout: 1 }, { shell: "/bin/bash" }, { stdio: "inherit" }, { stdio: ["pipe", "inherit", "pipe"] }, { maxBuffer: 0 }]) expect(() => api.execSync("true", options)).toThrow();
+  for (const options of [{ uid: 0 }, { shell: "/bin/bash" }, { stdio: "inherit" }, { stdio: ["pipe", "inherit", "pipe"] }, { maxBuffer: 0 }, { timeout: -1 }]) expect(() => api.execSync("true", options)).toThrow();
   expect(() => api.execSync(1)).toThrow(TypeError); expect(calls).toBe(0);
 });
