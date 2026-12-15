@@ -3,13 +3,13 @@
 // verifies: engineReleaseId is the SHA-256 of release.json's exact bytes, which are
 // JSON.stringify(engineRelease, null, 2) followed by one newline. engineLicense identifies the
 // release's LICENSE, which release.json does not cover.
-export const engineReleaseId = "100a8bc3175279a061f9eea30fe6784b65201799a90de5f5732c83b9b63f112e";
+export const engineReleaseId = "8919c57fe6c10f98753386bb10eda92f82a0666341076113520cf9ed1726dd2b";
 export const engineRelease = {
   "schemaVersion": 7,
   "engineSource": {
-    "commit": "d75043528785535779275fecd46c2c992798ac24",
+    "commit": "4dcf23c96224574ebfc7df7eca4a5212bbbf7b28",
     "dirty": false,
-    "nativeInputsSHA256": "03e7966f16dceb4d6662755b4d7ab02b361ab6219bd88c64d9eac7377cfa3937"
+    "nativeInputsSHA256": "6f0e1427e70e55753a181f4815db6b94f27289141d760ecb14f71c771891796b"
   },
   "identities": {
     "coreApi": 19,
@@ -27,14 +27,14 @@ export const engineRelease = {
     {
       "name": "oxidevm_core.wasm",
       "mode": "system",
-      "bytes": 4616215,
-      "sha256": "398b136ef1272dd41974a746e6ba48b166d64362676de806e60af954526f7e24"
+      "bytes": 4616342,
+      "sha256": "3ba6e0cfecca29956ca03fc66844aa117778fe70e4ef953b2de3d621731a237b"
     },
     {
       "name": "oxidevm_core_shared.wasm",
       "mode": "system",
-      "bytes": 4652979,
-      "sha256": "a09501f9b254c3083caf6b9a9fdd0732eadd77ac2276d43092498b8659a446f3"
+      "bytes": 4653107,
+      "sha256": "2612fffad74b989cba5f98efc1ef1c8ab71afd8ccfa0b47892326699c6d4b685"
     },
     {
       "name": "oxidevm_netstack.wasm",
@@ -51,26 +51,26 @@ export const engineRelease = {
     {
       "name": "oxidevm_userspace_x86_64.wasm",
       "mode": "userspace",
-      "bytes": 30287629,
-      "sha256": "cfcc51477f9bd353b439b24f296e862fb339c24946f95aeb214b4243b05904b5"
+      "bytes": 30296480,
+      "sha256": "c4fd5c654ab7f7675e275b8367ca59fe794a6d22af8bb1fef01907c5f4592728"
     },
     {
       "name": "oxidevm_userspace_x86_64_shared.wasm",
       "mode": "userspace",
-      "bytes": 29541446,
-      "sha256": "71d943e28ba2f04f20fdb87a517b1da5eb0a13370e714beb4cbe7066f0a2f4c4"
+      "bytes": 29550073,
+      "sha256": "ae3fa24c4c5410512763a6c3b7fd171431c01e952ceba907775a80f52f7fcea3"
     },
     {
       "name": "oxidevm_userspace_arm64.wasm",
       "mode": "userspace",
-      "bytes": 28818793,
-      "sha256": "1656bf52dcb3deddaadd3f62d3acf3fb5a7858ba5b52914f21b9404cbea43d86"
+      "bytes": 28827174,
+      "sha256": "a0220eb58662805f165fc4a0935c1f519c836249b9b2573d45875d74105c282a"
     },
     {
       "name": "oxidevm_userspace_arm64_shared.wasm",
       "mode": "userspace",
-      "bytes": 27966313,
-      "sha256": "1470b70eed0bf8d6b11ac417f5da3a19f68102679fc61d62cc474395e146a97f"
+      "bytes": 27974481,
+      "sha256": "bb36c6d431ed96a1878dacb43fc3a0c2671f28fa33f7e12c74de2f1a5ebb5672"
     }
   ]
 } as const;
@@ -80,11 +80,11 @@ export const engineLicense = {
 } as const;
 export const engineDownload = {
   "kind": "cdn",
-  "release": "engine-100a8bc3175279a061f9eea30fe6784b65201799a90de5f5732c83b9b63f112e",
-  "baseUrl": "https://cdn.oxvm.dev/engine/100a8bc3175279a061f9eea30fe6784b65201799a90de5f5732c83b9b63f112e/"
+  "release": "engine-8919c57fe6c10f98753386bb10eda92f82a0666341076113520cf9ed1726dd2b",
+  "baseUrl": "https://cdn.oxvm.dev/engine/8919c57fe6c10f98753386bb10eda92f82a0666341076113520cf9ed1726dd2b/"
 } as const;
 export const engineCompliance: unknown = {
-  "url": "https://cdn.oxvm.dev/engine/100a8bc3175279a061f9eea30fe6784b65201799a90de5f5732c83b9b63f112e/compliance/7c21ff5d819cc42c7a4f4be65b8e079b263e41995ac57100dfd6c51e49ffcceb/compliance.json",
+  "url": "https://cdn.oxvm.dev/engine/8919c57fe6c10f98753386bb10eda92f82a0666341076113520cf9ed1726dd2b/compliance/731f5d14888038dbe466e96000f75cbfe32d65d4dacc2708bad51a1069f047ee/compliance.json",
   "bytes": 746,
-  "sha256": "7c21ff5d819cc42c7a4f4be65b8e079b263e41995ac57100dfd6c51e49ffcceb"
+  "sha256": "731f5d14888038dbe466e96000f75cbfe32d65d4dacc2708bad51a1069f047ee"
 };
