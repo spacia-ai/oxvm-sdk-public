@@ -407,7 +407,13 @@ export interface CapturedProcess {
   readonly signal: number | null;
   readonly stdout: Uint8Array;
   readonly stderr: Uint8Array;
-  readonly error?: "ENOBUFS";
+  readonly error?: "ENOBUFS" | "ETIMEDOUT";
+}
+export interface SyncCaptureOptions {
+  readonly runtime?: "node" | "bun";
+  readonly path?: string;
+  readonly timeout?: number;
+  readonly killSignal?: number;
 }
 export type ProcessRuntimeIO = Pick<ProcessIO,
   "callSync" | "call" | "retain" | "hasPending" | "drain" | "setCallbackScheduler" |
@@ -430,7 +436,7 @@ export type ProcessRuntimeIO = Pick<ProcessIO,
   /** Available only when the engine can create a new Linux session before exec. */
   spawnDetachedSync?(input: Extract<AssistanceOperation, { kind: "spawn" }>, stdio: NonNullable<NativeChildSpec["stdio"]>): AssistanceResult;
   spawnSync?(input: Extract<AssistanceOperation, { kind: "spawn" }>, stdio: NonNullable<NativeChildSpec["stdio"]>): AssistanceResult;
-  captureSync?(input: Extract<AssistanceOperation, { kind: "spawn" }>, bytes: Uint8Array, maxBuffer: number, options?: { readonly runtime: "bun"; readonly path?: string }): CapturedProcess;
+  captureSync?(input: Extract<AssistanceOperation, { kind: "spawn" }>, bytes: Uint8Array, maxBuffer: number, options?: SyncCaptureOptions): CapturedProcess;
   output(stream: "stdout" | "stderr", bytes: Uint8Array): Promise<void> | void;
   forkSignal(child: number, signal: ChildSignal): AssistanceResult | Promise<AssistanceResult>;
 };

@@ -89,3 +89,90 @@ it("fails explicitly and releases every resource when Bun overflow spill exhaust
   expect(failure).toBeInstanceOf(VMError); expect(failure).toMatchObject({ code: "QUOTA_EXCEEDED" });
   expect(client.closed.sort()).toEqual([3, 4, 5]); expect(client.signals).toEqual([15, 9]); expect(client.waits()).toBe(1);
 });
+
+it("enforces timeout with OXJR 65552 absolute monotonic deadlines and configured killSignal", () => {
+  const closed: number[] = [], signals: number[] = [], deadlines: bigint[] = [];
+  let waits = 0, polls = 0;
+  const timedClient = (expireAtPoll: number, status: number) => ({
+    sync<T>(request: LinuxOperation<T>): T {
+      const reader = new Reader(request.payload); let result: LinuxResult = { value: 0n, bytes: new Uint8Array() };
+      switch (request.number) {
+        case 65538: result = { value: 9n, bytes: new Writer().u32(3).u32(4).u32(5).finish() }; break;
+        case 72: reader.u64(); result = { ...result, value: reader.u32() === 3 ? 1n : 0n }; break;
+        case 228: expect(reader.u32()).toBe(1); result = { ...result, value: 5_000_000_000n }; break;
+        case 65552: {
+          polls++;
+          const count = reader.u32(), bytes = new Uint8Array(count * 8), view = new DataView(bytes.buffer);
+          for (let index = 0; index < count; index++) {
+            const fd = Number(reader.u64()), events = reader.u32();
+            view.setInt32(index * 8, fd, true); view.setUint16(index * 8 + 4, events, true); view.setUint16(index * 8 + 6, events, true);
+          }
+          const deadline = reader.u64();
+          expect(reader.u8()).toBe(1);
+          deadlines.push(deadline);
+          if (polls === expireAtPoll) throw new LinuxError(110);
+          result = { value: BigInt(count), bytes }; break;
+        }
+        case 0: {
+          const fd = Number(reader.u64());
+          const data = fd === 4 && polls === 1 ? Uint8Array.of(65) : new Uint8Array();
+          result = { value: BigInt(data.byteLength), bytes: data }; break;
+        }
+        case 3: closed.push(Number(reader.u64())); break;
+        case 62: expect(reader.u32()).toBe(9); signals.push(reader.u8()); break;
+        case 61: expect(reader.u32()).toBe(9); waits++; result = { ...result, value: BigInt(status) }; break;
+        default: throw new Error(`Unexpected child operation ${String(request.number)}`);
+      }
+      return request.decode(result);
+    },
+  });
+  const timedOut = captureNativeChild(timedClient(2, 9), launch, new Uint8Array(), 16, { timeout: 250, killSignal: 9 });
+  expect(timedOut).toEqual({ pid: 9, status: null, signal: 9, stdout: Uint8Array.of(65), stderr: new Uint8Array(), error: "ETIMEDOUT" });
+  expect(deadlines).toEqual([5_250_000_000n, 5_250_000_000n]);
+  expect(signals).toEqual([9]); expect(waits).toBe(1); expect(closed.sort()).toEqual([3, 4, 5]);
+
+  // A child that finishes before the deadline succeeds without error or signal.
+  closed.length = 0; signals.length = 0; deadlines.length = 0; waits = 0; polls = 0;
+  const completed = captureNativeChild(timedClient(99, 0), launch, new Uint8Array(), 16, { timeout: 10_000 });
+  expect(completed).toEqual({ pid: 9, status: 0, signal: null, stdout: Uint8Array.of(65), stderr: new Uint8Array() });
+  expect(deadlines).toEqual([15_000_000_000n, 15_000_000_000n]);
+  expect(signals).toEqual([]); expect(waits).toBe(1); expect(closed.sort()).toEqual([3, 4, 5]);
+});
+
+it("uses configured killSignal on maxBuffer overflow and steps timeouts longer than 24 hours", () => {
+  const overflow = transport(false, 9);
+  expect(captureNativeChild(overflow, launch, new Uint8Array(), 1, { killSignal: 9 })).toMatchObject({ error: "ENOBUFS", signal: 9 });
+  expect(overflow.signals).toEqual([9]);
+
+  const DAY_MS = 86_400_000, DAY_NS = 86_400_000_000_000n;
+  const stepDeadlines: bigint[] = [], signals: number[] = [];
+  let now = 1_000_000_000n;
+  const longClient = {
+    sync<T>(request: LinuxOperation<T>): T {
+      const reader = new Reader(request.payload); let result: LinuxResult = { value: 0n, bytes: new Uint8Array() };
+      switch (request.number) {
+        case 65538: result = { value: 9n, bytes: new Writer().u32(3).u32(4).u32(5).finish() }; break;
+        case 72: reader.u64(); result = { ...result, value: reader.u32() === 3 ? 1n : 0n }; break;
+        case 228: result = { ...result, value: now }; break;
+        case 65552: {
+          const count = reader.u32();
+          for (let index = 0; index < count; index++) { reader.u64(); reader.u32(); }
+          const deadline = reader.u64();
+          expect(reader.u8()).toBe(1);
+          stepDeadlines.push(deadline);
+          now = deadline;
+          throw new LinuxError(110);
+        }
+        case 3: break;
+        case 62: reader.u32(); signals.push(reader.u8()); break;
+        case 61: result = { ...result, value: 15n }; break;
+        default: throw new Error(`Unexpected child operation ${String(request.number)}`);
+      }
+      return request.decode(result);
+    },
+  };
+  const longTimedOut = captureNativeChild(longClient, launch, new Uint8Array(), 16, { timeout: DAY_MS + 5_000 });
+  expect(longTimedOut).toMatchObject({ error: "ETIMEDOUT", signal: 15 });
+  expect(stepDeadlines).toEqual([1_000_000_000n + DAY_NS, 1_000_000_000n + DAY_NS + 5_000_000_000n]);
+  expect(signals).toEqual([15]);
+});
