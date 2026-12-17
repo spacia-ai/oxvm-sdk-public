@@ -19,6 +19,7 @@ import {
 } from "./control/jit-translator-protocol.js";
 import { warmArm64ModuleEntries } from "./arm64-wasm-warm.js";
 import { initializeFurtherSharedInstance } from "./userspace-shared-engine.js";
+import { wasmModuleContentKey } from "./userspace-vcpu-protocol.js";
 
 /** How long one engine call waits for a region; the loop never returns to the event loop. */
 const WAIT_MILLISECONDS = 20;
@@ -76,11 +77,18 @@ function translate(attach: JitTranslatorAttach, engine: TranslatorEngine, post: 
         failed.push(id);
         continue;
       }
+      const pointer = engine.pointerAt(index);
+      const moduleLength = engine.artifactLengthAt(index);
+      const prefixLength = moduleLength > 0 && moduleLength <= length ? moduleLength : length;
+      const contentKey = wasmModuleContentKey(
+        new Uint8Array(attach.memory.buffer, pointer >>> 0, prefixLength),
+      );
       members.push({
         id,
-        artifact: { cacheKey: BigInt.asUintN(64, engine.artifactKeyAt(index)), moduleLength: engine.artifactLengthAt(index) },
+        artifact: { cacheKey: BigInt.asUintN(64, engine.artifactKeyAt(index)), moduleLength },
+        contentKey,
       });
-      own ??= copyOut(attach.memory, engine.pointerAt(index), length);
+      own ??= copyOut(attach.memory, pointer, length);
     }
     const linkedLength = engine.linkedLength();
     // A compile needs bytes the engine cannot change, and shared memory is not accepted.

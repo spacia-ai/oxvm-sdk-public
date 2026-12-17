@@ -30,6 +30,7 @@ import type { CHash } from "@noble/hashes/utils.js";
 import { Buffer } from "buffer/";
 import { Transform } from "readable-stream";
 import { VMError } from "../../errors.ts";
+import { type FastCryptoEngine, type FastHmacHandle, isFastDigestName } from "./fast-codecs-wasm.ts";
 import { nodeConstantsModule } from "./node-constants.ts";
 import { type CryptoPorts, later } from "./node-crypto-ports.ts";
 import { invalidInstance, invalidType, invalidValue, named, outOfRange, templateText, validateBoolean, validateFunction, validateInteger, validateNumber, validateObject, validateString } from "./node-util-validators.ts";
@@ -180,6 +181,13 @@ function block(state: Block, size: number): Running {
     fork: length => { if (length !== undefined && length !== size) throw notExtendable(); return block(state.clone(), size); },
   };
 }
+function fastHmacRunning(state: FastHmacHandle): Running {
+  return {
+    update: bytes => { state.update(bytes); },
+    finish: () => state.digest(),
+    fork: () => { throw notExtendable(); },
+  };
+}
 function sponge(state: Keccak, length: number, size: number): Running {
   return { update: bytes => { state.update(bytes); }, finish: () => length === 0 ? new Uint8Array(0) : state.xof(length), fork: next => sponge(state.clone(), next ?? size, size) };
 }
@@ -208,7 +216,7 @@ function expose(prototype: object, methods: Readonly<Record<string, unknown>>): 
 }
 
 /** `Hash`, `Hmac`, `createHash`, `createHmac` and `hash` of one process. */
-function createHashes(keyBytes: KeyBytes | undefined) {
+function createHashes(keyBytes: KeyBytes | undefined, fastCrypto: FastCryptoEngine | undefined) {
   const states = new WeakMap<object, HashState>();
   const stateOf = (value: unknown): HashState => {
     const state = typeof value === "object" && value !== null ? states.get(value) : undefined;
@@ -237,7 +245,9 @@ function createHashes(keyBytes: KeyBytes | undefined) {
         if (digest.kind === "xof") running = sponge(digest.create(), length ?? digest.size, digest.size);
         else {
           if (length !== undefined && length !== digest.hash.outputLen) throw notExtendable();
-          running = block(digest.hash.create(), digest.hash.outputLen);
+          running = fastCrypto !== undefined && isFastDigestName(digest.name)
+            ? block(fastCrypto.createHash(digest.name), digest.hash.outputLen)
+            : block(digest.hash.create(), digest.hash.outputLen);
         }
       }
       super();
@@ -257,7 +267,10 @@ function createHashes(keyBytes: KeyBytes | undefined) {
       // HMAC needs a block hash; OpenSSL fails without a reason for an extendable one.
       if (digest.kind === "xof") throw new Error("error:00000000:lib(0)::reason(0)");
       super();
-      adopt(this, { running: block(hmac.create(digest.hash, secret), digest.hash.outputLen), finalized: false }, options);
+      const running = fastCrypto !== undefined && isFastDigestName(digest.name)
+        ? fastHmacRunning(fastCrypto.createHmac(digest.name, secret))
+        : block(hmac.create(digest.hash, secret), digest.hash.outputLen);
+      adopt(this, { running, finalized: false }, options);
     }
   }
   /** Node's `prepareSecretKey`. */
@@ -353,7 +366,9 @@ function createHashes(keyBytes: KeyBytes | undefined) {
     if (digest.kind === "xof") { const size = length ?? digest.size; result = size === 0 ? new Uint8Array(0) : digest.create().update(bytes).xof(size); }
     else {
       if (length !== undefined && length !== digest.hash.outputLen) throw new Error(`Output length ${String(length)} is invalid for ${algorithm}, which does not support XOF`);
-      result = digest.hash(bytes);
+      result = fastCrypto !== undefined && isFastDigestName(digest.name)
+        ? fastCrypto.hash(digest.name, bytes)
+        : digest.hash(bytes);
     }
     return selected === "buffer" ? Buffer.from(result) : encode(result, selected);
   }, "hash");
@@ -399,7 +414,7 @@ const HEX = Array.from({ length: 256 }, (_, byte) => byte.toString(16).padStart(
  * their factories, `randomFill`, `randomUUIDv7`, the FIPS, engine and secure-heap entry points, `getHashes` and
  * `constants`. `keyBytes` resolves a secret KeyObject or CryptoKey used as an HMAC key.
  */
-export function createCryptoMisc(ports: CryptoPorts, options: { readonly keyBytes?: KeyBytes } = {}) {
+export function createCryptoMisc(ports: CryptoPorts, options: { readonly keyBytes?: KeyBytes; readonly fastCrypto?: FastCryptoEngine } = {}) {
   const randomFillSync = named(<Target>(buf: Target, offset: unknown = 0, size?: unknown): Target => {
     fillTarget(buf);
     fillRandom(fillRange(buf, offset, size));
@@ -460,5 +475,5 @@ export function createCryptoMisc(ports: CryptoPorts, options: { readonly keyByte
     set: (value: unknown) => { settle(value); }, enumerable: true, configurable: true,
   });
 
-  return { ...createHashes(options.keyBytes), randomFill, randomFillSync, randomUUIDv7, getFips, setFips, secureHeapUsed, setEngine, getHashes, constants };
+  return { ...createHashes(options.keyBytes, options.fastCrypto), randomFill, randomFillSync, randomUUIDv7, getFips, setFips, secureHeapUsed, setEngine, getHashes, constants };
 }

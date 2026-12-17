@@ -25,6 +25,7 @@ import { assertUserspaceStatus as assertStatus, callUserspaceU32 as call } from 
 import { initializeFurtherSharedInstance } from "./userspace-shared-engine.js";
 import {
   USERSPACE_VCPU_PROTOCOL_VERSION,
+  type SharedCompiledEntry,
   type SharedCompiledModuleCache,
   type UserspaceVcpuAttach,
   type UserspaceVcpuEvent,
@@ -39,10 +40,10 @@ const SECONDARY_ACTION_STEPS = 4_000_000;
 const SECONDARY_BUILTIN_BUDGET = 131_072;
 /** Timeout (ms) for idle `memory.atomic.wait32` parking between work epochs. */
 const IDLE_WAIT_MILLISECONDS = 25;
-const MAX_SHARED_MODULES = 2_048;
+const MAX_SHARED_MODULES = 8_192;
 
 class SecondarySharedModules implements SharedCompiledModuleCache {
-  readonly #modules = new Map<string, WebAssembly.Module>();
+  readonly #modules = new Map<string, SharedCompiledEntry>();
   #vcpu = 0;
   #post: ((message: UserspaceVcpuEvent) => void) | undefined;
 
@@ -52,21 +53,39 @@ class SecondarySharedModules implements SharedCompiledModuleCache {
   }
 
   receive(key: string, module: WebAssembly.Module): void {
+    this.#insert(key, { kind: "standalone", module });
+  }
+
+  receiveLinkedBatch(keys: readonly string[], module: WebAssembly.Module, linkedBytes: number): void {
+    const members = keys.length;
+    for (let memberIndex = 0; memberIndex < members; memberIndex += 1) {
+      const key = keys[memberIndex];
+      if (key === undefined) continue;
+      this.#insert(key, { kind: "linked", module, members, memberIndex, linkedBytes });
+    }
+  }
+
+  #insert(key: string, entry: SharedCompiledEntry): void {
     if (this.#modules.has(key)) return;
     if (this.#modules.size >= MAX_SHARED_MODULES) {
       const oldest = this.#modules.keys().next().value;
       if (oldest !== undefined) this.#modules.delete(oldest);
     }
-    this.#modules.set(key, module);
+    this.#modules.set(key, entry);
   }
 
-  lookupKey(key: string): WebAssembly.Module | undefined {
+  lookupEntry(key: string): SharedCompiledEntry | undefined {
     const cached = this.#modules.get(key);
     if (cached !== undefined) {
       this.#modules.delete(key);
       this.#modules.set(key, cached);
     }
     return cached;
+  }
+
+  lookupKey(key: string): WebAssembly.Module | undefined {
+    const cached = this.lookupEntry(key);
+    return cached?.kind === "standalone" ? cached.module : undefined;
   }
 
   publishKey(key: string, module: WebAssembly.Module): void {
@@ -78,6 +97,27 @@ class SecondarySharedModules implements SharedCompiledModuleCache {
       vcpu: this.#vcpu,
       key,
       module,
+    });
+  }
+
+  publishLinkedBatch(keys: readonly string[], module: WebAssembly.Module, linkedBytes: number): void {
+    if (keys.length < 2) return;
+    let added = false;
+    for (const key of keys) {
+      if (!this.#modules.has(key)) {
+        added = true;
+        break;
+      }
+    }
+    if (!added) return;
+    this.receiveLinkedBatch(keys, module, linkedBytes);
+    this.#post?.({
+      version: USERSPACE_VCPU_PROTOCOL_VERSION,
+      type: "shared-module-batch",
+      vcpu: this.#vcpu,
+      keys,
+      module,
+      linkedBytes,
     });
   }
 
@@ -99,6 +139,8 @@ self.addEventListener("message", (event: MessageEvent<unknown>) => {
   const command = decodeUserspaceVcpuCommand(event.data);
   if (command.type === "shared-module") {
     sharedModules.receive(command.key, command.module);
+  } else if (command.type === "shared-module-batch") {
+    sharedModules.receiveLinkedBatch(command.keys, command.module, command.linkedBytes);
   }
 });
 
@@ -326,7 +368,11 @@ async function runX86Loop(
   );
   jitRuntime.setCompiledModulePool({
     lookupKey: key => sharedModules.lookupKey(key),
+    lookupEntry: key => sharedModules.lookupEntry(key),
     publishKey: (key, compiled) => { sharedModules.publishKey(key, compiled); },
+    publishLinkedBatch: (keys, compiled, linkedBytes) => {
+      sharedModules.publishLinkedBatch(keys, compiled, linkedBytes);
+    },
     onBeforeCompile: compileHooks.onBeforeCompile,
     onAfterCompile: compileHooks.onAfterCompile,
   });
@@ -419,6 +465,7 @@ async function runArm64Loop(
     undefined,
     { vcpu: attach.vcpu, compilerHost: createInlineJitCompilerHost({ sharedModules }) },
   );
+  execution.setSharedModules(sharedModules);
   try {
     while (call(instance, "oxidevm_userspace_smp_is_stopped") === 0) {
       const sync = syncSharedModules();

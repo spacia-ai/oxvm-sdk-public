@@ -1,13 +1,14 @@
 import { Buffer } from "buffer";
 import { Z_OK, Z_STREAM_END, Z_NEED_DICT, Z_BUF_ERROR, Z_FINISH } from "pako";
+import type { FastZlibEngine } from "./fast-codecs-wasm.ts";
 import { unavailableNodeApi } from "./node-capability.ts";
 import { crc32 } from "./node-zlib-crc32.ts";
 import { ZlibCodec, compressionBytes, compressionLimit, type CompressionMode } from "./zlib-codec.ts";
 
 /** Synchronous calls drain the same codec used by streaming operations. */
-function compress(mode: CompressionMode, value: unknown, options?: unknown): Buffer {
+function compress(mode: CompressionMode, value: unknown, options?: unknown, fastZlib?: FastZlibEngine): Buffer {
   const input = compressionBytes(value);
-  const codec = new ZlibCodec(mode, options);
+  const codec = new ZlibCodec(mode, options, `zlib.${mode}Sync`, { ...(fastZlib === undefined ? {} : { fastZlib }), sync: true });
   const chunks: Uint8Array[] = [];
   let length = 0;
   try {
@@ -20,15 +21,19 @@ function compress(mode: CompressionMode, value: unknown, options?: unknown): Buf
   } finally { codec.close(); }
 }
 
-export const nodeZlibSync = {
-  deflateSync: (input: unknown, options?: unknown) => compress("deflate", input, options),
-  deflateRawSync: (input: unknown, options?: unknown) => compress("deflateRaw", input, options),
-  gzipSync: (input: unknown, options?: unknown) => compress("gzip", input, options),
-  inflateSync: (input: unknown, options?: unknown) => compress("inflate", input, options),
-  inflateRawSync: (input: unknown, options?: unknown) => compress("inflateRaw", input, options),
-  gunzipSync: (input: unknown, options?: unknown) => compress("gunzip", input, options),
-  unzipSync: (input: unknown, options?: unknown) => compress("unzip", input, options),
-};
+export function createNodeZlibSync(fastZlib?: FastZlibEngine) {
+  return {
+    deflateSync: (input: unknown, options?: unknown) => compress("deflate", input, options, fastZlib),
+    deflateRawSync: (input: unknown, options?: unknown) => compress("deflateRaw", input, options, fastZlib),
+    gzipSync: (input: unknown, options?: unknown) => compress("gzip", input, options, fastZlib),
+    inflateSync: (input: unknown, options?: unknown) => compress("inflate", input, options, fastZlib),
+    inflateRawSync: (input: unknown, options?: unknown) => compress("inflateRaw", input, options, fastZlib),
+    gunzipSync: (input: unknown, options?: unknown) => compress("gunzip", input, options, fastZlib),
+    unzipSync: (input: unknown, options?: unknown) => compress("unzip", input, options, fastZlib),
+  };
+}
+
+export const nodeZlibSync = createNodeZlibSync();
 
 const unavailable = Object.fromEntries([
   "BrotliCompress", "BrotliDecompress",

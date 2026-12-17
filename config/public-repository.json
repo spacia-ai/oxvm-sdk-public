@@ -126,6 +126,7 @@
     "scripts/build-command-interceptor-runtime.ts",
     "scripts/build-command-interceptor-worker.ts",
     "scripts/build-esbuild-wasm.ts",
+    "scripts/build-fast-codecs-wasm.ts",
     "scripts/build-js-lowerer-wasm.ts",
     "scripts/build-module-frame.ts",
     "scripts/build-module-runner.ts",
@@ -198,6 +199,7 @@
     "examples/starter/dev/",
     "packages/sdk/legal/",
     "crates/oxvm-bridge/",
+    "crates/oxvm-fast-codecs/",
     "crates/oxvm-js-lowerer/"
   ],
   "assets": {

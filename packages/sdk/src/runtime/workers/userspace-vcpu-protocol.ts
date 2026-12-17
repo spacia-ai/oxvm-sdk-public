@@ -1,29 +1,48 @@
 import { exactKeys, integer, record, string } from "../decode.js";
 import { VMError } from "../errors.js";
 import { isAttentionCounter, type AttentionCounter } from "../host-attention.js";
+import { MAX_LINKED_JIT_MEMBERS } from "../jit-cache.js";
 import { decodeUserspaceJitTier, type UserspaceJitTier } from "../jit-tier-option.js";
 
 /**
  * Protocol between the primary Userspace worker (`vcpu 0`) and secondary ADR 0032 guest CPU
  * workers (`vcpu 1..7`). Each secondary worker joins the shared `WebAssembly.Memory`, attaches
  * its own thread-local vCPU slot, executes checked-out guest tasks concurrently, shares compiled
- * `WebAssembly.Module` objects across vCPUs, and signals `wake` whenever the primary worker must
- * drain output, exits, or host requests.
+ * `WebAssembly.Module` objects (standalone and linked Tier-1 batches) across vCPUs, and signals
+ * `wake` whenever the primary worker must drain output, exits, or host requests.
  */
-export const USERSPACE_VCPU_PROTOCOL_VERSION = 2;
+export const USERSPACE_VCPU_PROTOCOL_VERSION = 3;
 
 const MAX_GUEST_CPUS = 8;
 const MAX_ERROR_NAME = 64;
 const MAX_SOURCE_LENGTH = 4_096;
 const MAX_MODULE_KEY_LENGTH = 128;
+const MAX_LINKED_MODULE_BYTES = 0xffff_ffff;
 
 export type UserspaceVcpuTarget = "x86_64" | "android-arm64";
 export type UserspaceVcpuFailurePhase = "instantiate" | "engine";
 
+/** One compiled JIT module shared across guest vCPUs: standalone or one member of a linked batch. */
+export type SharedCompiledEntry =
+  | { readonly kind: "standalone"; readonly module: WebAssembly.Module }
+  | {
+      readonly kind: "linked";
+      readonly module: WebAssembly.Module;
+      readonly members: number;
+      readonly memberIndex: number;
+      readonly linkedBytes: number;
+    };
+
 /** Shared content-addressed cache of compiled JIT `WebAssembly.Module` objects across guest vCPUs. */
 export interface SharedCompiledModuleCache {
   lookupKey(key: string): WebAssembly.Module | undefined;
+  lookupEntry?(key: string): SharedCompiledEntry | undefined;
   publishKey(key: string, module: WebAssembly.Module): void;
+  publishLinkedBatch?(
+    keys: readonly string[],
+    module: WebAssembly.Module,
+    linkedBytes: number,
+  ): void;
 }
 
 /**
@@ -75,7 +94,18 @@ export interface UserspaceVcpuSharedModuleCommand {
   readonly module: WebAssembly.Module;
 }
 
-export type UserspaceVcpuCommand = UserspaceVcpuAttach | UserspaceVcpuSharedModuleCommand;
+export interface UserspaceVcpuSharedModuleBatchCommand {
+  readonly version: typeof USERSPACE_VCPU_PROTOCOL_VERSION;
+  readonly type: "shared-module-batch";
+  readonly keys: readonly string[];
+  readonly module: WebAssembly.Module;
+  readonly linkedBytes: number;
+}
+
+export type UserspaceVcpuCommand =
+  | UserspaceVcpuAttach
+  | UserspaceVcpuSharedModuleCommand
+  | UserspaceVcpuSharedModuleBatchCommand;
 
 export type UserspaceVcpuEvent =
   | { readonly version: typeof USERSPACE_VCPU_PROTOCOL_VERSION; readonly type: "started"; readonly vcpu: number }
@@ -87,6 +117,14 @@ export type UserspaceVcpuEvent =
       readonly vcpu: number;
       readonly key: string;
       readonly module: WebAssembly.Module;
+    }
+  | {
+      readonly version: typeof USERSPACE_VCPU_PROTOCOL_VERSION;
+      readonly type: "shared-module-batch";
+      readonly vcpu: number;
+      readonly keys: readonly string[];
+      readonly module: WebAssembly.Module;
+      readonly linkedBytes: number;
     }
   | {
       readonly version: typeof USERSPACE_VCPU_PROTOCOL_VERSION;
@@ -153,6 +191,27 @@ export function decodeUserspaceVcpuCommand(value: unknown): UserspaceVcpuCommand
     }
     return { version: USERSPACE_VCPU_PROTOCOL_VERSION, type: "shared-module", key, module };
   }
+  if (type === "shared-module-batch") {
+    exactKeys(message, ["version", "type", "keys", "module", "linkedBytes"]);
+    const keys = decodeSharedModuleBatchKeys(message["keys"]);
+    const { module } = message;
+    if (!(module instanceof WebAssembly.Module)) {
+      throw protocol("Userspace vCPU shared module batch payload is invalid");
+    }
+    const linkedBytes = integer(
+      message["linkedBytes"],
+      "Userspace vCPU shared module batch length",
+      8,
+      MAX_LINKED_MODULE_BYTES,
+    );
+    return {
+      version: USERSPACE_VCPU_PROTOCOL_VERSION,
+      type: "shared-module-batch",
+      keys,
+      module,
+      linkedBytes,
+    };
+  }
   throw protocol("Userspace vCPU command type is invalid");
 }
 
@@ -179,6 +238,28 @@ export function decodeUserspaceVcpuEvent(value: unknown): UserspaceVcpuEvent {
     }
     return { version: USERSPACE_VCPU_PROTOCOL_VERSION, type: "shared-module", vcpu, key, module };
   }
+  if (type === "shared-module-batch") {
+    exactKeys(message, ["version", "type", "vcpu", "keys", "module", "linkedBytes"]);
+    const keys = decodeSharedModuleBatchKeys(message["keys"]);
+    const { module } = message;
+    if (!(module instanceof WebAssembly.Module)) {
+      throw protocol("Userspace vCPU shared module batch payload is invalid");
+    }
+    const linkedBytes = integer(
+      message["linkedBytes"],
+      "Userspace vCPU shared module batch length",
+      8,
+      MAX_LINKED_MODULE_BYTES,
+    );
+    return {
+      version: USERSPACE_VCPU_PROTOCOL_VERSION,
+      type: "shared-module-batch",
+      vcpu,
+      keys,
+      module,
+      linkedBytes,
+    };
+  }
   if (type === "failed") {
     exactKeys(message, ["version", "type", "vcpu", "phase", "errorName", "reason"]);
     const phase = message["phase"];
@@ -193,6 +274,21 @@ export function decodeUserspaceVcpuEvent(value: unknown): UserspaceVcpuEvent {
     return { version: USERSPACE_VCPU_PROTOCOL_VERSION, type, vcpu, phase, errorName, reason };
   }
   throw protocol("Userspace vCPU event type is invalid");
+}
+
+function decodeSharedModuleBatchKeys(value: unknown): readonly string[] {
+  if (!Array.isArray(value) || value.length < 2 || value.length > MAX_LINKED_JIT_MEMBERS) {
+    throw protocol("Userspace vCPU shared module batch keys are invalid");
+  }
+  const keys = new Array<string>(value.length);
+  for (let index = 0; index < value.length; index += 1) {
+    const key = string(value[index], "Userspace vCPU shared module batch key");
+    if (key.length === 0 || key.length > MAX_MODULE_KEY_LENGTH) {
+      throw protocol("Userspace vCPU shared module batch key is invalid");
+    }
+    keys[index] = key;
+  }
+  return keys;
 }
 
 function protocol(message: string): VMError {

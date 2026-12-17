@@ -2,8 +2,9 @@ import { Buffer } from "buffer";
 import { Duplex } from "readable-stream";
 import type { Z_FlushMode } from "pako";
 import type { AsyncContext } from "./async-context.ts";
+import type { FastZlibEngine } from "./fast-codecs-wasm.ts";
 import type { ProcessScheduler } from "./process-scheduler.ts";
-import { nodeZlib } from "./node-zlib.ts";
+import { createNodeZlibSync, nodeZlib } from "./node-zlib.ts";
 import { unavailableNodeApi } from "./node-capability.ts";
 import { ZlibCodec, compressionBytes, compressionFlush, compressionNumber, compressionLimit, type CompressionMode } from "./zlib-codec.ts";
 
@@ -24,10 +25,10 @@ class CompressionStream extends Duplex {
    * and puts the handle back afterwards. Null once the stream has released its codec. */
   _handle: { close(): void } | null;
 
-  constructor(mode: CompressionMode, options: unknown, context: AsyncContext, scheduler: Scheduler) {
+  constructor(mode: CompressionMode, options: unknown, context: AsyncContext, scheduler: Scheduler, fastZlib?: FastZlibEngine) {
     const opts = typeof options === "object" && options !== null ? options : {};
     const highWaterMark = compressionNumber(Reflect.get(opts, "highWaterMark"), "highWaterMark", 16384, 0, 0x7fff_ffff);
-    const codec = new ZlibCodec(mode, options, `zlib.create${mode.charAt(0).toUpperCase()}${mode.slice(1)}`);
+    const codec = new ZlibCodec(mode, options, `zlib.create${mode.charAt(0).toUpperCase()}${mode.slice(1)}`, fastZlib === undefined ? {} : { fastZlib });
     super({ highWaterMark, autoDestroy: true,
       read: () => { this.#blocked = false; this.#wake(); },
       write: (value, _encoding, done) => {
@@ -117,14 +118,14 @@ class CompressionStream extends Duplex {
   }
 }
 
-export function createNodeZlib(context: AsyncContext, scheduler: Scheduler) {
+export function createNodeZlib(context: AsyncContext, scheduler: Scheduler, fastZlib?: FastZlibEngine) {
   function constructor(mode: CompressionMode): new (options?: unknown) => CompressionStream {
-    return class extends CompressionStream { constructor(options?: unknown) { super(mode, options, context, scheduler); } };
+    return class extends CompressionStream { constructor(options?: unknown) { super(mode, options, context, scheduler, fastZlib); } };
   }
   function complete(mode: CompressionMode, input: unknown, options?: unknown, callback?: unknown): void {
     if (typeof options === "function") { callback = options; options = undefined; }
     if (typeof callback !== "function") throw Object.assign(new TypeError("Compression callback must be a function"), { code: "ERR_INVALID_ARG_TYPE" });
-    const bytes = compressionBytes(input); const stream = new CompressionStream(mode, options, context, scheduler);
+    const bytes = compressionBytes(input); const stream = new CompressionStream(mode, options, context, scheduler, fastZlib);
     const done = callback; const run = context.capture(); const output: Uint8Array[] = []; let length = 0; let delivered = false;
     function finish(error: Error | null): void {
       if (delivered) return;
@@ -143,7 +144,7 @@ export function createNodeZlib(context: AsyncContext, scheduler: Scheduler) {
   const Deflate = constructor("deflate"), Inflate = constructor("inflate"), Gzip = constructor("gzip"), Gunzip = constructor("gunzip"),
     DeflateRaw = constructor("deflateRaw"), InflateRaw = constructor("inflateRaw"), Unzip = constructor("unzip");
   return {
-    ...nodeZlib, Deflate, Inflate, Gzip, Gunzip, DeflateRaw, InflateRaw, Unzip,
+    ...nodeZlib, ...createNodeZlibSync(fastZlib), Deflate, Inflate, Gzip, Gunzip, DeflateRaw, InflateRaw, Unzip,
     createDeflate: (options?: unknown) => new Deflate(options), createInflate: (options?: unknown) => new Inflate(options),
     createGzip: (options?: unknown) => new Gzip(options), createGunzip: (options?: unknown) => new Gunzip(options),
     createDeflateRaw: (options?: unknown) => new DeflateRaw(options), createInflateRaw: (options?: unknown) => new InflateRaw(options), createUnzip: (options?: unknown) => new Unzip(options),

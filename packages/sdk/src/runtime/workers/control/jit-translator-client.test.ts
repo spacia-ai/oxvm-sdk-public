@@ -31,7 +31,8 @@ function client(worker: FakeWorker, ready: Int32Array<SharedArrayBuffer> | null)
 }
 
 const artifact = { cacheKey: 7n, moduleLength: 8 };
-const translated = { version: JIT_TRANSLATOR_PROTOCOL_VERSION, type: "translated", members: [{ id: 3n, artifact }], module: EMPTY_MODULE, linkedBytes: null, compileMilliseconds: 1.5 };
+const contentKey = "8:1:2:3:4";
+const translated = { version: JIT_TRANSLATOR_PROTOCOL_VERSION, type: "translated", members: [{ id: 3n, artifact, contentKey }], module: EMPTY_MODULE, linkedBytes: null, compileMilliseconds: 1.5 };
 
 it("starts the worker and collects the translations it posts", () => {
   const worker = new FakeWorker();
@@ -51,7 +52,7 @@ it("starts the worker and collects the translations it posts", () => {
   worker.deliver(translated);
   worker.deliver({ version: JIT_TRANSLATOR_PROTOCOL_VERSION, type: "untranslated", id: 4n, artifact: null, errorName: "EmissionError", reason: "none" });
   expect(translator.take()).toEqual([
-    { kind: "translated", members: [{ id: 3n, artifact }], module: EMPTY_MODULE, linkedBytes: null, compileMilliseconds: 1.5 },
+    { kind: "translated", members: [{ id: 3n, artifact, contentKey }], module: EMPTY_MODULE, linkedBytes: null, compileMilliseconds: 1.5 },
     { kind: "untranslated", id: 4n, artifact: null, errorName: "EmissionError", reason: "none" },
   ]);
   expect(translator.hasResults()).toBe(false);
@@ -123,12 +124,13 @@ it("rejects malformed translator messages", () => {
   expect(() => decodeJitTranslatorAttach({ ...attach, extra: 1 })).toThrow();
 
   expect(decodeJitTranslatorResponse(translated)).toEqual(translated);
-  const linked = { ...translated, members: [{ id: 3n, artifact }, { id: 4n, artifact }], linkedBytes: 64 };
+  const linked = { ...translated, members: [{ id: 3n, artifact, contentKey }, { id: 4n, artifact, contentKey: "8:5:6:7:8" }], linkedBytes: 64 };
   expect(decodeJitTranslatorResponse(linked)).toEqual(linked);
-  expect(() => decodeJitTranslatorResponse({ ...translated, members: [{ id: 3, artifact }] })).toThrow("result id");
-  expect(() => decodeJitTranslatorResponse({ ...translated, members: [{ id: -1n, artifact }] })).toThrow("result id");
+  expect(() => decodeJitTranslatorResponse({ ...translated, members: [{ id: 3, artifact, contentKey }] })).toThrow("result id");
+  expect(() => decodeJitTranslatorResponse({ ...translated, members: [{ id: -1n, artifact, contentKey }] })).toThrow("result id");
+  expect(() => decodeJitTranslatorResponse({ ...translated, members: [{ id: 3n, artifact, contentKey: "" }] })).toThrow("content key");
   expect(() => decodeJitTranslatorResponse({ ...translated, members: [] })).toThrow("members are invalid");
-  expect(() => decodeJitTranslatorResponse({ ...translated, members: [{ id: 3n, artifact: { cacheKey: 7n, moduleLength: 0 } }] })).toThrow();
+  expect(() => decodeJitTranslatorResponse({ ...translated, members: [{ id: 3n, artifact: { cacheKey: 7n, moduleLength: 0 }, contentKey }] })).toThrow();
   // One member has its own module; several share a linked one.
   expect(() => decodeJitTranslatorResponse({ ...translated, linkedBytes: 64 })).toThrow("do not match");
   expect(() => decodeJitTranslatorResponse({ ...linked, linkedBytes: null })).toThrow("do not match");

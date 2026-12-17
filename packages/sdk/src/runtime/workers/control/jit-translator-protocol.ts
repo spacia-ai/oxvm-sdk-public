@@ -9,12 +9,13 @@ import { MAX_LINKED_JIT_MEMBERS } from "../../jit-cache.js";
  * and compiles their modules, and it posts each compiled module here. Nothing but `attach`
  * goes to the worker; regions reach it through the engine's own exchange in shared memory.
  */
-export const JIT_TRANSLATOR_PROTOCOL_VERSION = 1;
+export const JIT_TRANSLATOR_PROTOCOL_VERSION = 2;
 
 /** Bound on the error name a failed translation carries. */
 const MAX_ERROR_NAME = 64;
 /** `oxidevm_jit_emission_finished_artifact_len` never exceeds a module's length. */
 const MAX_ARTIFACT_LENGTH = 0xffff_ffff;
+const MAX_CONTENT_KEY_LENGTH = 128;
 const MAX_U64 = 0xffff_ffff_ffff_ffffn;
 
 /** The one message the execution worker sends. `ready` is bumped before each response. */
@@ -42,6 +43,8 @@ export interface JitTranslatedMember {
   /** The id the guest's instance settles the translation with. */
   readonly id: bigint;
   readonly artifact: JitTranslatedArtifact;
+  /** Content fingerprint of this member's executable Wasm prefix for cross-vCPU sharing. */
+  readonly contentKey: string;
 }
 
 export type JitTranslatorResponse =
@@ -122,10 +125,15 @@ export function decodeJitTranslatorResponse(value: unknown): JitTranslatorRespon
     const members = new Array<JitTranslatedMember>(listed.length);
     for (let index = 0; index < listed.length; index += 1) {
       const fields = record(listed[index], "JIT translator member");
-      exactTwoKeys(fields, "id", "artifact");
+      exactKeys(fields, ["id", "artifact", "contentKey"]);
+      const contentKey = string(fields["contentKey"], "JIT translator member content key");
+      if (contentKey.length === 0 || contentKey.length > MAX_CONTENT_KEY_LENGTH) {
+        throw protocol("JIT translator member content key is invalid");
+      }
       members[index] = {
         id: u64(fields["id"], "JIT translator result id"),
         artifact: artifact(fields["artifact"]),
+        contentKey,
       };
     }
     const linkedBytes = message["linkedBytes"] === null

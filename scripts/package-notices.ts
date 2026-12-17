@@ -80,6 +80,14 @@ export async function generatePackageNotices(root: string, name: "sdk" | "cli"):
   assert.equal(hash(await readFile(join(root, "packages/sdk/assets/compilers/js-lowerer.wasm"))), lowererProvenance["wasmSHA256"], "js-lowerer.wasm differs from its provenance");
   notices.push(`Nested js-lowerer compiler notices\n${lowererNotices.toString()}`);
   components.push(...checkedCompilerComponents(record(JSON.parse(lowererSBOM.toString()), "js-lowerer SBOM")["components"], allowed));
+  const codecsProvenance = record(JSON.parse(await readFile(join(root, "packages/sdk/assets/codecs/fast-codecs.provenance.json"), "utf8")), "fast-codecs provenance");
+  const codecsNotices = await readFile(join(root, "packages/sdk/assets/codecs/fast-codecs-NOTICES.txt"));
+  const codecsSBOM = await readFile(join(root, "packages/sdk/assets/codecs/fast-codecs-sbom.cdx.json"));
+  assert.equal(hash(codecsNotices), codecsProvenance["noticesSHA256"], "fast-codecs notices changed without a new provenance build");
+  assert.equal(hash(codecsSBOM), codecsProvenance["sbomSHA256"], "fast-codecs SBOM changed without a new provenance build");
+  assert.equal(hash(await readFile(join(root, "packages/sdk/assets/codecs/fast-codecs.wasm"))), codecsProvenance["wasmSHA256"], "fast-codecs.wasm differs from its provenance");
+  notices.push(`Nested fast-codecs Wasm notices\n${codecsNotices.toString()}`);
+  components.push(...checkedCompilerComponents(record(JSON.parse(codecsSBOM.toString()), "fast-codecs SBOM")["components"], allowed));
   for (const file of ["node-util.ts", "node-warnings.ts", "node-util-style.ts", "node-async-hooks.ts"]) {
     const source = await readFile(join(root, "packages/sdk/src/runtime/workers/assistance", file), "utf8"), header = /^\/\*[\s\S]*?\*\//u.exec(source)?.[0];
     assert(header?.includes("Permission is hereby granted") === true, `Node-derived source lost its notice: ${file}`); notices.push(`${file}: Node.js-derived source, MIT\n${header}`);

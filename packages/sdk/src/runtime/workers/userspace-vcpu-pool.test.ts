@@ -175,6 +175,33 @@ describe("UserspaceVcpuPool drain lifecycle", () => {
       { kind: "compiled", id: compileId, module: compiledA, compileMilliseconds: 0 },
     ]);
 
+    // Linked batch sharing stores member indices, keeps lookupKey standalone-only, and broadcasts once.
+    const linkedMod = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));
+    pool.publishLinkedBatch(["k0", "k1"], linkedMod, 256);
+    expect(Atomics.load(attach1.moduleEpoch, 0)).toBe(3);
+    expect(pool.lookupKey("k0")).toBeUndefined();
+    expect(pool.lookupEntry("k0")).toEqual({
+      kind: "linked",
+      module: linkedMod,
+      members: 2,
+      memberIndex: 0,
+      linkedBytes: 256,
+    });
+    expect(pool.lookupEntry("k1")).toEqual({
+      kind: "linked",
+      module: linkedMod,
+      members: 2,
+      memberIndex: 1,
+      linkedBytes: 256,
+    });
+    expect(decodeUserspaceVcpuCommand(created[0]?.messages[2])).toEqual({
+      version: USERSPACE_VCPU_PROTOCOL_VERSION,
+      type: "shared-module-batch",
+      keys: ["k0", "k1"],
+      module: linkedMod,
+      linkedBytes: 256,
+    });
+
     pool.dispose();
   });
 });

@@ -28,6 +28,7 @@ import { scrypt as deriveScrypt } from "@noble/hashes/scrypt.js";
 import type { CHash } from "@noble/hashes/utils.js";
 import { Buffer } from "buffer/";
 import { VMError } from "../../errors.ts";
+import { type FastCryptoEngine, isFastDigestName } from "./fast-codecs-wasm.ts";
 import { byteSource, digestFor, invalidDigest, isAnyArrayBuffer, jobReceiver, type KeyBytes, member, truthy, unsupportedDigest } from "./node-crypto-misc.ts";
 import { type CryptoPorts, later } from "./node-crypto-ports.ts";
 import { invalidValue, named, outOfRange, validateFunction, validateInteger, validateObject, validateString } from "./node-util-validators.ts";
@@ -36,12 +37,13 @@ const UINT32_MAX = 4_294_967_295, INT32_MAX = 2_147_483_647;
 /** What OpenSSL's derivation reports through Node when it fails without a reason of its own. */
 function derivingFailed(): Error { return new Error("Deriving bits failed"); }
 /** The hash a derivation runs on: an unknown name is refused at once, a known one that cannot be used fails the derivation. */
-function derivationHash(name: string): CHash | undefined {
+function derivationDigest(name: string): { readonly name: string; readonly hash: CHash } | undefined {
   const digest = digestFor(name);
   if (digest === undefined) throw invalidDigest(name);
   if (digest.kind === "unsupported") throw unsupportedDigest(name);
-  return digest.kind === "fixed" ? digest.hash : undefined;
+  return digest.kind === "fixed" ? { name: digest.name, hash: digest.hash } : undefined;
 }
+function derivationHash(name: string): CHash | undefined { return derivationDigest(name)?.hash; }
 /** An asynchronous form: the work runs in a later turn, and the callback gets Node's job as its receiver and one argument on failure. */
 function queue(ports: CryptoPorts, job: string, work: () => unknown, callback: (...args: unknown[]) => unknown): void {
   const receiver = jobReceiver(job);
@@ -56,10 +58,13 @@ function pbkdf2Check(password: unknown, salt: unknown, iterations: unknown, keyl
   validateInteger(keylen, "keylen", 0, INT32_MAX);
   return { secret, seasoning, iterations, keylen, digest };
 }
-function pbkdf2Run(hash: CHash | undefined, secret: Uint8Array, seasoning: Uint8Array, iterations: number, keylen: number): Buffer {
+function pbkdf2Run(selected: { readonly name: string; readonly hash: CHash } | undefined, secret: Uint8Array, seasoning: Uint8Array, iterations: number, keylen: number, fastCrypto?: FastCryptoEngine): Buffer {
   // OpenSSL refuses an empty key, and has no PBKDF2 over an extendable or a legacy digest.
-  if (hash === undefined || keylen === 0) throw derivingFailed();
-  return Buffer.from(derivePbkdf2(hash, secret, seasoning, { c: iterations, dkLen: keylen }));
+  if (selected === undefined || keylen === 0) throw derivingFailed();
+  if (fastCrypto !== undefined && isFastDigestName(selected.name)) {
+    return Buffer.from(fastCrypto.pbkdf2(selected.name, secret, seasoning, iterations, keylen));
+  }
+  return Buffer.from(derivePbkdf2(selected.hash, secret, seasoning, { c: iterations, dkLen: keylen }));
 }
 
 const SCRYPT_DEFAULTS = Object.freeze({ N: 16_384, r: 8, p: 1, maxmem: 32 * 1024 * 1024 });
@@ -168,18 +173,18 @@ function argon2Run(checked: ReturnType<typeof argon2Check>): Buffer {
  * return at once; the callback forms validate at once and derive in one later turn. `keyBytes` resolves a secret
  * KeyObject given as HKDF input keying material.
  */
-export function createCryptoKdf(ports: CryptoPorts, options: { readonly keyBytes?: KeyBytes } = {}) {
+export function createCryptoKdf(ports: CryptoPorts, options: { readonly keyBytes?: KeyBytes; readonly fastCrypto?: FastCryptoEngine } = {}) {
   const pbkdf2Sync = named((password?: unknown, salt?: unknown, iterations?: unknown, keylen?: unknown, digest?: unknown): Buffer => {
     const checked = pbkdf2Check(password, salt, iterations, keylen, digest);
-    return pbkdf2Run(derivationHash(checked.digest), checked.secret, checked.seasoning, checked.iterations, checked.keylen);
+    return pbkdf2Run(derivationDigest(checked.digest), checked.secret, checked.seasoning, checked.iterations, checked.keylen, options.fastCrypto);
   }, "pbkdf2Sync");
   const pbkdf2 = named((password?: unknown, salt?: unknown, iterations?: unknown, keylen?: unknown, digest?: unknown, callback?: unknown): void => {
     if (typeof digest === "function") { callback = digest; digest = undefined; }
     const checked = pbkdf2Check(password, salt, iterations, keylen, digest);
     validateFunction(callback, "callback");
     // Node copies its inputs when the job is created: later writes to the caller's buffers do not reach the derivation.
-    const hash = derivationHash(checked.digest), secret = checked.secret.slice(), seasoning = checked.seasoning.slice();
-    queue(ports, "PBKDF2Job", () => pbkdf2Run(hash, secret, seasoning, checked.iterations, checked.keylen), callback);
+    const selected = derivationDigest(checked.digest), secret = checked.secret.slice(), seasoning = checked.seasoning.slice();
+    queue(ports, "PBKDF2Job", () => pbkdf2Run(selected, secret, seasoning, checked.iterations, checked.keylen, options.fastCrypto), callback);
   }, "pbkdf2");
 
   const scryptSync = named((password: unknown, salt: unknown, keylen: unknown, settings: unknown = SCRYPT_DEFAULTS): Buffer => {

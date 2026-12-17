@@ -73,13 +73,14 @@ self.addEventListener("error", event => { event.preventDefault(); const error: u
 post({ version: 1, type: "worker-ready" });
 
 async function run(input: unknown): Promise<void> {
-  const start = record(input, "native process bootstrap"); exactKeys(start, ["version", "type", "port", "signalPort", "attention", "mailbox", "signals", "generation", "id", "program", "compilerModule", "httpParserModule", "threadControl", "threadData", "systemCa"], ["transforms", "detachedSpawnVersion", "timerServicesVersion", "brotliModule", "sqliteModule", "zstdModule"]);
+  const start = record(input, "native process bootstrap"); exactKeys(start, ["version", "type", "port", "signalPort", "attention", "mailbox", "signals", "generation", "id", "program", "compilerModule", "httpParserModule", "threadControl", "threadData", "systemCa"], ["transforms", "detachedSpawnVersion", "timerServicesVersion", "brotliModule", "sqliteModule", "zstdModule", "fastCodecsModule"]);
   const detached = decodeDetachedSpawnVersion(start["detachedSpawnVersion"]);
   const timerVersion = decodeTimerServicesVersion(start["timerServicesVersion"]);
   const attention = start["attention"];
   const brotliModule = start["brotliModule"];
   const sqliteModule = start["sqliteModule"];
   const zstdModule = start["zstdModule"];
+  const fastCodecsModule = start["fastCodecsModule"];
   if (
     start["version"] !== NATIVE_PROCESS_BOOTSTRAP_VERSION
     || start["type"] !== "start"
@@ -92,6 +93,7 @@ async function run(input: unknown): Promise<void> {
     || (brotliModule !== undefined && !(brotliModule instanceof WebAssembly.Module))
     || (sqliteModule !== undefined && !(sqliteModule instanceof WebAssembly.Module))
     || (zstdModule !== undefined && !(zstdModule instanceof WebAssembly.Module))
+    || (fastCodecsModule !== undefined && !(fastCodecsModule instanceof WebAssembly.Module))
     || !(start["threadControl"] instanceof MessagePort)
   ) protocol("Invalid native process bootstrap");
   const identity = decodeJSIdentity(start["generation"], start["id"]), program = decodeNativeProcessProgram(start["program"]);
@@ -203,6 +205,7 @@ async function run(input: unknown): Promise<void> {
       ...(brotliModule === undefined ? {} : { brotli: brotliModule }),
       ...(sqliteModule === undefined ? {} : { sqlite: { module: sqliteModule, files } }),
       ...(zstdModule === undefined ? {} : { zstd: zstdModule }),
+      ...(fastCodecsModule === undefined ? {} : { fastCodecs: fastCodecsModule }),
       metadata: { nodeVersion, execPath: program.profile.executable, argv0: program.profile.runtime === "bun" ? "node" : info.args[0] ?? program.profile.executable, versions, processBuild, isMainThread: thread === null,
         ...(program.profile.runtimeBuild?.target === undefined ? {} : { target: program.profile.runtimeBuild.target }) },
       trialFailure: failure => { post({ version: JS_PROCESS_PROTOCOL_VERSION, type: "trial-failure", failure }); },

@@ -69,8 +69,11 @@ import {
 import {
   compileJitModule,
   installCompiledJitModule,
+  installLinkedJitMember,
+  instantiateLinkedJitModule,
   jitImports,
   nextCompileGeneration,
+  type LinkedJitInstance,
   type PreparedJitModule,
   prepareJitModule,
 } from "./jit-module-install.js";
@@ -99,6 +102,8 @@ const DEGRADED_INTERPRETER_STEPS = 64;
 const PREPARE_SAMPLE_INTERVAL = 256;
 const EXECUTION_TIMING_SAMPLE_INTERVAL = 256;
 const MAX_INSTALL_ONLY_ACTIONS = 256;
+const FIRST_SHARED_LINKED_BATCH = 0x6000_0000;
+const MAX_SHARED_LINKED_INSTANCES = 512;
 
 
 function systemExit(exit: CoreRunExit): CoreProbeExit;
@@ -124,6 +129,11 @@ export class JitRuntime {
   readonly #install: JitDeferredInstall;
   readonly #translated: JitTranslatedInstall;
   readonly #onDegraded: ((degradation: JitDegradation) => void) | undefined;
+  readonly #sharedLinkedInstances = new Map<
+    WebAssembly.Module,
+    { readonly core: Core; readonly linked: LinkedJitInstance; readonly batch: number }
+  >();
+  #sharedLinkedBatches = 0;
   #compiledModulePool: JitCompiledModulePool | undefined;
   #lastActionInterpreted = false;
 
@@ -160,6 +170,7 @@ export class JitRuntime {
   /** The machine or its JIT state is being replaced: compiles in flight are abandoned. */
   invalidate(): void {
     this.#lastActionInterpreted = false;
+    this.#sharedLinkedInstances.clear();
     this.#install.invalidate();
     this.#translated.invalidate();
   }
@@ -183,6 +194,7 @@ export class JitRuntime {
   setCompiledModulePool(pool: JitCompiledModulePool | undefined): void {
     this.#compiledModulePool = pool;
     this.#install.setSharedModules(pool);
+    this.#translated.setSharedModules(pool);
   }
 
   /** Whether the guest's slice should end so a compiled module can be installed: one is ready
@@ -635,24 +647,81 @@ export class JitRuntime {
         block = installTranslatedJitModule(loaded, prepared, translated);
       } else {
         const pool = this.#compiledModulePool;
-        const contentKey = pool === undefined ? undefined : wasmModuleContentKey(moduleBytes);
-        const cached = contentKey === undefined ? undefined : pool?.lookupKey(contentKey);
-        let compiledModule: WebAssembly.Module;
-        if (cached !== undefined) {
-          compiledModule = cached;
+        const prefixLength = action.artifactModuleLength > 0 && action.artifactModuleLength <= moduleBytes.byteLength
+          ? action.artifactModuleLength
+          : moduleBytes.byteLength;
+        const contentKey = pool === undefined
+          ? undefined
+          : wasmModuleContentKey(moduleBytes.subarray(0, prefixLength));
+        const cachedEntry = contentKey === undefined
+          ? undefined
+          : pool?.lookupEntry?.(contentKey)
+            ?? (() => {
+              const standalone = pool?.lookupKey(contentKey);
+              return standalone === undefined ? undefined : { kind: "standalone" as const, module: standalone };
+            })();
+        if (cachedEntry?.kind === "linked") {
           compileMilliseconds = 0;
-        } else {
-          pool?.onBeforeCompile?.();
-          try {
-            compiledModule = compileJitModule(moduleBytes);
-          } finally {
-            pool?.onAfterCompile?.();
+          let existing = this.#sharedLinkedInstances.get(cachedEntry.module);
+          let instantiationMilliseconds = 0;
+          if (
+            existing === undefined
+            || existing.core !== loaded
+            || existing.linked.codeUnit.state === "reclaimed"
+          ) {
+            const instantiated = instantiateLinkedJitModule(
+              loaded,
+              cachedEntry.module,
+              cachedEntry.members,
+              cachedEntry.linkedBytes,
+            );
+            instantiationMilliseconds = instantiated.instantiationMilliseconds;
+            existing = {
+              core: loaded,
+              linked: instantiated,
+              batch: FIRST_SHARED_LINKED_BATCH + this.#sharedLinkedBatches,
+            };
+            this.#sharedLinkedBatches += 1;
+            if (this.#sharedLinkedInstances.size >= MAX_SHARED_LINKED_INSTANCES) {
+              const oldest = this.#sharedLinkedInstances.keys().next().value;
+              if (oldest !== undefined) this.#sharedLinkedInstances.delete(oldest);
+            }
+            this.#sharedLinkedInstances.set(cachedEntry.module, existing);
+          } else {
+            this.#sharedLinkedInstances.delete(cachedEntry.module);
+            this.#sharedLinkedInstances.set(cachedEntry.module, existing);
           }
-          compileMilliseconds = this.elapsed(compileStarted);
-          if (contentKey !== undefined) pool?.publishKey(contentKey, compiledModule);
+          abortIfCanceled(requestId);
+          block = installLinkedJitMember(
+            loaded,
+            prepared,
+            existing.linked,
+            {
+              kind: "linked",
+              batch: existing.batch,
+              memberIndex: cachedEntry.memberIndex,
+              members: cachedEntry.members,
+            },
+            { compileMilliseconds: 0, instantiationMilliseconds },
+          );
+        } else {
+          let compiledModule: WebAssembly.Module;
+          if (cachedEntry !== undefined) {
+            compiledModule = cachedEntry.module;
+            compileMilliseconds = 0;
+          } else {
+            pool?.onBeforeCompile?.();
+            try {
+              compiledModule = compileJitModule(moduleBytes);
+            } finally {
+              pool?.onAfterCompile?.();
+            }
+            compileMilliseconds = this.elapsed(compileStarted);
+            if (contentKey !== undefined) pool?.publishKey(contentKey, compiledModule);
+          }
+          abortIfCanceled(requestId);
+          block = installCompiledJitModule(loaded, prepared, compiledModule, compileMilliseconds);
         }
-        abortIfCanceled(requestId);
-        block = installCompiledJitModule(loaded, prepared, compiledModule, compileMilliseconds);
       }
     } catch (error) {
       if (error instanceof VMError && error.code === "ABORTED") {

@@ -1,6 +1,6 @@
 {
   "name": "@oxvm/sdk",
-  "version": "0.0.49",
+  "version": "0.0.50",
   "type": "module",
   "license": "Apache-2.0",
   "exports": {
@@ -48,6 +48,7 @@
     "assets/module-runner",
     "assets/module-frame",
     "assets/compilers",
+    "assets/codecs",
     "assets/snapshot",
     "THIRD_PARTY_NOTICES.txt",
     "sbom.cdx.json",
@@ -55,7 +56,7 @@
   ],
   "scripts": {
     "check": "tsc -p tsconfig.browser.json && tsc -p tsconfig.worker.json && tsc -p tsconfig.test.json && tsc -p tsconfig.worker-test.json && tsc -p tsconfig.node.json && tsc -p tsconfig.browser-tools.json && tsc -p tsconfig.preview-browser.json && tsc -p tsconfig.preview-worker.json && tsc -p tsconfig.preview-node.json && tsc -p tsconfig.preview-test.json && tsc -p tsconfig.runtime-host.json && tsc -p tsconfig.runtime-host-worker.json && tsc -p tsconfig.native-process.json && tsc -p tsconfig.module-runner.json",
-    "build": "node --input-type=module -e 'import { rmSync } from \"node:fs\"; rmSync(\"dist\", { recursive: true, force: true });' && tsc -p tsconfig.browser.build.json && tsc -p tsconfig.worker.build.json && tsc -p tsconfig.node.build.json && tsc -p tsconfig.browser-tools.build.json && node ../../scripts/stage-compatibility-declarations.ts && node ../../scripts/minify-distribution.ts packages/sdk/dist && node ../../scripts/build-command-interceptor-worker.ts --package && node ../../scripts/build-module-runner.ts && node ../../scripts/build-module-frame.ts && node ../../scripts/build-esbuild-wasm.ts && node ../../scripts/build-js-lowerer-wasm.ts && vite build --config vite.qualification.config.ts && vite build --config vite.snapshot.config.ts && vite build --config vite.doctor.config.ts && vite build --config vite.doctor-frame.config.ts && vite build --config asset-source/preview/vite.config.ts && vite build --config asset-source/runtime-host/vite.config.ts && vite build --config asset-source/native-process/vite.config.ts && node ../../scripts/package-notices.ts sdk",
+    "build": "node --input-type=module -e 'import { rmSync } from \"node:fs\"; rmSync(\"dist\", { recursive: true, force: true });' && tsc -p tsconfig.browser.build.json && tsc -p tsconfig.worker.build.json && tsc -p tsconfig.node.build.json && tsc -p tsconfig.browser-tools.build.json && node ../../scripts/stage-compatibility-declarations.ts && node ../../scripts/minify-distribution.ts packages/sdk/dist && node ../../scripts/build-command-interceptor-worker.ts --package && node ../../scripts/build-module-runner.ts && node ../../scripts/build-module-frame.ts && node ../../scripts/build-esbuild-wasm.ts && node ../../scripts/build-js-lowerer-wasm.ts && node ../../scripts/build-fast-codecs-wasm.ts && vite build --config vite.qualification.config.ts && vite build --config vite.snapshot.config.ts && vite build --config vite.doctor.config.ts && vite build --config vite.doctor-frame.config.ts && vite build --config asset-source/preview/vite.config.ts && vite build --config asset-source/runtime-host/vite.config.ts && vite build --config asset-source/native-process/vite.config.ts && node ../../scripts/package-notices.ts sdk",
     "test": "vitest run --maxWorkers=2 --exclude '**/*.core-test.ts'",
     "test:core": "vitest run --config vitest.core.config.ts --maxWorkers=2"
   },

@@ -6,6 +6,7 @@ import {
   decodeJitTranslatorAttach,
 } from "./jit-translator-protocol.js";
 import { initializeFurtherSharedInstance } from "../userspace-shared-engine.js";
+import { wasmModuleContentKey } from "../userspace-vcpu-protocol.js";
 
 /**
  * A translator that runs on the test's thread: `pump` does what the worker's loop does, for
@@ -49,18 +50,28 @@ export class InlineTranslator implements JitTranslatorTransport {
     for (;;) {
       const count = this.#number(instance, "oxidevm_jit_emission_run_batch", 0, maximumMembers);
       if (count === 0) return;
-      const members: { id: bigint; artifact: { cacheKey: bigint; moduleLength: number } }[] = [];
+      const members: { id: bigint; artifact: { cacheKey: bigint; moduleLength: number }; contentKey: string }[] = [];
       const failed: bigint[] = [];
       let own: Uint8Array<ArrayBuffer> | undefined;
       for (let index = 0; index < count; index += 1) {
         const id = BigInt.asUintN(64, this.#wide(instance, "oxidevm_jit_emission_finished_id_at", index));
         const length = this.#number(instance, "oxidevm_jit_emission_finished_len_at", index);
         if (length === 0) { failed.push(id); continue; }
-        members.push({ id, artifact: {
-          cacheKey: BigInt.asUintN(64, this.#wide(instance, "oxidevm_jit_emission_finished_artifact_key_at", index)),
-          moduleLength: this.#number(instance, "oxidevm_jit_emission_finished_artifact_len_at", index),
-        } });
-        own ??= this.#copy(attach.memory, this.#number(instance, "oxidevm_jit_emission_finished_ptr_at", index), length);
+        const pointer = this.#number(instance, "oxidevm_jit_emission_finished_ptr_at", index);
+        const moduleLength = this.#number(instance, "oxidevm_jit_emission_finished_artifact_len_at", index);
+        const prefixLength = moduleLength > 0 && moduleLength <= length ? moduleLength : length;
+        const contentKey = wasmModuleContentKey(
+          new Uint8Array(attach.memory.buffer, pointer >>> 0, prefixLength),
+        );
+        members.push({
+          id,
+          artifact: {
+            cacheKey: BigInt.asUintN(64, this.#wide(instance, "oxidevm_jit_emission_finished_artifact_key_at", index)),
+            moduleLength,
+          },
+          contentKey,
+        });
+        own ??= this.#copy(attach.memory, pointer, length);
       }
       const linkedLength = this.#number(instance, "oxidevm_jit_emission_finished_linked_len");
       const bytes = linkedLength === 0 ? own : this.#copy(attach.memory, this.#number(instance, "oxidevm_jit_emission_finished_linked_ptr"), linkedLength);

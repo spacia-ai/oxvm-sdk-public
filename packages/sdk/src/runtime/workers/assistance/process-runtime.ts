@@ -28,6 +28,7 @@ import { createDnsTransport, type DnsSockets } from "./node-dns-transport.ts";
 import { createNodeAsyncHooks } from "./node-async-hooks.ts";
 import { createNodeEvents } from "./node-events.ts";
 import { createNodeBuffer } from "./node-buffer.ts";
+import { registerBufferPrototype } from "./node-typedarray-expandos.ts";
 import { createNodeTimersPromises } from "./node-timers-promises.ts";
 import { createNodeExec } from "./node-exec.ts";
 import { withNativeRealpath } from "./node-files-extra.ts";
@@ -48,6 +49,7 @@ import { createNodeWatchers } from "./node-watch.ts";
 import { createNodeZlib } from "./node-zlib-stream.ts";
 import { createNodeBrotli } from "./node-brotli.ts";
 import { createFastBrotli } from "./brotli-codec.ts";
+import { createFastCodecsEngine } from "./fast-codecs-wasm.ts";
 import { createFastZstd } from "./zstd-codec.ts";
 import { ProcessScheduler } from "./process-scheduler.js";
 import { createHttpServers } from "./node-http-server.ts";
@@ -161,6 +163,7 @@ export interface ProcessRuntime {
   readonly brotli?: WebAssembly.Module;
   readonly sqlite?: { readonly module: WebAssembly.Module; readonly files: LinuxSyncFiles };
   readonly zstd?: WebAssembly.Module;
+  readonly fastCodecs?: WebAssembly.Module;
   readonly metadata: {
     readonly nodeVersion: string;
     readonly target?: "android-arm64";
@@ -327,6 +330,7 @@ export async function runLocalProcess(start: LocalProcessStart, io: ProcessRunti
     const console = Object.assign(createNodeConsole((stream, text) => { (stream === "stdout" ? stdout : stderr).write(`${text}\n`); }, nodeUtil.format),
       { Console: class BoundConsole extends Console { constructor(options: unknown) { super(options, nodeUtil.format); } }, context: consoleContext, createTask });
     const buffer = createNodeBuffer(globalThis, Buffer, runtime.socketRuntime?.runtime ?? "node");
+    registerBufferPrototype(Buffer.prototype);
     const nodePath = createNodePath(directory.cwd, (value, options) => nodeUtil.inspect(value, options));
     const abortListenerRef: { add: ((signal: unknown, listener: unknown) => Disposable) | undefined } = { add: undefined };
     const util = createNodeUtil(process, line => { stderr.write(`${line}\n`); }, runtime.exactPromiseQueries === true, (signal, listener) => {
@@ -350,10 +354,11 @@ export async function runLocalProcess(start: LocalProcessStart, io: ProcessRunti
       // Node's key order; a fresh object so `dlopen` and `priority` stay assignable as in Node.
       return { ...linuxOs, constants: withoutPrototype({ UV_UDP_REUSEADDR: osExtraConstants.UV_UDP_REUSEADDR, dlopen: { ...osExtraConstants.dlopen }, errno: linuxOs.constants.errno, signals: linuxOs.constants.signals, priority: { ...osExtraConstants.priority } }) };
     });
+    const fastCodecs = runtime.fastCodecs === undefined ? undefined : createFastCodecsEngine(runtime.fastCodecs);
     const getCrypto = memo(() => {
       const crypto = createNodeCrypto(() => io.retain(), scheduler);
       restore.push(crypto.restore);
-      return createNodeCryptoModule(crypto.module, { retain: () => io.retain(), dispatch: callback => { scheduler.enqueue(callback); } }, (fn, message, code) => util.deprecate(fn, message, code), (message, type, code) => { process.emitWarning(message, type, code); });
+      return createNodeCryptoModule(crypto.module, { retain: () => io.retain(), dispatch: callback => { scheduler.enqueue(callback); } }, (fn, message, code) => util.deprecate(fn, message, code), (message, type, code) => { process.emitWarning(message, type, code); }, fastCodecs?.crypto);
     });
     const getDns = memo(() => {
       const dns = createNodeDns(children, context, stderr, callback => scheduler.enqueue(callback), {
@@ -416,7 +421,7 @@ export async function runLocalProcess(start: LocalProcessStart, io: ProcessRunti
       const zstd = runtime.zstd === undefined
         ? {}
         : createFastZstd(runtime.zstd, context, scheduler, () => io.retain());
-      return { ...createNodeZlib(context, scheduler), ...brotli, ...zstd };
+      return { ...createNodeZlib(context, scheduler, fastCodecs?.zlib), ...brotli, ...zstd };
     });
     const getFsBundle = memo(() => {
       const fsConstants = getFsConstants();

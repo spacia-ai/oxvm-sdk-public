@@ -8,7 +8,8 @@ import {
   decodeArm64CompilationProfile, type Arm64CompilationProfile, type Arm64CompilerTiming,
 } from "../protocol/userspace-arm64-compilation.js";
 import { JitCompilerClient, browserJitCompilerHost, type JitCompilerHost } from "./control/jit-compiler-client.js";
-import type { SharedCompiledModuleCache } from "./userspace-vcpu-protocol.js";
+import type { JitCodeUnit } from "./control/jit-code-budget.js";
+import { type SharedCompiledModuleCache, wasmModuleContentKey } from "./userspace-vcpu-protocol.js";
 import type { JitTranslatorClient } from "./control/jit-translator-client.js";
 import type { Core } from "./control/core.js";
 import { JitModuleFailure, engineJitCall, jitDegradationWarning, recordJitFailure } from "./control/jit-health.js";
@@ -98,6 +99,11 @@ export class AndroidArm64Execution {
   readonly #canOffload: boolean;
   #offloadEnabled = false;
   readonly #compiled = new Map<number, CompiledArm64Member>();
+  readonly #sharedLinkedInstances = new Map<
+    WebAssembly.Module,
+    { readonly instance: WebAssembly.Instance; readonly members: readonly WebAssembly.Exports[]; readonly unit: JitCodeUnit }
+  >();
+  #sharedModules: SharedCompiledModuleCache | undefined;
   readonly #reuse: Arm64CodeReuse | undefined;
   readonly #resident: Arm64ResidentDispatcher | undefined;
   readonly #binding: EngineBinding & { readonly core: Core };
@@ -158,6 +164,7 @@ export class AndroidArm64Execution {
 
   /** Attaches or detaches a cross-vCPU shared compiled-module cache (ADR 0032 SMP). */
   setSharedModules(cache: SharedCompiledModuleCache | undefined): void {
+    this.#sharedModules = cache;
     this.#compiler.setSharedModules(cache);
   }
 
@@ -239,6 +246,7 @@ export class AndroidArm64Execution {
     this.#resident?.clear();
     for (const { unit } of this.#compiled.values()) this.#binding.core.jitCode.releaseMember(unit);
     this.#compiled.clear();
+    this.#sharedLinkedInstances.clear();
     this.#reuse?.clear();
   }
 
@@ -597,6 +605,16 @@ export class AndroidArm64Execution {
       if (reply.linkedBytes !== null) {
         this.#linkedBatches += 1;
         this.#linkedMembers += ids.length;
+        if (this.#sharedModules !== undefined && reply.members.length >= 2) {
+          this.#sharedModules.publishLinkedBatch?.(
+            reply.members.map(member => member.contentKey),
+            reply.module,
+            reply.linkedBytes,
+          );
+        }
+      } else if (this.#sharedModules !== undefined) {
+        const only = reply.members[0];
+        if (only !== undefined) this.#sharedModules.publishKey(only.contentKey, reply.module);
       }
       this.#syncBindingScope();
       const { instance, members } = compiled;
@@ -672,9 +690,60 @@ export class AndroidArm64Execution {
 
   #tryReuse(id: number, bytes: Uint8Array): boolean {
     const member = this.#reuse?.find(bytes);
-    if (member === undefined) return false;
-    this.#installMember(id, member);
-    return true;
+    if (member !== undefined) {
+      this.#installMember(id, member);
+      return true;
+    }
+    const shared = this.#sharedModules;
+    if (shared === undefined) return false;
+    const contentKey = wasmModuleContentKey(bytes);
+    const entry = shared.lookupEntry?.(contentKey);
+    if (entry === undefined) return false;
+    const meter = this.#binding.core.jitCode;
+    if (entry.kind === "linked") {
+      let bound = this.#sharedLinkedInstances.get(entry.module);
+      if (bound === undefined || bound.unit.state === "reclaimed") {
+        const estimatedBytes = meter.estimate(entry.linkedBytes);
+        this.#reuse?.trimFor(estimatedBytes);
+        if (meter.admit(estimatedBytes) !== null) return false;
+        try {
+          const compiled = this.#bind(entry.module, entry.members);
+          const unit = meter.register(compiled.instance, estimatedBytes);
+          bound = { instance: compiled.instance, members: compiled.members, unit };
+          if (this.#sharedLinkedInstances.size >= 512) {
+            const oldest = this.#sharedLinkedInstances.keys().next().value;
+            if (oldest !== undefined) this.#sharedLinkedInstances.delete(oldest);
+          }
+          this.#sharedLinkedInstances.set(entry.module, bound);
+        } catch {
+          return false;
+        } finally {
+          meter.releaseReservation(estimatedBytes);
+        }
+      } else {
+        this.#sharedLinkedInstances.delete(entry.module);
+        this.#sharedLinkedInstances.set(entry.module, bound);
+      }
+      const exports = bound.members[entry.memberIndex];
+      if (exports === undefined) return false;
+      this.#installMember(id, { exports, instance: bound.instance, unit: bound.unit });
+      return true;
+    }
+    const estimatedBytes = meter.estimate(bytes.byteLength);
+    this.#reuse?.trimFor(estimatedBytes);
+    if (meter.admit(estimatedBytes) !== null) return false;
+    try {
+      const compiled = this.#bind(entry.module, 1);
+      const exports = compiled.members[0];
+      if (exports === undefined) return false;
+      const unit = meter.register(compiled.instance, estimatedBytes);
+      this.#installMember(id, { exports, instance: compiled.instance, unit });
+      return true;
+    } catch {
+      return false;
+    } finally {
+      meter.releaseReservation(estimatedBytes);
+    }
   }
 
   #installMember(id: number, member: CompiledArm64Member): boolean {
