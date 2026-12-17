@@ -1,5 +1,6 @@
 import { VMError } from "../../errors.ts";
 import { createNodeBase64 } from "./node-base64.js";
+import { createFastBase64Codec, parseBase64Encoding, sliceBytesForToString } from "./node-buffer-base64.ts";
 import { transcodeBuffer } from "./node-buffer-transcode.ts";
 
 /** The `buffer` builtin: the Buffer implementation plus Node's other exports,
@@ -7,7 +8,7 @@ import { transcodeBuffer } from "./node-buffer-transcode.ts";
 export function createNodeBuffer(globals: unknown, buffer: object, runtime: "node" | "bun" = "node") {
   if (typeof globals !== "object" || globals === null) throw new VMError("FEATURE_NOT_AVAILABLE", "buffer requires the platform's global scope");
   const prototype: unknown = Reflect.get(buffer, "prototype");
-  if (typeof prototype === "object" && prototype !== null) base64url(buffer, prototype);
+  if (typeof prototype === "object" && prototype !== null) base64url(globals, buffer, prototype);
   for (const [name, encoding] of [["latin1Slice", "latin1"], ["utf8Slice", "utf8"], ["ucs2Slice", "ucs2"], ["base64Slice", "base64"]] as const) {
     if (typeof prototype === "object" && prototype !== null && Reflect.get(prototype, name) === undefined) Object.defineProperty(prototype, name, { configurable: true, writable: true,
       value(this: { toString(encoding: string, start?: number, end?: number): string }, start?: number, end?: number): string { return this.toString(encoding, start, end); } });
@@ -45,17 +46,37 @@ export function createNodeBuffer(globals: unknown, buffer: object, runtime: "nod
   });
 }
 
-function base64url(buffer: object, prototype: object): void {
+function base64url(globals: unknown, buffer: object, prototype: object): void {
   const probe: unknown = Reflect.get(buffer, "isEncoding"), stringify: unknown = Reflect.get(prototype, "toString");
-  if (typeof probe !== "function" || typeof stringify !== "function") throw new TypeError("Invalid Buffer implementation");
+  const rawFrom: unknown = Reflect.get(buffer, "from");
+  if (typeof probe !== "function" || typeof stringify !== "function" || typeof rawFrom !== "function") throw new TypeError("Invalid Buffer implementation");
   if (Reflect.apply(probe, buffer, ["base64url"]) === true) return;
+  const fast = createFastBase64Codec(globals);
   const selected = (value: unknown): boolean => typeof value === "string" && value.toLowerCase() === "base64url";
   Object.defineProperty(prototype, "toString", { configurable: true, writable: true, value(this: unknown, ...args: unknown[]): unknown {
+    if (fast?.encode !== undefined && this instanceof Uint8Array) {
+      const encoding = parseBase64Encoding(args[0]);
+      if (encoding !== undefined) {
+        const view = sliceBytesForToString(this, args[1], args[2]);
+        if (view !== undefined) return view === null ? "" : fast.encode(view, encoding);
+      }
+    }
     const url = selected(args[0]); if (url) args[0] = "base64";
     const result: unknown = Reflect.apply(stringify, this, args);
     if (!url) return result;
     if (typeof result !== "string") throw new TypeError("Invalid Buffer string result");
     return result.replace(/\+/gu, "-").replace(/\//gu, "_").replace(/=+$/u, "");
+  } });
+  Object.defineProperty(buffer, "from", { configurable: true, writable: true, value(this: unknown, ...args: unknown[]): unknown {
+    if (fast?.decode !== undefined && typeof args[0] === "string") {
+      const encoding = parseBase64Encoding(args[1]);
+      if (encoding !== undefined) {
+        const decoded = fast.decode(args[0], encoding);
+        if (decoded !== undefined) return Reflect.apply(rawFrom, this, [decoded.buffer, decoded.byteOffset, decoded.byteLength]);
+      }
+    }
+    if (selected(args[1])) args[1] = "base64";
+    return Reflect.apply(rawFrom, this, args);
   } });
   const alias = (target: object, name: string, index?: number): void => {
     const original: unknown = Reflect.get(target, name);
@@ -66,7 +87,7 @@ function base64url(buffer: object, prototype: object): void {
       return Reflect.apply(original, this, args);
     } });
   };
-  alias(buffer, "from", 1); alias(buffer, "byteLength", 1); alias(buffer, "alloc", 2);
+  alias(buffer, "byteLength", 1); alias(buffer, "alloc", 2);
   for (const name of ["write", "fill", "indexOf", "lastIndexOf", "includes"]) alias(prototype, name);
   Object.defineProperty(buffer, "isEncoding", { configurable: true, writable: true,
     value: (encoding: unknown): boolean => selected(encoding) || Reflect.apply(probe, buffer, [encoding]) === true });

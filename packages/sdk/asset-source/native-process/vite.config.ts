@@ -7,6 +7,7 @@ import { defineConfig } from "vite";
 
 const require = createRequire(import.meta.url);
 const lowererWasmBytes = readFileSync(join(import.meta.dirname, "../../assets/compilers/js-lowerer.wasm"));
+const fastCodecsWasmBytes = readFileSync(join(import.meta.dirname, "../../assets/codecs/fast-codecs.wasm"));
 const parser: unknown = require("undici/lib/llhttp/llhttp-wasm.js");
 assert(Buffer.isBuffer(parser));
 
@@ -35,6 +36,7 @@ const defines = {
   NATIVE_BROTLI_WASM_BASE64: JSON.stringify(brotliWasmBytes.toString("base64")),
   NATIVE_SQLITE_WASM_BASE64: JSON.stringify(sqliteWasmBytes.toString("base64")),
   NATIVE_ZSTD_WASM_BASE64: JSON.stringify(zstdWasmBytes.toString("base64")),
+  NATIVE_FAST_CODECS_WASM_BASE64: JSON.stringify(fastCodecsWasmBytes.toString("base64")),
   ASSISTANCE_SYSTEM_SOURCE: JSON.stringify(readFileSync(require.resolve("systemjs/dist/s.min.js"), "utf8").replace(/^\/\/# sourceMappingURL=.*$/gmu, "")),
 };
 export default defineConfig({ plugins: [productionJavaScript()], root: import.meta.dirname, base: "./", define: defines,

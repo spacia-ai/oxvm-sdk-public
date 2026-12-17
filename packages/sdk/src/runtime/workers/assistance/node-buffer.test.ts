@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { Buffer } from "buffer";
 import { Buffer as BrowserBuffer } from "buffer/";
+import { createFastBase64Codec, sliceBytesForToString } from "./node-buffer-base64.ts";
 import { createNodeBuffer } from "./node-buffer.js";
 
 describe("node buffer builtin", () => {
@@ -90,5 +91,85 @@ describe("node buffer builtin", () => {
       expect(() => module[name](input)).toThrow(message);
       try { module[name](input); } catch (error) { expect(error).toBeInstanceOf(DOMException); expect(error).toMatchObject({ name: "InvalidCharacterError", code: 5, message }); }
     }
+  });
+  it("matches Node base64/base64url encode, decode, slices, and lenient fallback across edge cases", () => {
+    createNodeBuffer(globalThis, BrowserBuffer);
+    for (let length = 0; length <= 64; length++) {
+      const bytes = Uint8Array.from({ length }, (_, index) => (index * 37 + 13) & 0xff);
+      const browser = BrowserBuffer.from(bytes);
+      const native = Buffer.from(bytes);
+      for (const [encoding, canonical] of [["base64", "base64"], ["base64url", "base64url"], ["BASE64", "base64"], ["BASE64URL", "base64url"]] as const) {
+        const expected = native.toString(canonical);
+        expect(browser.toString(encoding)).toBe(expected);
+        const decoded = BrowserBuffer.from(expected, encoding);
+        expect(BrowserBuffer.isBuffer(decoded)).toBe(true);
+        expect(Buffer.compare(Buffer.from(decoded), native)).toBe(0);
+      }
+    }
+    const large = BrowserBuffer.allocUnsafe(256 * 1024);
+    large.fill(0x5a);
+    const largeEncoded = large.toString("base64");
+    const largeDecoded = BrowserBuffer.from(largeEncoded, "base64");
+    expect(BrowserBuffer.compare(large, largeDecoded)).toBe(0);
+    expect(largeDecoded.readUInt8(0)).toBe(90);
+
+    const backing = BrowserBuffer.from(Array.from({ length: 32 }, (_, index) => index));
+    const sub = BrowserBuffer.from(backing.buffer, backing.byteOffset + 5, 20);
+    const nativeSub = Buffer.from(sub);
+    for (const [start, end] of [[undefined, undefined], [0, 0], [3, 12], [-5, 8], [15, 5], [100, 200], [2, 100], [Number.NaN, 5], [2, Number.NaN]] as const) {
+      expect(sub.toString("base64", start, end)).toBe(nativeSub.toString("base64", start, end));
+      expect(sub.toString("base64url", start, end)).toBe(nativeSub.toString("base64url", start, end));
+    }
+
+    const lenientInputs = [
+      "", "a", "ab", "abc", "abcd", "a=", "a==", "ab=", "ab==", "abc=",
+      "YQ==", "YQ=", "YQ", "YWI=", "YWI", "YWJj", "YWJj====", "YQ==YQ==",
+      "++//", "--__", "+-/_", "  YQ== \n ", "YQ!==", "AB", "ABC", "aGk=\0aGk=",
+    ];
+    for (const encoding of ["base64", "base64url"] as const) {
+      for (const input of lenientInputs) {
+        expect(Array.from(BrowserBuffer.from(input, encoding))).toEqual(Array.from(Buffer.from(input, encoding)));
+      }
+    }
+  });
+  it("detects native Uint8Array base64 APIs and cleanly degrades when absent", () => {
+    const plainBytes = (): undefined => undefined;
+    expect(createFastBase64Codec(null)).toBeUndefined();
+    expect(createFastBase64Codec({ Uint8Array: plainBytes })).toBeUndefined();
+
+    // Exercise native codec detection deterministically even on Node 24 where
+    // Uint8Array.prototype.toBase64 / Uint8Array.fromBase64 are absent.
+    function FakeUint8Array(): void {}
+    Reflect.set(FakeUint8Array.prototype, "toBase64", function toBase64(this: Uint8Array, options?: { alphabet?: string }): string {
+      return Buffer.from(this).toString(options?.alphabet === "base64url" ? "base64url" : "base64");
+    });
+    Reflect.set(FakeUint8Array, "fromBase64", (input: string, options?: { alphabet?: string }): Uint8Array => {
+      if (input.includes("!")) throw new SyntaxError("invalid base64");
+      return Uint8Array.from(Buffer.from(input, options?.alphabet === "base64url" ? "base64url" : "base64"));
+    });
+    const fakeCodec = createFastBase64Codec({ Uint8Array: FakeUint8Array });
+    expect(fakeCodec?.encode).toBeTypeOf("function");
+    expect(fakeCodec?.decode).toBeTypeOf("function");
+    expect(fakeCodec?.encode?.(Uint8Array.from([97]), "base64")).toBe("YQ==");
+    expect(Array.from(fakeCodec?.decode?.("YQ==", "base64") ?? [])).toEqual([97]);
+    expect(fakeCodec?.decode?.("YQ!==", "base64")).toBeUndefined();
+
+    // When running on runtimes that expose native base64 (Chromium, Node 25+),
+    // also verify live globalThis detection.
+    const hasNative = typeof Reflect.get(Uint8Array.prototype, "toBase64") === "function"
+      && typeof Reflect.get(Uint8Array, "fromBase64") === "function";
+    const liveCodec = createFastBase64Codec(globalThis);
+    if (hasNative) {
+      expect(liveCodec?.encode).toBeTypeOf("function");
+      expect(liveCodec?.decode).toBeTypeOf("function");
+      expect(liveCodec?.decode?.("YQ!==", "base64")).toBeUndefined();
+    } else {
+      expect(liveCodec).toBeUndefined();
+    }
+
+    const sample = Uint8Array.from([1, 2, 3, 4]);
+    expect(sliceBytesForToString(sample, undefined, undefined)).toBe(sample);
+    expect(sliceBytesForToString(sample, "1", 3)).toBeUndefined();
+    expect(sliceBytesForToString(sample, 4, 4)).toBeNull();
   });
 });

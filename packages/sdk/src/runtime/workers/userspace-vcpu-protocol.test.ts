@@ -58,6 +58,28 @@ describe("Userspace ADR 0032 vCPU worker protocol & CPU sizing", () => {
       module,
     });
 
+    const key2 = wasmModuleContentKey(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 1]));
+    expect(decodeUserspaceVcpuCommand({
+      version: USERSPACE_VCPU_PROTOCOL_VERSION,
+      type: "shared-module-batch",
+      keys: [key, key2],
+      module,
+      linkedBytes: 64,
+    })).toEqual({
+      version: USERSPACE_VCPU_PROTOCOL_VERSION,
+      type: "shared-module-batch",
+      keys: [key, key2],
+      module,
+      linkedBytes: 64,
+    });
+    expect(() => decodeUserspaceVcpuCommand({
+      version: USERSPACE_VCPU_PROTOCOL_VERSION,
+      type: "shared-module-batch",
+      keys: [key],
+      module,
+      linkedBytes: 64,
+    })).toThrow(expect.objectContaining({ code: "PROTOCOL_ERROR" }));
+
     expect(() => decodeUserspaceVcpuAttach({ ...attach, version: 1 })).toThrow(
       expect.objectContaining({ code: "PROTOCOL_ERROR" }),
     );
@@ -105,6 +127,22 @@ describe("Userspace ADR 0032 vCPU worker protocol & CPU sizing", () => {
       vcpu: 1,
       key,
       module,
+    });
+
+    expect(decodeUserspaceVcpuEvent({
+      version: USERSPACE_VCPU_PROTOCOL_VERSION,
+      type: "shared-module-batch",
+      vcpu: 2,
+      keys: [key, key2],
+      module,
+      linkedBytes: 128,
+    })).toEqual({
+      version: USERSPACE_VCPU_PROTOCOL_VERSION,
+      type: "shared-module-batch",
+      vcpu: 2,
+      keys: [key, key2],
+      module,
+      linkedBytes: 128,
     });
 
     expect(() => decodeUserspaceVcpuEvent({

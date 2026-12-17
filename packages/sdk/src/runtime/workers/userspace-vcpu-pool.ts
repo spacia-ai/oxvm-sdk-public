@@ -4,15 +4,17 @@ import type { UserspaceJitTier } from "../jit-tier-option.js";
 import { callUserspaceU32 as call } from "./userspace-exports.js";
 import {
   USERSPACE_VCPU_PROTOCOL_VERSION,
+  type SharedCompiledEntry,
   type SharedCompiledModuleCache,
   type UserspaceVcpuAttach,
+  type UserspaceVcpuSharedModuleBatchCommand,
   type UserspaceVcpuSharedModuleCommand,
   type UserspaceVcpuTarget,
   decodeUserspaceVcpuEvent,
   wasmModuleContentKey,
 } from "./userspace-vcpu-protocol.js";
 
-const MAX_SHARED_MODULES = 2_048;
+const MAX_SHARED_MODULES = 8_192;
 
 export interface UserspaceVcpuPoolOptions {
   readonly module: WebAssembly.Module;
@@ -44,7 +46,7 @@ export class UserspaceVcpuPool implements SharedCompiledModuleCache {
   readonly #workers: WorkerEntry[] = [];
   readonly #wake: AttentionCounter | null;
   readonly #moduleEpoch: AttentionCounter | null;
-  readonly #sharedModules = new Map<string, WebAssembly.Module>();
+  readonly #sharedModules = new Map<string, SharedCompiledEntry>();
   readonly #receipts: AttentionReceipts | undefined;
   readonly #onWake: () => void;
   readonly #onFatal: (error: VMError) => void;
@@ -103,7 +105,7 @@ export class UserspaceVcpuPool implements SharedCompiledModuleCache {
     return this.#sharedModules.size;
   }
 
-  lookupKey(key: string): WebAssembly.Module | undefined {
+  lookupEntry(key: string): SharedCompiledEntry | undefined {
     const cached = this.#sharedModules.get(key);
     if (cached !== undefined) {
       this.#sharedModules.delete(key);
@@ -112,8 +114,17 @@ export class UserspaceVcpuPool implements SharedCompiledModuleCache {
     return cached;
   }
 
+  lookupKey(key: string): WebAssembly.Module | undefined {
+    const cached = this.lookupEntry(key);
+    return cached?.kind === "standalone" ? cached.module : undefined;
+  }
+
   publishKey(key: string, module: WebAssembly.Module): void {
     this.#recordAndBroadcastModule(key, module, undefined);
+  }
+
+  publishLinkedBatch(keys: readonly string[], module: WebAssembly.Module, linkedBytes: number): void {
+    this.#recordAndBroadcastBatch(keys, module, linkedBytes, undefined);
   }
 
   lookupModule(bytes: Uint8Array): WebAssembly.Module | undefined {
@@ -167,18 +178,23 @@ export class UserspaceVcpuPool implements SharedCompiledModuleCache {
     this.#sharedModules.clear();
   }
 
+  #insertSharedEntry(key: string, entry: SharedCompiledEntry): boolean {
+    if (this.#sharedModules.has(key)) return false;
+    if (this.#sharedModules.size >= MAX_SHARED_MODULES) {
+      const oldest = this.#sharedModules.keys().next().value;
+      if (oldest !== undefined) this.#sharedModules.delete(oldest);
+    }
+    this.#sharedModules.set(key, entry);
+    return true;
+  }
+
   #recordAndBroadcastModule(
     key: string,
     module: WebAssembly.Module,
     sourceVcpu: number | undefined,
   ): void {
     if (this.#disposed || this.#failed) return;
-    if (this.#sharedModules.has(key)) return;
-    if (this.#sharedModules.size >= MAX_SHARED_MODULES) {
-      const oldest = this.#sharedModules.keys().next().value;
-      if (oldest !== undefined) this.#sharedModules.delete(oldest);
-    }
-    this.#sharedModules.set(key, module);
+    if (!this.#insertSharedEntry(key, { kind: "standalone", module })) return;
     if (this.#draining || this.#workers.length === 0 || this.#moduleEpoch === null) return;
     const command: UserspaceVcpuSharedModuleCommand = {
       version: USERSPACE_VCPU_PROTOCOL_VERSION,
@@ -186,6 +202,41 @@ export class UserspaceVcpuPool implements SharedCompiledModuleCache {
       key,
       module,
     };
+    this.#broadcast(command, sourceVcpu);
+  }
+
+  #recordAndBroadcastBatch(
+    keys: readonly string[],
+    module: WebAssembly.Module,
+    linkedBytes: number,
+    sourceVcpu: number | undefined,
+  ): void {
+    if (this.#disposed || this.#failed || keys.length < 2) return;
+    let added = false;
+    const members = keys.length;
+    for (let memberIndex = 0; memberIndex < members; memberIndex += 1) {
+      const key = keys[memberIndex];
+      if (key === undefined) continue;
+      if (this.#insertSharedEntry(key, { kind: "linked", module, members, memberIndex, linkedBytes })) {
+        added = true;
+      }
+    }
+    if (!added || this.#draining || this.#workers.length === 0 || this.#moduleEpoch === null) return;
+    const command: UserspaceVcpuSharedModuleBatchCommand = {
+      version: USERSPACE_VCPU_PROTOCOL_VERSION,
+      type: "shared-module-batch",
+      keys,
+      module,
+      linkedBytes,
+    };
+    this.#broadcast(command, sourceVcpu);
+  }
+
+  #broadcast(
+    command: UserspaceVcpuSharedModuleCommand | UserspaceVcpuSharedModuleBatchCommand,
+    sourceVcpu: number | undefined,
+  ): void {
+    if (this.#moduleEpoch === null) return;
     let sent = false;
     for (const entry of this.#workers) {
       if (entry.vcpu === sourceVcpu || entry.detached) continue;
@@ -237,6 +288,11 @@ export class UserspaceVcpuPool implements SharedCompiledModuleCache {
       case "shared-module":
         if (!this.#draining) {
           this.#recordAndBroadcastModule(decoded.key, decoded.module, decoded.vcpu);
+        }
+        break;
+      case "shared-module-batch":
+        if (!this.#draining) {
+          this.#recordAndBroadcastBatch(decoded.keys, decoded.module, decoded.linkedBytes, decoded.vcpu);
         }
         break;
       case "failed":

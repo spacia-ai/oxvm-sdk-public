@@ -18,6 +18,7 @@ import {
 import { synchronizeJitDispatchGeneration } from "./jit-runtime-helpers.js";
 import type { JitTranslation, JitTranslatorClient } from "./jit-translator-client.js";
 import type { JitTranslatedArtifact } from "./jit-translator-protocol.js";
+import type { SharedCompiledModuleCache } from "../userspace-vcpu-protocol.js";
 import { recordCompileLatency } from "./telemetry.js";
 import { systemTraceEnabled } from "./trace.js";
 
@@ -97,6 +98,7 @@ export function installTranslatedJitModule(loaded: Core, prepared: PreparedJitMo
  */
 export class JitTranslatedInstall {
   #client: JitTranslatorClient | undefined;
+  #sharedModules: SharedCompiledModuleCache | undefined;
   readonly #modules = new Map<string, TranslatedJitModule>();
   /** Translations received and not settled yet, oldest first (`#unsettledHead` is the front). */
   #unsettled: UnsettledTranslation[] = [];
@@ -107,6 +109,11 @@ export class JitTranslatedInstall {
 
   constructor(client?: JitTranslatorClient) {
     this.#client = client;
+  }
+
+  /** Attaches or detaches a cross-vCPU shared compiled-module cache (ADR 0032 SMP). */
+  setSharedModules(cache: SharedCompiledModuleCache | undefined): void {
+    this.#sharedModules = cache;
   }
 
   /** Starts the translator on the engine's shared memory; without one, nothing changes. */
@@ -231,6 +238,19 @@ export class JitTranslatedInstall {
       number: FIRST_TRANSLATED_BATCH + this.#batches,
     };
     this.#batches += 1;
+    const shared = this.#sharedModules;
+    if (shared !== undefined) {
+      if (result.linkedBytes === null) {
+        const only = result.members[0];
+        if (only !== undefined) shared.publishKey(only.contentKey, result.module);
+      } else if (result.members.length >= 2) {
+        shared.publishLinkedBatch?.(
+          result.members.map(member => member.contentKey),
+          result.module,
+          result.linkedBytes,
+        );
+      }
+    }
     for (const [memberIndex, member] of result.members.entries()) {
       this.#unsettled.push({ id: member.id, artifact: member.artifact, outcome: { batch, memberIndex } });
     }

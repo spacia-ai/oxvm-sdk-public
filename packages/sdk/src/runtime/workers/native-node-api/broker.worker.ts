@@ -14,9 +14,9 @@ const MAX_NATIVE_PROCESSES = 32;
 const STANDBY_POOL_TARGET = 3;
 // Keep the large compiler and optional codec payloads out of the bounded bootstrap handshake.
 const modules = import("./compiler-modules.js").then(module => module.modules);
-const optionalCodecs: Promise<readonly [WebAssembly.Module | null, WebAssembly.Module | null, WebAssembly.Module | null]> = import("./codec-modules.js")
+const optionalCodecs: Promise<readonly [WebAssembly.Module | null, WebAssembly.Module | null, WebAssembly.Module | null, WebAssembly.Module | null]> = import("./codec-modules.js")
   .then(module => module.codecModules)
-  .catch(() => [null, null, null] as const);
+  .catch(() => [null, null, null, null] as const);
 // Retain a prefetch failure for later spawns without an unhandled rejection.
 void modules.catch(() => undefined);
 void optionalCodecs.catch(() => undefined);
@@ -93,11 +93,11 @@ self.onmessage = (event: MessageEvent<unknown>) => {
       if (command["version"] !== NATIVE_BROKER_PROCESS_VERSION || command["type"] !== "spawn" || reserved >= MAX_NATIVE_PROCESSES) protocol("Invalid native process launch");
       const pid = integer(command["pid"], "native PID", 1, 0x7fff_ffff);
       reserved++;
-      void Promise.all([modules, optionalCodecs]).then(([[compiler, parser], [brotliModule, sqliteModule, zstdModule]]) => {
+      void Promise.all([modules, optionalCodecs]).then(([[compiler, parser], [brotliModule, sqliteModule, zstdModule, fastCodecsModule]]) => {
         if (!open) { reserved--; connection.close(); return; }
         modulesReady = true;
         const worker = claimWorker(pid);
-        serve(connection, pid, worker, workers, compiler, parser, brotliModule, sqliteModule, zstdModule, threads, () => { reserved--; fillStandby(); });
+        serve(connection, pid, worker, workers, compiler, parser, brotliModule, sqliteModule, zstdModule, fastCodecsModule, threads, () => { reserved--; fillStandby(); });
         fillStandby();
       }).catch((error: unknown) => { reserved--; connection.postMessage({ version: NATIVE_BROKER_PROCESS_VERSION, type: "error", message: error instanceof Error ? error.message : "Native runtime initialization failed" }); connection.close(); });
     } catch (error) { connection.postMessage({ version: NATIVE_BROKER_PROCESS_VERSION, type: "error", message: error instanceof Error ? error.message : "Native broker failed" }); connection.close(); }
@@ -122,6 +122,7 @@ function serve(
   brotliModule: WebAssembly.Module | null,
   sqliteModule: WebAssembly.Module | null,
   zstdModule: WebAssembly.Module | null,
+  fastCodecsModule: WebAssembly.Module | null,
   threads: NativeThreadRouter,
   retired: () => void,
 ): void {
@@ -203,6 +204,7 @@ function serve(
           ...(brotliModule === null ? {} : { brotliModule }),
           ...(sqliteModule === null ? {} : { sqliteModule }),
           ...(zstdModule === null ? {} : { zstdModule }),
+          ...(fastCodecsModule === null ? {} : { fastCodecsModule }),
           threadControl,
           threadData,
           systemCa,

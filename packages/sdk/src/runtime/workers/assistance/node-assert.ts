@@ -1,5 +1,6 @@
 import assertions from "assert/";
 import { isPartialDeepStrictEqual, type PartialCompareOptions } from "./node-assert-partial.ts";
+import { isLargePlainTypedArray, viewsHaveEqualBytes } from "./node-typedarray-expandos.ts";
 import { unavailableNodeApi } from "./node-capability.ts";
 
 type Callable = (...args: unknown[]) => unknown;
@@ -49,10 +50,45 @@ const equalOp = operation("equal");
 const notEqualOp = operation("notEqual");
 const strictEqualOp = operation("strictEqual");
 const notStrictEqualOp = operation("notStrictEqual");
-const deepEqualOp = operation("deepEqual");
-const notDeepEqualOp = operation("notDeepEqual");
-const deepStrictEqualOp = operation("deepStrictEqual");
-const notDeepStrictEqualOp = operation("notDeepStrictEqual");
+const rawDeepEqualOp = operation("deepEqual");
+const rawNotDeepEqualOp = operation("notDeepEqual");
+const rawDeepStrictEqualOp = operation("deepStrictEqual");
+const rawNotDeepStrictEqualOp = operation("notDeepStrictEqual");
+
+const objectToString = (value: unknown): string => Object.prototype.toString.call(value);
+
+/**
+ * Fast-path equality check for plain built-in TypedArrays/Buffers when both operands
+ * are proven free of own non-index properties. Returns `true` for proven equal,
+ * `false` for proven unequal, or `undefined` to defer to `assert@2.1.0`.
+ */
+function fastPlainTypedArrayEqual(actual: unknown, expected: unknown, strict: boolean): boolean | undefined {
+  if (!ArrayBuffer.isView(actual) || !ArrayBuffer.isView(expected)) return undefined;
+  if (actual instanceof DataView || expected instanceof DataView) return undefined;
+  if (!strict && (actual instanceof Float32Array || actual instanceof Float64Array)) return undefined;
+  if (strict && Reflect.getPrototypeOf(actual) !== Reflect.getPrototypeOf(expected)) return false;
+  if (objectToString(actual) !== objectToString(expected)) return false;
+  if (actual.byteLength !== expected.byteLength) return false;
+  if (!isLargePlainTypedArray(actual) || !isLargePlainTypedArray(expected)) return undefined;
+  return viewsHaveEqualBytes(actual, expected);
+}
+
+const deepEqualOp: Callable = function deepEqual(...args: unknown[]): unknown {
+  if (fastPlainTypedArrayEqual(args[0], args[1], false) === true) return undefined;
+  return rawDeepEqualOp(...args);
+};
+const notDeepEqualOp: Callable = function notDeepEqual(...args: unknown[]): unknown {
+  if (fastPlainTypedArrayEqual(args[0], args[1], false) === false) return undefined;
+  return rawNotDeepEqualOp(...args);
+};
+const deepStrictEqualOp: Callable = function deepStrictEqual(...args: unknown[]): unknown {
+  if (fastPlainTypedArrayEqual(args[0], args[1], true) === true) return undefined;
+  return rawDeepStrictEqualOp(...args);
+};
+const notDeepStrictEqualOp: Callable = function notDeepStrictEqual(...args: unknown[]): unknown {
+  if (fastPlainTypedArrayEqual(args[0], args[1], true) === false) return undefined;
+  return rawNotDeepStrictEqualOp(...args);
+};
 const failOp = operation("fail");
 const throwsOp = operation("throws");
 const doesNotThrowOp = operation("doesNotThrow");
