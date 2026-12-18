@@ -24,6 +24,7 @@ export class Arm64ResidentDispatcher {
   readonly #installSlot: CallableFunction;
   readonly #releasedBinding: CallableFunction;
   readonly #pairArgs: [number, number] = [0, 0];
+  readonly #runArgs: [number, number, number, number, number] = [0, 0, 0, 0, 0];
   readonly #free: number[];
   readonly #bindings = new Map<number, number>();
   #viewBuffer: ArrayBufferLike | undefined;
@@ -102,6 +103,19 @@ export class Arm64ResidentDispatcher {
     }
   }
 
+  /** Drains any additional retired bindings (e.g. private RWX modules of exited processes). */
+  drainReleased(onRelease: (id: number) => void): void {
+    for (;;) {
+      const released = decodeU32Result(
+        Reflect.apply(this.#releasedBinding, undefined, EMPTY_ARGS),
+        PREFIX + "released_binding",
+      );
+      if (released === 0) return;
+      if (this.#bindings.has(released)) this.#release(released);
+      onRelease(released);
+    }
+  }
+
   clear(): void {
     for (const slot of this.#bindings.values()) this.#recycle(slot);
     this.#bindings.clear();
@@ -112,7 +126,13 @@ export class Arm64ResidentDispatcher {
   }
 
   run(context: number, budget: number, ceiling: 1 | 2, id: number, maxDispatches: number): ResidentDispatch {
-    const raw: unknown = Reflect.apply(this.#run, undefined, [context, budget, ceiling, id, maxDispatches]);
+    const args = this.#runArgs;
+    args[0] = context;
+    args[1] = budget;
+    args[2] = ceiling;
+    args[3] = id;
+    args[4] = maxDispatches;
+    const raw: unknown = Reflect.apply(this.#run, undefined, args);
     if (!Array.isArray(raw) || raw.length !== 4) {
       throw new VMError("PROTOCOL_ERROR", "ARM64 resident dispatcher returned an invalid result");
     }

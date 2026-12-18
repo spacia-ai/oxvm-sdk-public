@@ -38,12 +38,13 @@ import {
 const SECONDARY_ACTION_STEPS = 4_000_000;
 /** Work units per secondary vCPU lock-free Rust builtin pipeline call (~5-10 ms of real compute). */
 const SECONDARY_BUILTIN_BUDGET = 131_072;
-/** Timeout (ms) for idle `memory.atomic.wait32` parking between work epochs. */
-const IDLE_WAIT_MILLISECONDS = 25;
-const MAX_SHARED_MODULES = 8_192;
+/** Timeout (ms) for idle `memory.atomic.wait32` parking between work epochs (`notify_smp_work` wakes immediately). */
+const IDLE_WAIT_MILLISECONDS = 250;
+const MAX_SHARED_GENERATION = 131_072;
 
 class SecondarySharedModules implements SharedCompiledModuleCache {
-  readonly #modules = new Map<string, SharedCompiledEntry>();
+  #current = new Map<string, SharedCompiledEntry>();
+  #previous = new Map<string, SharedCompiledEntry>();
   #vcpu = 0;
   #post: ((message: UserspaceVcpuEvent) => void) | undefined;
 
@@ -65,22 +66,31 @@ class SecondarySharedModules implements SharedCompiledModuleCache {
     }
   }
 
+  #has(key: string): boolean {
+    return this.#current.has(key) || this.#previous.has(key);
+  }
+
   #insert(key: string, entry: SharedCompiledEntry): void {
-    if (this.#modules.has(key)) return;
-    if (this.#modules.size >= MAX_SHARED_MODULES) {
-      const oldest = this.#modules.keys().next().value;
-      if (oldest !== undefined) this.#modules.delete(oldest);
+    if (this.#has(key)) return;
+    if (this.#current.size >= MAX_SHARED_GENERATION) {
+      this.#previous = this.#current;
+      this.#current = new Map();
     }
-    this.#modules.set(key, entry);
+    this.#current.set(key, entry);
   }
 
   lookupEntry(key: string): SharedCompiledEntry | undefined {
-    const cached = this.#modules.get(key);
-    if (cached !== undefined) {
-      this.#modules.delete(key);
-      this.#modules.set(key, cached);
+    const current = this.#current.get(key);
+    if (current !== undefined) return current;
+    const previous = this.#previous.get(key);
+    if (previous !== undefined) {
+      if (this.#current.size >= MAX_SHARED_GENERATION) {
+        this.#previous = this.#current;
+        this.#current = new Map();
+      }
+      this.#current.set(key, previous);
     }
-    return cached;
+    return previous;
   }
 
   lookupKey(key: string): WebAssembly.Module | undefined {
@@ -89,7 +99,7 @@ class SecondarySharedModules implements SharedCompiledModuleCache {
   }
 
   publishKey(key: string, module: WebAssembly.Module): void {
-    if (this.#modules.has(key)) return;
+    if (this.#has(key)) return;
     this.receive(key, module);
     this.#post?.({
       version: USERSPACE_VCPU_PROTOCOL_VERSION,
@@ -104,7 +114,7 @@ class SecondarySharedModules implements SharedCompiledModuleCache {
     if (keys.length < 2) return;
     let added = false;
     for (const key of keys) {
-      if (!this.#modules.has(key)) {
+      if (!this.#has(key)) {
         added = true;
         break;
       }
@@ -122,7 +132,8 @@ class SecondarySharedModules implements SharedCompiledModuleCache {
   }
 
   clear(): void {
-    this.#modules.clear();
+    this.#current.clear();
+    this.#previous.clear();
   }
 }
 
@@ -148,7 +159,8 @@ async function runSecondaryWorker(attach: UserspaceVcpuAttach): Promise<void> {
   const post = (message: UserspaceVcpuEvent): void => {
     postCounted(attach.wake, () => { self.postMessage(message); });
   };
-  sharedModules.bind(attach.vcpu, post);
+  // Shared module publications are advisory cache fills and must not interrupt vCPU 0's guest slice.
+  sharedModules.bind(attach.vcpu, (message: UserspaceVcpuEvent) => { self.postMessage(message); });
   const yieldChannel = new MessageChannel();
   let yieldResolve: (() => void) | undefined;
   yieldChannel.port1.onmessage = () => {
