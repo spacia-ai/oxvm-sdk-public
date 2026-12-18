@@ -14,7 +14,8 @@ import {
   wasmModuleContentKey,
 } from "./userspace-vcpu-protocol.js";
 
-const MAX_SHARED_MODULES = 8_192;
+/** Per-generation cap for the 2-generation shared module cache (holds up to 262,144 entries with O(1) rotation). */
+const MAX_SHARED_GENERATION = 131_072;
 
 export interface UserspaceVcpuPoolOptions {
   readonly module: WebAssembly.Module;
@@ -46,7 +47,8 @@ export class UserspaceVcpuPool implements SharedCompiledModuleCache {
   readonly #workers: WorkerEntry[] = [];
   readonly #wake: AttentionCounter | null;
   readonly #moduleEpoch: AttentionCounter | null;
-  readonly #sharedModules = new Map<string, SharedCompiledEntry>();
+  #sharedCurrent = new Map<string, SharedCompiledEntry>();
+  #sharedPrevious = new Map<string, SharedCompiledEntry>();
   readonly #receipts: AttentionReceipts | undefined;
   readonly #onWake: () => void;
   readonly #onFatal: (error: VMError) => void;
@@ -102,16 +104,21 @@ export class UserspaceVcpuPool implements SharedCompiledModuleCache {
   }
 
   get sharedModulesCount(): number {
-    return this.#sharedModules.size;
+    return this.#sharedCurrent.size + this.#sharedPrevious.size;
   }
 
   lookupEntry(key: string): SharedCompiledEntry | undefined {
-    const cached = this.#sharedModules.get(key);
-    if (cached !== undefined) {
-      this.#sharedModules.delete(key);
-      this.#sharedModules.set(key, cached);
+    const current = this.#sharedCurrent.get(key);
+    if (current !== undefined) return current;
+    const previous = this.#sharedPrevious.get(key);
+    if (previous !== undefined) {
+      if (this.#sharedCurrent.size >= MAX_SHARED_GENERATION) {
+        this.#sharedPrevious = this.#sharedCurrent;
+        this.#sharedCurrent = new Map();
+      }
+      this.#sharedCurrent.set(key, previous);
     }
-    return cached;
+    return previous;
   }
 
   lookupKey(key: string): WebAssembly.Module | undefined {
@@ -175,16 +182,17 @@ export class UserspaceVcpuPool implements SharedCompiledModuleCache {
       entry.worker.terminate();
     }
     this.#workers.length = 0;
-    this.#sharedModules.clear();
+    this.#sharedCurrent.clear();
+    this.#sharedPrevious.clear();
   }
 
   #insertSharedEntry(key: string, entry: SharedCompiledEntry): boolean {
-    if (this.#sharedModules.has(key)) return false;
-    if (this.#sharedModules.size >= MAX_SHARED_MODULES) {
-      const oldest = this.#sharedModules.keys().next().value;
-      if (oldest !== undefined) this.#sharedModules.delete(oldest);
+    if (this.#sharedCurrent.has(key) || this.#sharedPrevious.has(key)) return false;
+    if (this.#sharedCurrent.size >= MAX_SHARED_GENERATION) {
+      this.#sharedPrevious = this.#sharedCurrent;
+      this.#sharedCurrent = new Map();
     }
-    this.#sharedModules.set(key, entry);
+    this.#sharedCurrent.set(key, entry);
     return true;
   }
 
@@ -263,16 +271,19 @@ export class UserspaceVcpuPool implements SharedCompiledModuleCache {
   }
 
   #handleMessage(entry: WorkerEntry, raw: unknown): void {
-    this.#receipts?.delivered();
     if (this.#disposed || this.#failed) return;
     let decoded;
     try {
       decoded = decodeUserspaceVcpuEvent(raw);
     } catch (error) {
+      this.#receipts?.delivered();
       if (!this.#draining) {
         this.#fail(error instanceof VMError ? error : new VMError("PROTOCOL_ERROR", "Invalid Userspace vCPU event"));
       }
       return;
+    }
+    if (decoded.type !== "shared-module" && decoded.type !== "shared-module-batch") {
+      this.#receipts?.delivered();
     }
     switch (decoded.type) {
       case "started":

@@ -20,7 +20,7 @@ import { Arm64ResidentDispatcher, type ResidentDispatch } from "./userspace-andr
 
 const PROFILE_ABI = 4;
 const PROFILE_CHECKPOINT_ABI = 5;
-const CONTEXT_VERSION = 28;
+const CONTEXT_VERSION = 29;
 const CONTEXT_BYTES = 2_098_256;
 const PROGRAM_COUNTER = 256;
 const RETIRED = 264;
@@ -36,7 +36,7 @@ const MAX_INTERPRETER_STEPS = 4_096;
 /** Maximum resident table dispatches before checking `resultReady()` so hot Tier-1 loops install
  *  newly compiled Tier-2 modules promptly (zero effect on looping Tier-2 blocks, which retire
  *  millions of instructions in 1 dispatch). */
-const RESIDENT_DISPATCH_SLICE = 2_048;
+const RESIDENT_DISPATCH_SLICE = 4_096;
 const RESULT_READY_YIELD_MILLISECONDS = 1;
 const MAX_COMPILER_MEMBERS = 64;
 const MAX_IN_FLIGHT_REQUESTS = 3;
@@ -372,7 +372,7 @@ export class AndroidArm64Execution {
           const result = this.#complete(status, context);
           if (
             allowFastSyscallChain
-            && status === SUPERVISOR_CALL
+            && (status === SUPERVISOR_CALL || status === 1)
             && result.kind === "step-limit"
             && fastSyscalls < MAX_FAST_SYSCALL_CHAINS
             && dispatch < MAX_ARM64_DISPATCHES_PER_ACTION
@@ -631,6 +631,7 @@ export class AndroidArm64Execution {
   }
 
   #settleCompilation(): void {
+    this.#drainReleasedBindings();
     this.#settleOffloaded();
     const meter = this.#binding.core.jitCode;
     for (const reply of this.#compiler.take()) {
@@ -710,7 +711,7 @@ export class AndroidArm64Execution {
           const compiled = this.#bind(entry.module, entry.members);
           const unit = meter.register(compiled.instance, estimatedBytes);
           bound = { instance: compiled.instance, members: compiled.members, unit };
-          if (this.#sharedLinkedInstances.size >= 512) {
+          if (this.#sharedLinkedInstances.size >= 2_048) {
             const oldest = this.#sharedLinkedInstances.keys().next().value;
             if (oldest !== undefined) this.#sharedLinkedInstances.delete(oldest);
           }
@@ -746,6 +747,27 @@ export class AndroidArm64Execution {
     }
   }
 
+  #releaseCompiledBinding(id: number): void {
+    if (id === 0) return;
+    const previous = this.#compiled.get(id);
+    if (previous !== undefined) {
+      this.#compiled.delete(id);
+      this.#binding.core.jitCode.releaseMember(previous.unit);
+    }
+  }
+
+  #drainReleasedBindings(): void {
+    if (this.#resident !== undefined) {
+      this.#resident.drainReleased(id => this.#releaseCompiledBinding(id));
+      return;
+    }
+    for (;;) {
+      const released = this.#call("released_binding");
+      if (released === 0) return;
+      this.#releaseCompiledBinding(released);
+    }
+  }
+
   #installMember(id: number, member: CompiledArm64Member): boolean {
     let released: number | undefined;
     if (this.#resident !== undefined) {
@@ -754,12 +776,9 @@ export class AndroidArm64Execution {
       released = this.#call("released_binding");
     }
     if (released === undefined) return false;
+    this.#releaseCompiledBinding(released);
+    if (released !== 0) this.#drainReleasedBindings();
     const meter = this.#binding.core.jitCode;
-    const previous = this.#compiled.get(released);
-    if (previous !== undefined) {
-      this.#compiled.delete(released);
-      meter.releaseMember(previous.unit);
-    }
     this.#compiled.set(id, member);
     meter.addMember(member.unit);
     return true;

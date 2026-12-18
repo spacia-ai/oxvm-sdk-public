@@ -36,12 +36,12 @@ it("admits only the matching ARM64 translation context before mounting", () => {
     },
   }, 64, 256);
 
-  expect(() => mountVersion(27)).toThrow(expect.objectContaining({ code: "FEATURE_NOT_AVAILABLE" }));
-  expect(() => mountVersion(29)).toThrow(expect.objectContaining({ code: "FEATURE_NOT_AVAILABLE" }));
-  expect(() => mountVersion(28, 3)).toThrow(expect.objectContaining({ code: "FEATURE_NOT_AVAILABLE" }));
+  expect(() => mountVersion(28)).toThrow(expect.objectContaining({ code: "FEATURE_NOT_AVAILABLE" }));
+  expect(() => mountVersion(30)).toThrow(expect.objectContaining({ code: "FEATURE_NOT_AVAILABLE" }));
+  expect(() => mountVersion(29, 3)).toThrow(expect.objectContaining({ code: "FEATURE_NOT_AVAILABLE" }));
   expect(mount).not.toHaveBeenCalled();
-  mountVersion(28);
-  mountVersion(28, 5);
+  mountVersion(29);
+  mountVersion(29, 5);
   expect(mount.mock.calls).toEqual([[64, 256, 37, 4096], [64, 256, 37, 4096]]);
   const engine = (version: number) => ({ exports: { oxidevm_userspace_android_arm64_api_version: () => version } });
   for (const version of [2, 3, 4, 6]) {
@@ -144,7 +144,7 @@ it("clears rejected and evicted ARM64 table slots before reusing them", () => {
   });
   const exports = engineExports({
     resident_version: () => 6, resident_ptr: () => 16, resident_len: () => header.length,
-    resident_slots: () => 2, install_slot: install, released_binding: () => released,
+    resident_slots: () => 2, install_slot: install, released_binding: () => { const r = released; released = 0; return r; },
   });
   const bind = vi.spyOn(WebAssembly, "Instance").mockImplementation(class {
     readonly exports = { run: () => [0, 1, 0, 1] };
@@ -185,7 +185,7 @@ it("reuses exact code through the ordinary resident worker", () => {
     7, 7, 1, 3, 114, 117, 110, 0, 0, 10, 4, 1, 2, 0, 0x0b,
   );
   const name = new TextEncoder().encode("oxidevm.aarch64.mapped");
-  const member = Uint8Array.of(...run, 0, name.length + 9, name.length, ...name, 28, 0, 0, 0, 0x50, 0x04, 0x20, 0);
+  const member = Uint8Array.of(...run, 0, name.length + 9, name.length, ...name, 29, 0, 0, 0, 0x50, 0x04, 0x20, 0);
   const bytes = new Uint8Array(memory.buffer);
   bytes.set(run, 16);
   bytes.set(member, 64);
@@ -277,7 +277,7 @@ it.each([false, true])("settles ARM64 code accounting for a compiler failure or 
   const retire = () => { retired.setBigUint64(0, retired.getBigUint64(0, true) + 1n, true); return 0; };
   const name = new TextEncoder().encode("oxidevm.aarch64.mapped");
   const bytecode = (tag: number) => Uint8Array.of(0, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
-    0, name.length + 9, name.length, ...name, 28, 0, 0, 0, 0x50, 0x04, 0x20, 0,
+    0, name.length + 9, name.length, ...name, 29, 0, 0, 0, 0x50, 0x04, 0x20, 0,
     0, 3, 1, 120, tag);
   const address = (id: number) => 16 + (id - 1) * 64;
   for (const id of [1, 2, 3]) new Uint8Array(memory.buffer).set(bytecode(id), address(id));
