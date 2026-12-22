@@ -38,7 +38,10 @@ async function prune(): Promise<void> {
 }
 
 sw.addEventListener("install", event => { event.waitUntil(install().then(() => sw.skipWaiting())); });
-sw.addEventListener("activate", event => { event.waitUntil(prune().then(() => sw.clients.claim())); });
+// Activation must finish independently of running VMs. Claiming the open
+// frame can leave Gecko waiting for a worker that is reading the guest image.
+// Let the browser control the next navigation, including an offline reload.
+sw.addEventListener("activate", event => { event.waitUntil(prune()); });
 sw.addEventListener("fetch", event => {
   const url = new URL(event.request.url);
   if (!handledByShell(url, event.request.method, scope)) return;

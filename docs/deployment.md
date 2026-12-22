@@ -24,6 +24,13 @@ worker, Wasm, manifest and chunk URLs. Configure a restrictive CSP that permits
 the application's module workers, Wasm compilation and intended asset origins.
 Do not replace a missing isolation header with a browser security flag.
 
+The hosted runtime registers its versioned offline shell after the VM starts.
+On first installation the worker finishes caching without taking control of
+the current frame. The next navigation within that scope can use the offline
+shell. This keeps first-run image reads and database startup independent of
+service worker activation. The application still needs its own offline strategy
+for the editor and its assets.
+
 For Vite development, preserve the installed SDK's worker-relative URLs:
 
 ```ts
