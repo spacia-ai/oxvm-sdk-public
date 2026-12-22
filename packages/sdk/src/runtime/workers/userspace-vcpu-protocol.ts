@@ -11,13 +11,15 @@ import { decodeUserspaceJitTier, type UserspaceJitTier } from "../jit-tier-optio
  * `WebAssembly.Module` objects (standalone and linked Tier-1 batches) across vCPUs, and signals
  * `wake` whenever the primary worker must drain output, exits, or host requests.
  */
-export const USERSPACE_VCPU_PROTOCOL_VERSION = 3;
+export const USERSPACE_VCPU_PROTOCOL_VERSION = 4;
 
 const MAX_GUEST_CPUS = 8;
 const MAX_ERROR_NAME = 64;
 const MAX_SOURCE_LENGTH = 4_096;
 const MAX_MODULE_KEY_LENGTH = 128;
 const MAX_LINKED_MODULE_BYTES = 0xffff_ffff;
+export const MAX_SHARED_MODULE_DELTA_ENTRIES = 4_096;
+const MAX_LOG_INDEX = 0x7fff_ffff;
 
 export type UserspaceVcpuTarget = "x86_64" | "android-arm64";
 export type UserspaceVcpuFailurePhase = "instantiate" | "engine";
@@ -102,15 +104,42 @@ export interface UserspaceVcpuSharedModuleBatchCommand {
   readonly linkedBytes: number;
 }
 
+export type SharedModuleDeltaEntry =
+  | {
+      readonly kind: "standalone";
+      readonly key: string;
+      readonly module: WebAssembly.Module;
+    }
+  | {
+      readonly kind: "linked";
+      readonly keys: readonly string[];
+      readonly module: WebAssembly.Module;
+      readonly linkedBytes: number;
+    };
+
+export interface UserspaceVcpuSharedModuleDeltaCommand {
+  readonly version: typeof USERSPACE_VCPU_PROTOCOL_VERSION;
+  readonly type: "shared-module-delta";
+  readonly entries: readonly SharedModuleDeltaEntry[];
+  readonly nextIndex: number;
+}
+
 export type UserspaceVcpuCommand =
   | UserspaceVcpuAttach
   | UserspaceVcpuSharedModuleCommand
-  | UserspaceVcpuSharedModuleBatchCommand;
+  | UserspaceVcpuSharedModuleBatchCommand
+  | UserspaceVcpuSharedModuleDeltaCommand;
 
 export type UserspaceVcpuEvent =
   | { readonly version: typeof USERSPACE_VCPU_PROTOCOL_VERSION; readonly type: "started"; readonly vcpu: number }
   | { readonly version: typeof USERSPACE_VCPU_PROTOCOL_VERSION; readonly type: "detached"; readonly vcpu: number }
   | { readonly version: typeof USERSPACE_VCPU_PROTOCOL_VERSION; readonly type: "wake"; readonly vcpu: number }
+  | {
+      readonly version: typeof USERSPACE_VCPU_PROTOCOL_VERSION;
+      readonly type: "sync-modules";
+      readonly vcpu: number;
+      readonly fromIndex: number;
+    }
   | {
       readonly version: typeof USERSPACE_VCPU_PROTOCOL_VERSION;
       readonly type: "shared-module";
@@ -212,6 +241,24 @@ export function decodeUserspaceVcpuCommand(value: unknown): UserspaceVcpuCommand
       linkedBytes,
     };
   }
+  if (type === "shared-module-delta") {
+    exactKeys(message, ["version", "type", "entries", "nextIndex"]);
+    const nextIndex = integer(message["nextIndex"], "Userspace vCPU shared module index", 0, MAX_LOG_INDEX);
+    const rawEntries = message["entries"];
+    if (!Array.isArray(rawEntries) || rawEntries.length > MAX_SHARED_MODULE_DELTA_ENTRIES) {
+      throw protocol("Userspace vCPU shared module delta entries are invalid");
+    }
+    const entries = new Array<SharedModuleDeltaEntry>(rawEntries.length);
+    for (let index = 0; index < rawEntries.length; index += 1) {
+      entries[index] = decodeSharedModuleDeltaEntry(rawEntries[index]);
+    }
+    return {
+      version: USERSPACE_VCPU_PROTOCOL_VERSION,
+      type: "shared-module-delta",
+      entries,
+      nextIndex,
+    };
+  }
   throw protocol("Userspace vCPU command type is invalid");
 }
 
@@ -225,6 +272,11 @@ export function decodeUserspaceVcpuEvent(value: unknown): UserspaceVcpuEvent {
   if (type === "started" || type === "detached" || type === "wake") {
     exactKeys(message, ["version", "type", "vcpu"]);
     return { version: USERSPACE_VCPU_PROTOCOL_VERSION, type, vcpu };
+  }
+  if (type === "sync-modules") {
+    exactKeys(message, ["version", "type", "vcpu", "fromIndex"]);
+    const fromIndex = integer(message["fromIndex"], "Userspace vCPU sync index", 0, MAX_LOG_INDEX);
+    return { version: USERSPACE_VCPU_PROTOCOL_VERSION, type, vcpu, fromIndex };
   }
   if (type === "shared-module") {
     exactKeys(message, ["version", "type", "vcpu", "key", "module"]);
@@ -289,6 +341,39 @@ function decodeSharedModuleBatchKeys(value: unknown): readonly string[] {
     keys[index] = key;
   }
   return keys;
+}
+
+function decodeSharedModuleDeltaEntry(value: unknown): SharedModuleDeltaEntry {
+  const entry = record(value, "Userspace vCPU shared module delta entry");
+  const kind = string(entry["kind"], "Userspace vCPU shared module delta kind");
+  if (kind === "standalone") {
+    exactKeys(entry, ["kind", "key", "module"]);
+    const key = string(entry["key"], "Userspace vCPU shared module key");
+    if (key.length === 0 || key.length > MAX_MODULE_KEY_LENGTH) {
+      throw protocol("Userspace vCPU shared module key is invalid");
+    }
+    const { module } = entry;
+    if (!(module instanceof WebAssembly.Module)) {
+      throw protocol("Userspace vCPU shared module payload is invalid");
+    }
+    return { kind: "standalone", key, module };
+  }
+  if (kind === "linked") {
+    exactKeys(entry, ["kind", "keys", "module", "linkedBytes"]);
+    const keys = decodeSharedModuleBatchKeys(entry["keys"]);
+    const { module } = entry;
+    if (!(module instanceof WebAssembly.Module)) {
+      throw protocol("Userspace vCPU shared module batch payload is invalid");
+    }
+    const linkedBytes = integer(
+      entry["linkedBytes"],
+      "Userspace vCPU shared module batch length",
+      8,
+      MAX_LINKED_MODULE_BYTES,
+    );
+    return { kind: "linked", keys, module, linkedBytes };
+  }
+  throw protocol("Userspace vCPU shared module delta kind is invalid");
 }
 
 function protocol(message: string): VMError {

@@ -173,6 +173,28 @@ Firefox; WebKit and Safari refuse them with a typed error.
 
 ## Preview host
 
+Form submissions and same-origin fetch requests use the session's preview
+worker. When a browser omits the request stream, the worker obtains a
+browser-managed blob before opening the guest connection. It checks the
+declared length when present and the actual byte count in every such case.
+Up to four blob reads may be outstanding per worker. Each caller waits at
+most 30 seconds. A native read that outlives its caller retains its slot
+until it settles. Without a length header, the browser may spool the whole
+upload before the worker can enforce the 16 MiB forwarding limit.
+
+The fallback keeps the original bytes and content type. It does not retry
+a submission. The response header `X-OxideVM-Preview-Error` distinguishes
+`request-body-large` (413), `request-body-invalid` and `request-body-cancelled`
+(400), `request-body-timeout` (408), `request-body-busy` (503), and
+`request-body-unsupported` (501). Browsers with request streams keep the
+existing backpressure and network-worker size check.
+
+On per-session hosts, some browsers omit the origin of a native POST
+navigation. The worker restores just the origin when the browser supplies
+an HTTP(S) referrer from that exact session and no conflicting fetch
+metadata. It leaves explicit origins, including `null`, untouched. Missing
+or foreign referrers, shared hosts and script requests get no substitute.
+
 Copy the SDK's packaged preview assets to a distinct host. `index.html`,
 `bootstrap.js`, `sw.js`, `websocket.js` and `location.js` form one versioned
 transport. The packaged `headers.json` is the authoritative hosting header

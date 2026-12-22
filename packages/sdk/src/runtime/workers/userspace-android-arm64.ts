@@ -8,6 +8,7 @@ import {
   decodeArm64CompilationProfile, type Arm64CompilationProfile, type Arm64CompilerTiming,
 } from "../protocol/userspace-arm64-compilation.js";
 import { JitCompilerClient, browserJitCompilerHost, type JitCompilerHost } from "./control/jit-compiler-client.js";
+import { JitCompileGovernor } from "./control/jit-compile-governor.js";
 import type { JitCodeUnit } from "./control/jit-code-budget.js";
 import { type SharedCompiledModuleCache, wasmModuleContentKey } from "./userspace-vcpu-protocol.js";
 import type { JitTranslatorClient } from "./control/jit-translator-client.js";
@@ -33,16 +34,21 @@ const FAST_SYSCALL_CHAIN_MILLISECONDS = 4;
 const BUDGET_RENEWAL_MIN_PERMITTED = 1_000_000;
 const BUDGET_RENEWAL_MILLISECONDS = 8;
 const MAX_INTERPRETER_STEPS = 4_096;
-/** Maximum resident table dispatches before checking `resultReady()` so hot Tier-1 loops install
- *  newly compiled Tier-2 modules promptly (zero effect on looping Tier-2 blocks, which retire
- *  millions of instructions in 1 dispatch). */
+/** Maximum resident table dispatches while background compiles are in flight so hot Tier-1 loops
+ *  install newly compiled Tier-2 modules promptly. */
 const RESIDENT_DISPATCH_SLICE = 4_096;
-const RESULT_READY_YIELD_MILLISECONDS = 1;
+/** Larger resident dispatch slice when no compiler batches are pending or ready, avoiding
+ *  unnecessary JS round-trips during warm syscall/event-loop bursts. */
+const RESIDENT_DISPATCH_IDLE_SLICE = 32_768;
+/** Minimum slice duration (ms) before yielding early while running translated ARM64 JIT code.
+ *  `hasDeliveredResults()` settles already-received batches inline without yielding; keeping a
+ *  2 ms yield floor balances Run 1/2 Tier-2 installation latency against Run 3 yield overhead. */
+const RESULT_READY_JIT_YIELD_MILLISECONDS = 2;
+/** Minimum slice duration (ms) before yielding early while stuck interpreting pending translations. */
+const RESULT_READY_INTERPRETED_YIELD_MILLISECONDS = 1;
 const MAX_COMPILER_MEMBERS = 64;
-const MAX_IN_FLIGHT_REQUESTS = 3;
-const MIN_IDLE_BATCH = 32;
-const MIN_PIPELINED_BATCH = 48;
 const IDLE_SEAL_MILLISECONDS = 0.4;
+const ELEVATED_REUSE_TRIM_BYTES = 4 * 1024 * 1024;
 const SELECTED_TRANSLATION = 0x8000_0000;
 const CONTINUE = 0;
 const TRACE_EDGE_MISS = 12;
@@ -66,9 +72,13 @@ function enableDirectPageCache(instance: WebAssembly.Instance, direction: "read"
 interface CompilerRequest {
   readonly ids: readonly number[];
   readonly compilerId: number;
+  readonly wasmBytes: number;
   readonly estimatedBytes: number;
-  readonly submittedAt: number | undefined;
+  readonly submittedAt: number;
+  readonly timingSubmittedAt: number | undefined;
   readonly sources: readonly Uint8Array[] | undefined;
+  readonly sharedKeys: readonly string[] | undefined;
+  readonly linkedBytes: number | null;
 }
 
 function androidProfileVersion(instance: Pick<WebAssembly.Instance, "exports">): number {
@@ -95,6 +105,7 @@ export function assertAndroidCheckpointSupport(instance: Pick<WebAssembly.Instan
 /** Runs bounded ARM64 actions inside the existing Userspace execution worker. */
 export class AndroidArm64Execution {
   readonly #compiler: JitCompilerClient;
+  readonly #governor = new JitCompileGovernor();
   readonly #translator: JitTranslatorClient | undefined;
   readonly #canOffload: boolean;
   #offloadEnabled = false;
@@ -127,6 +138,7 @@ export class AndroidArm64Execution {
   #pendingSince: number | undefined;
   #scope = 0;
   #contextView: DataView | undefined;
+  #lastActionInterpreted = false;
 
   constructor(
     binding: EngineBinding & { readonly core: Core },
@@ -160,6 +172,21 @@ export class AndroidArm64Execution {
 
   resultReady(): boolean {
     return this.#compiler.resultReady() || this.#translator?.resultReady() === true;
+  }
+
+  /** Whether compiled results are already buffered in JS memory and can settle inline without yielding. */
+  hasDeliveredResults(): boolean {
+    return this.#compiler.hasResults() || this.#translator?.hasResults() === true;
+  }
+
+  /** Dual-threshold slice yield policy matching x86-64: settle promptly while interpreting pending
+   *  translations, but avoid fragmenting hot JIT slices every 1 ms on background compile storms. */
+  shouldYieldForCompiledModule(sliceMilliseconds: number): boolean {
+    if (!this.resultReady()) return false;
+    const threshold = this.#lastActionInterpreted
+      ? RESULT_READY_INTERPRETED_YIELD_MILLISECONDS
+      : RESULT_READY_JIT_YIELD_MILLISECONDS;
+    return sliceMilliseconds >= threshold;
   }
 
   /** Attaches or detaches a cross-vCPU shared compiled-module cache (ADR 0032 SMP). */
@@ -238,6 +265,7 @@ export class AndroidArm64Execution {
     }
     this.#requests.clear();
     this.#inFlightIds.clear();
+    this.#governor.reset();
     this.#clearCompiled();
   }
 
@@ -263,6 +291,8 @@ export class AndroidArm64Execution {
     const runStarted = performance.now();
     let settled = false;
     let totalRetired = 0;
+    let sliceInterpreted = 0n;
+    let sliceTranslated = 0n;
     let dispatch = 0;
     let fastSyscalls = 0;
     let context = 0;
@@ -283,6 +313,7 @@ export class AndroidArm64Execution {
       if (context === 0) context = this.#call("context_ptr");
       const start = this.#context(context).getBigUint64(RETIRED, true);
       let before = start;
+      let secondaryPendingInstallRetry = false;
       for (; ; ) {
         dispatch += 1;
         const remaining = permitted - Number(before - start);
@@ -294,16 +325,23 @@ export class AndroidArm64Execution {
         let prefix: bigint | undefined;
         let tier: 1 | 2 | undefined;
         let resident: ResidentDispatch | undefined;
+        let settledSecondaryPending = false;
         try {
           const selection = this.#call("interpret_until_translation", remaining, this.#tier);
           status = selection;
           if (selection >= SELECTED_TRANSLATION) {
+            secondaryPendingInstallRetry = false;
             const id = selection - SELECTED_TRANSLATION;
             prefix = this.#context(context).getBigUint64(RETIRED, true) - before;
             if (prefix < 0n || prefix >= BigInt(remaining)) throw new VMError("PROTOCOL_ERROR", "ARM64 dispatch has no remaining instruction budget");
             const translatedBudget = remaining - Number(prefix);
             if (this.#resident !== undefined) {
-              const sliceLimit = Math.min(RESIDENT_DISPATCH_SLICE, MAX_ARM64_DISPATCHES_PER_ACTION - dispatch + 1);
+              const dispatchCap = this.#requests.size === 0
+                && this.#stagedPending.length === 0
+                && !this.hasDeliveredResults()
+                ? RESIDENT_DISPATCH_IDLE_SLICE
+                : RESIDENT_DISPATCH_SLICE;
+              const sliceLimit = Math.min(dispatchCap, MAX_ARM64_DISPATCHES_PER_ACTION - dispatch + 1);
               resident = this.#resident.run(context, translatedBudget, this.#tier, id, sliceLimit);
               status = resident.status;
               dispatch += resident.dispatches - 1;
@@ -318,13 +356,34 @@ export class AndroidArm64Execution {
               tier = finished;
             }
           } else if (status === CONTINUE && this.#context(context).getBigUint64(RETIRED, true) === before) {
-            // Submission retires no work. Advance until a real guest boundary while it compiles.
-            status = this.#call("interpret", Math.min(remaining, MAX_INTERPRETER_STEPS));
+            // Secondary vCPUs install shared-catalog hits synchronously (zero compile via
+            // `SecondarySharedModules`), so settle pending inline translations immediately instead
+            // of burning interpreter steps before re-dispatching.
+            if (
+              this.#smpVcpu !== undefined
+              && this.#smpVcpu > 0
+              && !secondaryPendingInstallRetry
+              && (this.#stagedPending.length > 0 || this.#context(context).getUint32(INLINE_PENDING, true) > 0)
+            ) {
+              settledSecondaryPending = true;
+              secondaryPendingInstallRetry = true;
+            } else {
+              secondaryPendingInstallRetry = false;
+              // Submission retires no work. Advance until a real guest boundary while it compiles.
+              status = this.#call("interpret", Math.min(remaining, MAX_INTERPRETER_STEPS));
+            }
+          } else {
+            secondaryPendingInstallRetry = false;
           }
         } finally {
           if (this.#smpVcpu !== undefined) {
             callUserspaceU32(this.#binding.instance, "oxidevm_userspace_vcpu_exit_guest", this.#smpVcpu);
           }
+        }
+        if (settledSecondaryPending) {
+          this.#submitCompilation(true);
+          this.#settleCompilation();
+          if (dispatch < MAX_ARM64_DISPATCHES_PER_ACTION) continue;
         }
         const isBoundary = status !== CONTINUE && status !== TRACE_EDGE_MISS;
         const after = this.#context(context).getBigUint64(RETIRED, true);
@@ -342,17 +401,31 @@ export class AndroidArm64Execution {
           if (resident.tier1 + resident.tier2 + resident.interpreted !== retired - interpretedPrefix) {
             throw new VMError("PROTOCOL_ERROR", "ARM64 resident dispatch returned inconsistent retirement counts");
           }
-          this.#retired[0] += interpretedPrefix + resident.interpreted;
+          const stepInterpreted = interpretedPrefix + resident.interpreted;
+          const stepTranslated = resident.tier1 + resident.tier2;
+          this.#retired[0] += stepInterpreted;
           this.#retired[1] += resident.tier1;
           this.#retired[2] += resident.tier2;
+          sliceInterpreted += stepInterpreted;
+          sliceTranslated += stepTranslated;
         } else {
           this.#retired[0] += interpretedPrefix;
+          sliceInterpreted += interpretedPrefix;
           if (tier !== undefined) {
-            this.#retired[tier] += retired - interpretedPrefix;
+            const stepTranslated = retired - interpretedPrefix;
+            this.#retired[tier] += stepTranslated;
+            sliceTranslated += stepTranslated;
           }
         }
+        this.#lastActionInterpreted = retired === 0n || sliceInterpreted > sliceTranslated;
+        if (this.hasDeliveredResults()) {
+          this.#settleCompilation();
+        }
+        const yieldThreshold = this.#lastActionInterpreted
+          ? RESULT_READY_INTERPRETED_YIELD_MILLISECONDS
+          : RESULT_READY_JIT_YIELD_MILLISECONDS;
         const readyYield = this.resultReady()
-          && performance.now() - runStarted >= RESULT_READY_YIELD_MILLISECONDS;
+          && performance.now() - runStarted >= yieldThreshold;
         // Renew large ADR 0013 resync-capped budgets inside one action while keeping exact
         // `execution_budget` resync/preemption/signal checks at every segment boundary.
         if (!isBoundary && Number(retired) === remaining && permitted >= BUDGET_RENEWAL_MIN_PERMITTED
@@ -418,7 +491,22 @@ export class AndroidArm64Execution {
   }
 
   #submitCompilation(forceFlush: boolean): void {
-    while (this.#requests.size < MAX_IN_FLIGHT_REQUESTS) {
+    const meter = this.#binding.core.jitCode;
+    const budgetBytes = meter.budget?.budgetBytes;
+    const deadRatio = budgetBytes !== undefined && budgetBytes > 0 ? meter.deadBytes / budgetBytes : 0;
+    for (; ; ) {
+      let oldestSubmittedAt: number | undefined;
+      for (const req of this.#requests.values()) {
+        oldestSubmittedAt = oldestSubmittedAt === undefined
+          ? req.submittedAt
+          : Math.min(oldestSubmittedAt, req.submittedAt);
+      }
+      const pacing = this.#governor.evaluate(this.#requests.size, oldestSubmittedAt, deadRatio);
+      if (pacing.shouldTrimReuse) {
+        this.#reuse?.trimTo(ELEVATED_REUSE_TRIM_BYTES);
+      }
+      if (!forceFlush && !pacing.allowSubmit) return;
+      if (this.#requests.size >= pacing.maxInFlight) return;
       const scanLimit = this.#batched ? MAX_COMPILER_MEMBERS : 1;
       const pendingIds = this.#fillStagedPending(scanLimit);
       const firstId = pendingIds[0];
@@ -435,8 +523,8 @@ export class AndroidArm64Execution {
         const now = performance.now();
         this.#pendingSince ??= now;
         if (this.#requests.size > 0) {
-          if (pendingIds.length < MIN_PIPELINED_BATCH) return;
-        } else if (pendingIds.length < MIN_IDLE_BATCH && now - this.#pendingSince < IDLE_SEAL_MILLISECONDS) {
+          if (pendingIds.length < pacing.minPipelinedBatch) return;
+        } else if (pendingIds.length < pacing.minIdleBatch && now - this.#pendingSince < IDLE_SEAL_MILLISECONDS) {
           return;
         }
       }
@@ -490,16 +578,26 @@ export class AndroidArm64Execution {
       }
       const submittedIds = linked === undefined ? [headId] : ids;
       const bytes = linked ?? first;
+      const linkedBytes = linked === undefined ? null : linked.byteLength;
+      const sharedKeys = this.#sharedModules === undefined
+        ? undefined
+        : linked === undefined
+          ? [wasmModuleContentKey(first)]
+          : modules.map(member => wasmModuleContentKey(member));
       // The compiler transfer detaches the standalone module's buffer. Skip caching multi-member
       // linked batches in the 8 MiB standalone LRU so each single member does not pin an entire
       // linked batch instance and churn eviction across hundreds of MiB of unique PC-bound regions.
       const sources = this.#reuse === undefined || linked !== undefined ? undefined : [first.slice()];
       const meter = this.#binding.core.jitCode;
-      const estimatedBytes = meter.estimate(bytes.byteLength);
+      const wasmBytes = bytes.byteLength;
+      const estimatedBytes = meter.estimate(wasmBytes);
       const timing = this.#compilerTiming;
-      const submittedAt = timing === undefined ? undefined : performance.now();
+      const submittedAt = performance.now();
+      const timingSubmittedAt = timing === undefined ? undefined : submittedAt;
       this.#reuse?.trimFor(estimatedBytes);
-      if (meter.admit(estimatedBytes) !== null) {
+      const refusal = meter.admit(estimatedBytes);
+      if (refusal !== null) {
+        if (refusal === "unreclaimed-code") this.#governor.recordUnreclaimedRefusal();
         for (const rejected of submittedIds) this.#discard(rejected);
         return;
       }
@@ -516,7 +614,17 @@ export class AndroidArm64Execution {
       }
       if (timing !== undefined) timing.submittedUnits += 1;
       for (const submitted of submittedIds) this.#inFlightIds.add(submitted);
-      this.#requests.set(compilerId, { ids: submittedIds, compilerId, estimatedBytes, submittedAt, sources });
+      this.#requests.set(compilerId, {
+        ids: submittedIds,
+        compilerId,
+        wasmBytes,
+        estimatedBytes,
+        submittedAt,
+        timingSubmittedAt,
+        sources,
+        sharedKeys,
+        linkedBytes,
+      });
     }
   }
 
@@ -573,9 +681,12 @@ export class AndroidArm64Execution {
         continue;
       }
       const rawBytes = reply.linkedBytes ?? reply.members[0]?.artifact.moduleLength ?? 0;
+      this.#governor.recordCompile(rawBytes, reply.compileMilliseconds);
       const estimatedBytes = meter.estimate(rawBytes);
       this.#reuse?.trimFor(estimatedBytes);
-      if (meter.admit(estimatedBytes) !== null) {
+      const refusal = meter.admit(estimatedBytes);
+      if (refusal !== null) {
+        if (refusal === "unreclaimed-code") this.#governor.recordUnreclaimedRefusal();
         for (const [index, id] of ids.entries()) if (live[index] === true) this.#discard(id);
         continue;
       }
@@ -640,10 +751,13 @@ export class AndroidArm64Execution {
       this.#requests.delete(reply.id);
       for (const id of request.ids) this.#inFlightIds.delete(id);
       meter.releaseReservation(request.estimatedBytes);
+      if (reply.kind === "compiled") {
+        this.#governor.recordCompile(request.wasmBytes, reply.compileMilliseconds);
+      }
       const timing = this.#compilerTiming;
-      if (timing !== undefined && request.submittedAt !== undefined) {
+      if (timing !== undefined && request.timingSubmittedAt !== undefined) {
         timing.settledUnits += 1;
-        timing.submitToSettlementMilliseconds += Math.max(0, performance.now() - request.submittedAt);
+        timing.submitToSettlementMilliseconds += Math.max(0, performance.now() - request.timingSubmittedAt);
         if (reply.kind === "compiled") {
           timing.compiledUnits += 1;
           timing.workerMilliseconds += reply.compileMilliseconds;
@@ -675,6 +789,18 @@ export class AndroidArm64Execution {
         });
         if (degradation !== undefined) console.warn("OxideVM JIT degraded", jitDegradationWarning("userspace", degradation));
         continue;
+      }
+      if (this.#sharedModules !== undefined && request.sharedKeys !== undefined) {
+        if (request.linkedBytes !== null && request.sharedKeys.length >= 2) {
+          this.#sharedModules.publishLinkedBatch?.(
+            request.sharedKeys,
+            reply.module,
+            request.linkedBytes,
+          );
+        } else {
+          const only = request.sharedKeys[0];
+          if (only !== undefined) this.#sharedModules.publishKey(only, reply.module);
+        }
       }
       this.#syncBindingScope();
       const { instance, members } = compiled;

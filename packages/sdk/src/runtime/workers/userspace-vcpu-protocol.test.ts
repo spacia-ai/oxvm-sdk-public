@@ -177,5 +177,47 @@ describe("Userspace ADR 0032 vCPU worker protocol & CPU sizing", () => {
       errorName: "Error",
       reason: "bad",
     })).toThrow(expect.objectContaining({ code: "PROTOCOL_ERROR" }));
+
+    expect(decodeUserspaceVcpuEvent({
+      version: USERSPACE_VCPU_PROTOCOL_VERSION,
+      type: "sync-modules",
+      vcpu: 2,
+      fromIndex: 12,
+    })).toEqual({
+      version: USERSPACE_VCPU_PROTOCOL_VERSION,
+      type: "sync-modules",
+      vcpu: 2,
+      fromIndex: 12,
+    });
+    expect(() => decodeUserspaceVcpuEvent({
+      version: USERSPACE_VCPU_PROTOCOL_VERSION,
+      type: "sync-modules",
+      vcpu: 2,
+      fromIndex: -1,
+    })).toThrow(expect.objectContaining({ code: "PROTOCOL_ERROR" }));
+
+    expect(decodeUserspaceVcpuCommand({
+      version: USERSPACE_VCPU_PROTOCOL_VERSION,
+      type: "shared-module-delta",
+      entries: [
+        { kind: "standalone", key, module },
+        { kind: "linked", keys: [key, key2], module, linkedBytes: 64 },
+      ],
+      nextIndex: 2,
+    })).toEqual({
+      version: USERSPACE_VCPU_PROTOCOL_VERSION,
+      type: "shared-module-delta",
+      entries: [
+        { kind: "standalone", key, module },
+        { kind: "linked", keys: [key, key2], module, linkedBytes: 64 },
+      ],
+      nextIndex: 2,
+    });
+    expect(() => decodeUserspaceVcpuCommand({
+      version: USERSPACE_VCPU_PROTOCOL_VERSION,
+      type: "shared-module-delta",
+      entries: [{ kind: "unknown", key, module }],
+      nextIndex: 1,
+    })).toThrow(expect.objectContaining({ code: "PROTOCOL_ERROR" }));
   });
 });

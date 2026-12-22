@@ -149,7 +149,9 @@ export class Arm64ResidentDispatcher {
       || !validCount(dispatches, maxDispatches) || dispatches === 0
       || tier1 + tier2 + interpreted > budget
       || (ceiling === 1 && tier2 !== 0)) {
-      throw new VMError("PROTOCOL_ERROR", "ARM64 resident dispatcher did not settle its translation", { id });
+      throw new VMError("PROTOCOL_ERROR", "ARM64 resident dispatcher did not settle its translation", {
+        id, status, tier1, tier2, interpreted, dispatches, budget, maxDispatches, ceiling,
+      });
     }
     this.#workerCalls += 1;
     this.#memberDispatches += dispatches;

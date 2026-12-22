@@ -31,7 +31,8 @@ beforeAll(async () => {
 async function mountedRuntime(): Promise<TestRuntime> {
   const runtime = await instantiateRuntime(userspaceModule, "run-loop-core-test", { kind: "disabled" }, "immediate");
   runtimes.push(runtime);
-  mountTestRuntime(runtime, 1);
+  // Tier 2 keeps the 320-action fake-clock slices well within Vitest's timeout even at ACTION_STEPS_MAX.
+  mountTestRuntime(runtime, 2);
   return runtime;
 }
 

@@ -25,11 +25,34 @@ export interface RequestFacts {
   readonly client: { readonly frameType: string; readonly ancestorOrigins?: unknown } | undefined;
 }
 
+function ownPage(referrer: string, origin: string): boolean {
+  if (!URL.canParse(referrer)) return false;
+  const page = new URL(referrer);
+  return (page.protocol === "https:" || page.protocol === "http:") && page.origin === origin;
+}
+
+/** Firefox can omit Origin on a native POST even when the browser supplied
+ * the submitting page's same-origin referrer. Restore only that origin for
+ * isolated sessions. Never substitute the target URL or forward a page path. */
+export function previewRequestHeaders(
+  request: Pick<Request, "headers" | "method" | "mode" | "destination" | "referrer">,
+  sessionOrigin: string | null,
+): [string, string][] {
+  const headers = [...request.headers].filter(([name]) => name.toLowerCase() !== "host");
+  const site = request.headers.get("sec-fetch-site");
+  if (sessionOrigin !== null && request.method === "POST" && request.mode === "navigate" &&
+      (request.destination === "document" || request.destination === "iframe" || request.destination === "frame") &&
+      !request.headers.has("origin") && (site === null || site === "same-origin") && ownPage(request.referrer, sessionOrigin)) {
+    headers.push(["origin", sessionOrigin]);
+  }
+  return headers;
+}
+
 export function requestClient(facts: RequestFacts, origin: string, parent: string | null): RequestClient {
   const navigate = facts.navigate;
   if (navigate) {
     const frame = facts.destination === "iframe" || facts.destination === "frame" ? "nested" : facts.destination === "document" ? "top" : "none";
-    const own = URL.canParse(facts.referrer) && new URL(facts.referrer).origin === origin;
+    const own = ownPage(facts.referrer, origin);
     return { frame, ancestor: frame === "nested" && own ? parent ?? origin : null, navigate };
   }
   const client = facts.client;

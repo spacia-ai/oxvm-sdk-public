@@ -358,4 +358,35 @@ describe("JIT compiler protocol", () => {
       extra: true,
     })).toThrow();
   });
+
+  it("distributes concurrent compiles across two parallel workers and isolates single-worker failure", () => {
+    const { host, compilers } = harness();
+    const client = new JitCompilerClient({ ...host, workerCount: 2 });
+    expect(client.hasIdleWorker()).toBe(true);
+
+    const first = client.submit(moduleBytes());
+    expect(compilers).toHaveLength(1);
+    expect(client.hasIdleWorker()).toBe(true);
+
+    const second = client.submit(moduleBytes());
+    expect(compilers).toHaveLength(2);
+    expect(client.hasIdleWorker()).toBe(false);
+    expect(client.inFlight).toBe(2);
+
+    const worker0 = compilers[0];
+    const worker1 = compilers[1];
+    if (worker0 === undefined || worker1 === undefined) throw new Error("expected 2 workers");
+    // Both workers share one ready counter so resultReady() wakes on either completion.
+    expect(worker0.ready).toBe(worker1.ready);
+
+    // Crashing worker 0 abandons only worker 0's compile while worker 1 still finishes cleanly.
+    worker0.crash();
+    worker1.answer(second, 1);
+    const results = client.take();
+    expect(results).toHaveLength(2);
+    expect(results[0]).toEqual({ kind: "abandoned", id: first, reason: "worker-failure" });
+    expect(results[1]).toMatchObject({ kind: "compiled", id: second });
+    expect(client.inFlight).toBe(0);
+    expect(client.unavailable).toBeNull();
+  });
 });

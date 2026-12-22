@@ -455,3 +455,38 @@ it("renews large resync-capped ARM64 execution budgets inside one action", () =>
     execution.dispose();
   }
 });
+
+it("uses a 1ms compiled-module yield threshold when compiled results are ready", () => {
+  const context = 256;
+  const memory = new WebAssembly.Memory({ initial: 33 });
+  const retired = new DataView(memory.buffer, context + 264, 8);
+  const select = vi.fn((remaining: number) => {
+    retired.setBigUint64(0, retired.getBigUint64(0, true) + BigInt(remaining), true);
+    return 0;
+  });
+  const finish = vi.fn(() => 1);
+  const exports = engineExports({
+    execution_budget: (steps: number) => steps,
+    context_ptr: () => context,
+    interpret_until_translation: select,
+    finish_translation: finish,
+    pending_translation: () => 0,
+    pending_after: () => 0,
+  });
+  const core = createCore(exports, memory, "android-dual-yield", 4 * 1024 * 1024);
+  const execution = new AndroidArm64Execution({ instance: { exports }, core, memory }, 2, false);
+  const readySpy = vi.spyOn(execution, "resultReady").mockReturnValue(true);
+  try {
+    // Initially interpreting -> yields at 1ms.
+    execution.run(10);
+    expect(execution.shouldYieldForCompiledModule(0.5)).toBe(false);
+    expect(execution.shouldYieldForCompiledModule(1)).toBe(true);
+
+    // When `resultReady()` is false -> never yields.
+    readySpy.mockReturnValue(false);
+    expect(execution.shouldYieldForCompiledModule(20)).toBe(false);
+  } finally {
+    readySpy.mockRestore();
+    execution.dispose();
+  }
+});

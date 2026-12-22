@@ -52,6 +52,12 @@ export class Arm64CodeReuse {
     while (this.#meter.overEvictionTarget(incoming) && this.#dropOldest()) { /* Release cached code first. */ }
   }
 
+  /** Bounds cached reuse bytes to at most `targetBytes` under elevated compile/GC pressure. */
+  trimTo(targetBytes: number): void {
+    const cap = Math.max(0, targetBytes);
+    while (this.#bytes > cap && this.#dropOldest()) { /* Shed oldest cached units first. */ }
+  }
+
   clear(): void {
     for (const key of this.#entries.keys()) this.#drop(key);
   }

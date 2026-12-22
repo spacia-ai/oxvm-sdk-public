@@ -11,7 +11,7 @@ import {
   INLINE_SERVICE_MILLISECONDS,
   NON_INTERACTIVE_ACTION_MILLISECONDS,
   newOutputEndsSlice,
-  nextActionSteps,
+  nextActionStepsAfterTurn,
   runSliceMilliseconds,
 } from "./userspace-run-slices.js";
 import { shouldServicePendingWork } from "./userspace-service.js";
@@ -94,12 +94,12 @@ function runSliceActions(active: RuntimeState, ports: UserspaceSlicePorts, slice
     sliceGuestRetired += turn.retired;
     const trueBoundary = active.pendingResult.kind !== "step-limit" && active.pendingResult.kind !== "native-yield";
     slice.now = ports.now();
-    // Only an action that used up its budget says how fast the guest runs.
-    active.actionSteps = nextActionSteps(
+    const actionElapsed = slice.now - actionStarted;
+    active.actionSteps = nextActionStepsAfterTurn(
       active.actionSteps,
-      active.actionRetired > 0
-        ? { instructions: active.actionRetired, milliseconds: slice.now - actionStarted }
-        : undefined,
+      active.actionRetired,
+      actionElapsed,
+      trueBoundary,
       actionTargetMilliseconds,
     );
     const elapsed = slice.now - slice.started;
@@ -110,8 +110,7 @@ function runSliceActions(active: RuntimeState, ports: UserspaceSlicePorts, slice
       : active.pendingResult.kind !== "native-yield"
         && (active.androidExecution !== undefined
           ? sliceGuestRetired >= COMPILED_MODULE_YIELD_MIN_INSTRUCTIONS
-            && elapsed >= 1
-            && active.androidExecution.resultReady()
+            && active.androidExecution.shouldYieldForCompiledModule(elapsed)
           : active.jitRuntime.yieldForCompiledModule(active.core, elapsed)) ? "compiled-module"
       : newOutputEndsSlice(active, interactive) ? "interactive-output" : undefined;
     if (end === undefined && !trueBoundary) {

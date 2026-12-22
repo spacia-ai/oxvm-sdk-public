@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import type { SiteAccess } from "../site-access";
-import { cookieRefusalHeader, disconnectedPage, frameAncestors, movedPage, isParentOrigin, pageContentSecurityPolicy, startingPage, unavailableResponse, upstreamFailedResponse, upstreamFailure, upstreamLateResponse, unsupportedRequestBodyResponse } from "./policy";
+import { cookieRefusalHeader, disconnectedPage, frameAncestors, movedPage, isParentOrigin, pageContentSecurityPolicy, startingPage, unavailableResponse, upstreamFailedResponse, upstreamFailure, upstreamLateResponse, requestBodyFailureResponse } from "./policy";
 
 const NONE: SiteAccess = { kind: "none" };
 
@@ -34,12 +34,17 @@ describe("preview page content security policy", () => {
 });
 
 describe("preview worker policy", () => {
-  it("explicitly refuses unsupported uploads while retaining preview isolation", () => {
-    const response = unsupportedRequestBodyResponse("https://p.example");
-    expect(response.status).toBe(501);
-    expect(response.headers.get("x-oxidevm-preview-error")).toBe("request-body-unsupported");
-    expect(response.headers.get("cross-origin-embedder-policy")).toBe("require-corp");
-    expect(response.headers.get("content-security-policy")).toContain("frame-ancestors 'self' https://p.example");
+  it("keeps every rejected upload isolated and differentiates the failure", () => {
+    for (const [reason, status] of [
+      ["unsupported", 501], ["invalid", 400], ["cancelled", 400],
+      ["timeout", 408], ["busy", 503], ["large", 413],
+    ] as const) {
+      const response = requestBodyFailureResponse("https://p.example", reason);
+      expect(response.status).toBe(status);
+      expect(response.headers.get("x-oxidevm-preview-error")).toBe(`request-body-${reason}`);
+      expect(response.headers.get("cross-origin-embedder-policy")).toBe("require-corp");
+      expect(response.headers.get("content-security-policy")).toContain("frame-ancestors 'self' https://p.example");
+    }
   });
   it("lets only the session's parent frame proxied pages", () => {
     expect(pageContentSecurityPolicy("http://127.0.0.1:4173", NONE)).toContain("frame-ancestors 'self' http://127.0.0.1:4173;");
