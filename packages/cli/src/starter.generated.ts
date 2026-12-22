@@ -1,7 +1,7 @@
 // Generated from immutable, independently authenticated release inputs.
 export const starterRelease: unknown = {
   "schemaVersion": 2,
-  "sdkVersion": "0.0.52",
+  "sdkVersion": "0.0.53",
   "engineRelease": "d78fdf94c276449b29349249314e1f583fd39844a28c804d0156c5a23d6a9c76",
   "engineCompliance": {
     "url": "https://cdn.oxvm.dev/engine/d78fdf94c276449b29349249314e1f583fd39844a28c804d0156c5a23d6a9c76/compliance/d8a80dd64e0639996fc51e93fdd2df1c6b4ea6ddebf5c9484c2ff373bae57921/compliance.json",
