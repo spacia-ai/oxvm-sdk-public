@@ -3,16 +3,16 @@
 // its one session; the shared address (ADR 0015) serves the session that attached last. Keeper
 // documents attach the network transport; every same-origin request outside /__oxidevm/ is
 // proxied to the guest listener through the transport of its page's session.
-import { requestClient, type RequestClient } from "./worker/client-context";
+import { previewRequestHeaders, requestClient, type RequestClient } from "./worker/client-context";
 import { HtmlInjector, pageScripts } from "./worker/html-injector";
 import {
   cookieRefusalHeader, disconnectedPage, isParentOrigin, movedPage, PAGE_REFERRER_POLICY, pageContentSecurityPolicy, startingPage, unavailableResponse,
-  upstreamFailure, upstreamLateResponse, unsupportedRequestBodyResponse,
+  upstreamFailure, upstreamLateResponse, requestBodyFailureResponse,
 } from "./worker/policy";
 import { decodeSiteAccess } from "./site-access";
 import { SessionRegistry, workerScope, type SessionStore } from "./worker/sessions";
 import { HEAD_WAIT_MS, isKeeperDocument, RequestInbox, SessionTransport, type KeeperDirectory } from "./worker/transport";
-import { previewRequestBody } from "./worker/request-body";
+import { previewRequestBody, PreviewBodyError } from "./worker/request-body";
 
 const scopeValue: unknown = globalThis;
 if (!(scopeValue instanceof ServiceWorkerGlobalScope)) throw new TypeError("preview Service Worker requires worker scope");
@@ -21,7 +21,8 @@ const SESSION = /^[a-f0-9]{32}$/;
 const BOOTSTRAP_PREFIX = "/__oxidevm/";
 const SESSION_CACHE = "oxidevm-preview-session";
 
-const registry = new SessionRegistry(workerScope(scope.location.hostname), (session) => new SessionTransport(session, keeperDirectory()), sessionStore());
+const previewScope = workerScope(scope.location.hostname);
+const registry = new SessionRegistry(previewScope, (session) => new SessionTransport(session, keeperDirectory()), sessionStore());
 
 scope.addEventListener("install", (event) => event.waitUntil(scope.skipWaiting()));
 scope.addEventListener("activate", (event) => event.waitUntil(scope.clients.claim()));
@@ -106,10 +107,18 @@ async function serve(event: FetchEvent, url: URL): Promise<Response> {
     case "session": {
       // A navigation opens a page in the current session; its requests stay with that session.
       if (navigate && event.resultingClientId !== "") registry.bind(event.resultingClientId, route.session);
+      // Resolve an unstreamable body before taking the transport. A slow read
+      // must not carry a request into a replacement or retired session.
+      let body: ReadableStream<Uint8Array> | null;
+      try { body = await previewRequestBody(request); }
+      catch (error: unknown) {
+        const reason = error instanceof PreviewBodyError ? error.reason : "unsupported";
+        return requestBodyFailureResponse(await registry.parent(), reason);
+      }
       const port = await route.transport.acquire();
       if ((await registry.status(route.session)).retired) return unavailable("retired");
       if (port === null) return withoutTransport(request);
-      return proxy(event, `${url.pathname}${url.search}`, port, route.transport);
+      return proxy(event, `${url.pathname}${url.search}`, port, route.transport, body);
     }
   }
 }
@@ -158,15 +167,15 @@ function sessionStore(): SessionStore {
   };
 }
 
-async function proxy(event: FetchEvent, path: string, port: MessagePort, transport: SessionTransport): Promise<Response> {
+async function proxy(
+  event: FetchEvent, path: string, port: MessagePort, transport: SessionTransport,
+  requestBody: ReadableStream<Uint8Array> | null,
+): Promise<Response> {
   const request = event.request;
-  let requestBody: ReadableStream<Uint8Array> | null;
-  try { requestBody = previewRequestBody(request); }
-  catch { return unsupportedRequestBodyResponse(await registry.parent()); }
   const channel = new MessageChannel();
   const signal = request.mode === "navigate" ? new AbortController().signal : request.signal;
   const inbox = new RequestInbox(channel.port1, signal);
-  const headers = [...request.headers].filter(([name]) => name.toLowerCase() !== "host");
+  const headers = previewRequestHeaders(request, previewScope.kind === "per-session" ? scope.location.origin : null);
   const client = await requestContext(event);
   port.postMessage({ kind: "request", port: channel.port2, method: request.method, path, headers, hasBody: requestBody !== null, client }, [channel.port2]);
   const responseHead = inbox.responseHead(sendBody(requestBody, channel.port1, inbox));

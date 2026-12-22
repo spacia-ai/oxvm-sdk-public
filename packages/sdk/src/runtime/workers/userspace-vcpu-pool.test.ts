@@ -97,7 +97,7 @@ describe("UserspaceVcpuPool drain lifecycle", () => {
     expect(pool.workerCount).toBe(0);
   });
 
-  it("broadcasts compiled WebAssembly.Module objects across vCPUs, bumps moduleEpoch, and skips duplicate compiles in JitCompilerClient", () => {
+  it("records compiled WebAssembly.Module objects without eager broadcasts, advances moduleEpoch, serves pull-on-demand deltas, and skips duplicate compiles in JitCompilerClient", () => {
     const created: FakeWorker[] = [];
     vi.stubGlobal("crossOriginIsolated", true);
     vi.stubGlobal("Worker", class MockWorker extends FakeWorker {
@@ -122,26 +122,20 @@ describe("UserspaceVcpuPool drain lifecycle", () => {
     expect(attach1.moduleEpoch).toBe(attach2.moduleEpoch);
     expect(Atomics.load(attach1.moduleEpoch, 0)).toBe(0);
 
+    // Publishing on vCPU 0 advances moduleEpoch with ZERO eager postMessages to idle workers.
     const bytesA = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]);
     const compiledA = new WebAssembly.Module(bytesA);
     pool.broadcastModule(bytesA, compiledA);
     expect(Atomics.load(attach1.moduleEpoch, 0)).toBe(1);
     expect(pool.lookupModule(bytesA)).toBe(compiledA);
-    expect(created[0]?.messages).toHaveLength(2);
-    expect(created[1]?.messages).toHaveLength(2);
-    expect(decodeUserspaceVcpuCommand(created[0]?.messages[1])).toEqual({
-      version: USERSPACE_VCPU_PROTOCOL_VERSION,
-      type: "shared-module",
-      key: wasmModuleContentKey(bytesA),
-      module: compiledA,
-    });
+    expect(created[0]?.messages).toHaveLength(1);
+    expect(created[1]?.messages).toHaveLength(1);
 
-    // Duplicate broadcast is a no-op (no duplicate postMessage or epoch bump).
+    // Duplicate publish is a no-op (no epoch bump).
     pool.broadcastModule(bytesA, compiledA);
     expect(Atomics.load(attach1.moduleEpoch, 0)).toBe(1);
-    expect(created[0]?.messages).toHaveLength(2);
 
-    // Module compiled on vCPU 1 forwards only to vCPU 2 and is cached for vCPU 0.
+    // Module compiled on vCPU 1 updates the shared cache and watermark without eager broadcasts.
     const bytesB = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 0, 4, 116, 101, 115, 116]);
     const compiledB = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));
     const keyB = wasmModuleContentKey(bytesB);
@@ -153,8 +147,8 @@ describe("UserspaceVcpuPool drain lifecycle", () => {
       module: compiledB,
     });
     expect(Atomics.load(attach1.moduleEpoch, 0)).toBe(2);
-    expect(created[0]?.messages).toHaveLength(2);
-    expect(created[1]?.messages).toHaveLength(3);
+    expect(created[0]?.messages).toHaveLength(1);
+    expect(created[1]?.messages).toHaveLength(1);
     expect(pool.lookupKey(keyB)).toBe(compiledB);
 
     // JitCompilerClient resolves cached bytes with zero worker compiles.
@@ -175,7 +169,7 @@ describe("UserspaceVcpuPool drain lifecycle", () => {
       { kind: "compiled", id: compileId, module: compiledA, compileMilliseconds: 0 },
     ]);
 
-    // Linked batch sharing stores member indices, keeps lookupKey standalone-only, and broadcasts once.
+    // Linked batch sharing stores member indices, keeps lookupKey standalone-only, and appends log.
     const linkedMod = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));
     pool.publishLinkedBatch(["k0", "k1"], linkedMod, 256);
     expect(Atomics.load(attach1.moduleEpoch, 0)).toBe(3);
@@ -194,13 +188,97 @@ describe("UserspaceVcpuPool drain lifecycle", () => {
       memberIndex: 1,
       linkedBytes: 256,
     });
-    expect(decodeUserspaceVcpuCommand(created[0]?.messages[2])).toEqual({
+    expect(created[0]?.messages).toHaveLength(1);
+    expect(created[1]?.messages).toHaveLength(1);
+
+    // Pull-on-demand sync delivers only to the requesting worker from `fromIndex`.
+    created[1]?.emitMessage({
       version: USERSPACE_VCPU_PROTOCOL_VERSION,
-      type: "shared-module-batch",
-      keys: ["k0", "k1"],
-      module: linkedMod,
-      linkedBytes: 256,
+      type: "sync-modules",
+      vcpu: 2,
+      fromIndex: 0,
     });
+    expect(created[0]?.messages).toHaveLength(1);
+    expect(created[1]?.messages).toHaveLength(2);
+    expect(decodeUserspaceVcpuCommand(created[1]?.messages[1])).toEqual({
+      version: USERSPACE_VCPU_PROTOCOL_VERSION,
+      type: "shared-module-delta",
+      entries: [
+        { kind: "standalone", key: wasmModuleContentKey(bytesA), module: compiledA },
+        { kind: "standalone", key: keyB, module: compiledB },
+        { kind: "linked", keys: ["k0", "k1"], module: linkedMod, linkedBytes: 256 },
+      ],
+      nextIndex: 3,
+    });
+
+    // Incremental pull from `nextIndex` returns an empty delta.
+    created[1]?.emitMessage({
+      version: USERSPACE_VCPU_PROTOCOL_VERSION,
+      type: "sync-modules",
+      vcpu: 2,
+      fromIndex: 3,
+    });
+    expect(decodeUserspaceVcpuCommand(created[1]?.messages[2])).toEqual({
+      version: USERSPACE_VCPU_PROTOCOL_VERSION,
+      type: "shared-module-delta",
+      entries: [],
+      nextIndex: 3,
+    });
+
+    pool.dispose();
+  });
+
+  it("proactively hydrates started secondary workers when linked batches cross the watermark and skips duplicate sends", () => {
+    const created: FakeWorker[] = [];
+    vi.stubGlobal("crossOriginIsolated", true);
+    vi.stubGlobal("Worker", class MockWorker extends FakeWorker {
+      constructor() {
+        super();
+        created.push(this);
+      }
+    });
+
+    const pool = new UserspaceVcpuPool({
+      module: new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0])),
+      memory: new WebAssembly.Memory({ initial: 1, maximum: 2, shared: true }),
+      source: "/oxidevm_userspace_shared.wasm",
+      cpus: 3,
+      target: "android-arm64",
+      jitTier: "tier2",
+      onWake: vi.fn(),
+      onFatal: vi.fn(),
+    });
+    const mod = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));
+    // Only vCPU 1 has sent `started`; vCPU 2 has not started yet.
+    created[0]?.emitMessage({ version: USERSPACE_VCPU_PROTOCOL_VERSION, type: "started", vcpu: 1 });
+
+    // 3 small linked batches stay below the batch (4) and member (128) watermarks.
+    pool.publishLinkedBatch(["a0", "a1"], mod, 128);
+    pool.publishLinkedBatch(["b0", "b1"], mod, 128);
+    pool.publishLinkedBatch(["c0", "c1"], mod, 128);
+    expect(created[0]?.messages).toHaveLength(1);
+    expect(created[1]?.messages).toHaveLength(1);
+
+    // 4th linked batch crosses the watermark and proactively hydrates vCPU 1 only.
+    pool.publishLinkedBatch(["d0", "d1"], mod, 128);
+    expect(created[0]?.messages).toHaveLength(2);
+    expect(created[1]?.messages).toHaveLength(1);
+    const delta1 = decodeUserspaceVcpuCommand(created[0]?.messages[1]);
+    expect(delta1.type).toBe("shared-module-delta");
+    if (delta1.type === "shared-module-delta") {
+      expect(delta1.entries).toHaveLength(4);
+      expect(delta1.nextIndex).toBe(4);
+    }
+
+    // Late-starting vCPU 2 receives the accumulated warm batches as soon as it reports `started`.
+    created[1]?.emitMessage({ version: USERSPACE_VCPU_PROTOCOL_VERSION, type: "started", vcpu: 2 });
+    expect(created[1]?.messages).toHaveLength(2);
+    const delta2 = decodeUserspaceVcpuCommand(created[1]?.messages[1]);
+    expect(delta2.type).toBe("shared-module-delta");
+    if (delta2.type === "shared-module-delta") {
+      expect(delta2.entries).toHaveLength(4);
+      expect(delta2.nextIndex).toBe(4);
+    }
 
     pool.dispose();
   });

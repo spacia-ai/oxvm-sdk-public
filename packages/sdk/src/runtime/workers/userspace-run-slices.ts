@@ -120,3 +120,29 @@ export function nextActionSteps(
     ? Math.max(ACTION_STEPS_MIN, Math.floor(current / 2))
     : actionSteps(rate, targetMilliseconds);
 }
+
+/**
+ * Updates `current` after one guest action in a run slice. A fast sub-`INLINE_SERVICE_MILLISECONDS`
+ * non-boundary `step-limit` handoff (cold admission, translation-pending, or in-slice JIT
+ * transition) is not evidence that the guest slowed down, so it preserves `current` instead of
+ * collapsing it back to `ACTION_STEPS_MIN`.
+ */
+export function nextActionStepsAfterTurn(
+  current: number,
+  retired: number,
+  elapsedMilliseconds: number,
+  trueBoundary: boolean,
+  targetMilliseconds: number = INLINE_SERVICE_MILLISECONDS,
+): number {
+  if (retired > 0) {
+    return nextActionSteps(
+      current,
+      { instructions: retired, milliseconds: elapsedMilliseconds },
+      targetMilliseconds,
+    );
+  }
+  if (trueBoundary || elapsedMilliseconds >= INLINE_SERVICE_MILLISECONDS) {
+    return nextActionSteps(current, undefined, targetMilliseconds);
+  }
+  return current;
+}

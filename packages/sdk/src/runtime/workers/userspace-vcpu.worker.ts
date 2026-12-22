@@ -38,8 +38,9 @@ import {
 const SECONDARY_ACTION_STEPS = 4_000_000;
 /** Work units per secondary vCPU lock-free Rust builtin pipeline call (~5-10 ms of real compute). */
 const SECONDARY_BUILTIN_BUDGET = 131_072;
-/** Timeout (ms) for idle `memory.atomic.wait32` parking between work epochs (`notify_smp_work` wakes immediately). */
-const IDLE_WAIT_MILLISECONDS = 250;
+/** Timeout (ms) for idle `memory.atomic.wait32` parking between work epochs (`notify_smp_work` wakes immediately;
+ *  50 ms drains proactively pushed `shared-module-delta` batches while idle at ~0% CPU). */
+const IDLE_WAIT_MILLISECONDS = 50;
 const MAX_SHARED_GENERATION = 131_072;
 
 class SecondarySharedModules implements SharedCompiledModuleCache {
@@ -139,11 +140,18 @@ class SecondarySharedModules implements SharedCompiledModuleCache {
 
 const sharedModules = new SecondarySharedModules();
 let started = false;
+let seenModuleLogIndex = 0;
+let moduleSyncInFlight = false;
+let moduleDeltaWaiter: (() => void) | undefined;
+let activeModuleEpoch: Int32Array<SharedArrayBuffer> | undefined;
+let activeVcpuIndex = 0;
 
 self.addEventListener("message", (event: MessageEvent<unknown>) => {
   if (!started) {
     started = true;
     const attach = decodeUserspaceVcpuAttach(event.data);
+    activeModuleEpoch = attach.moduleEpoch;
+    activeVcpuIndex = attach.vcpu;
     void runSecondaryWorker(attach);
     return;
   }
@@ -152,6 +160,35 @@ self.addEventListener("message", (event: MessageEvent<unknown>) => {
     sharedModules.receive(command.key, command.module);
   } else if (command.type === "shared-module-batch") {
     sharedModules.receiveLinkedBatch(command.keys, command.module, command.linkedBytes);
+  } else if (command.type === "shared-module-delta") {
+    for (const entry of command.entries) {
+      if (entry.kind === "standalone") {
+        sharedModules.receive(entry.key, entry.module);
+      } else {
+        sharedModules.receiveLinkedBatch(entry.keys, entry.module, entry.linkedBytes);
+      }
+    }
+    const progressed = command.nextIndex > seenModuleLogIndex;
+    if (progressed) {
+      seenModuleLogIndex = command.nextIndex;
+    }
+    const watermark = activeModuleEpoch === undefined ? 0 : Atomics.load(activeModuleEpoch, 0);
+    // When explicitly pulling, drain every remaining chunk before waking the execution loop so
+    // large warm binaries (e.g. Node.js > 4,096 linked batches) are populated before dispatch.
+    // Proactive idle pushes simply ingest delivered entries without bouncing `sync-modules` back.
+    if (moduleSyncInFlight && progressed && command.entries.length > 0 && watermark > seenModuleLogIndex) {
+      self.postMessage({
+        version: USERSPACE_VCPU_PROTOCOL_VERSION,
+        type: "sync-modules",
+        vcpu: activeVcpuIndex,
+        fromIndex: seenModuleLogIndex,
+      } satisfies UserspaceVcpuEvent);
+      return;
+    }
+    moduleSyncInFlight = false;
+    const resolve = moduleDeltaWaiter;
+    moduleDeltaWaiter = undefined;
+    resolve?.();
   }
 });
 
@@ -168,15 +205,55 @@ async function runSecondaryWorker(attach: UserspaceVcpuAttach): Promise<void> {
     yieldResolve = undefined;
     resolve?.();
   };
-  let seenModuleEpoch = Atomics.load(attach.moduleEpoch, 0);
+  const yieldOneTurn = (): Promise<void> => new Promise<void>(resolve => {
+    yieldResolve = resolve;
+    yieldChannel.port2.postMessage(null);
+  });
+  let initialSyncDone = false;
   const syncSharedModules = (): Promise<void> | undefined => {
-    const epoch = Atomics.load(attach.moduleEpoch, 0);
-    if (epoch === seenModuleEpoch) return undefined;
-    seenModuleEpoch = epoch;
-    return new Promise<void>(resolve => {
-      yieldResolve = resolve;
-      yieldChannel.port2.postMessage(null);
-    });
+    const watermark = Atomics.load(attach.moduleEpoch, 0);
+    if (watermark <= seenModuleLogIndex) return undefined;
+    // Drain any proactively pushed `shared-module-delta` commands already queued in this worker's
+    // inbox first (0-ms local macrotask turn, zero round-trip to vCPU 0) before falling back to
+    // pull-on-demand `sync-modules`.
+    return (async (): Promise<void> => {
+      await yieldOneTurn();
+      const latestWatermark = Atomics.load(attach.moduleEpoch, 0);
+      if (latestWatermark <= seenModuleLogIndex) {
+        initialSyncDone = true;
+        return;
+      }
+      if (!moduleSyncInFlight) {
+        moduleSyncInFlight = true;
+        self.postMessage({
+          version: USERSPACE_VCPU_PROTOCOL_VERSION,
+          type: "sync-modules",
+          vcpu: attach.vcpu,
+          fromIndex: seenModuleLogIndex,
+        } satisfies UserspaceVcpuEvent);
+      }
+      // On first wakeup with warm primary modules (or large multi-chunk bursts >= 64 modules),
+      // wait briefly for the full delta chain so secondary vCPUs hit precompiled linked batches
+      // instead of synchronously compiling warm primary code.
+      const backlog = latestWatermark - seenModuleLogIndex;
+      if (!initialSyncDone || backlog >= 64) {
+        const waitMs = !initialSyncDone ? 50 : 15;
+        initialSyncDone = true;
+        await new Promise<void>(resolve => {
+          const timer = setTimeout(() => {
+            if (moduleDeltaWaiter === finish) moduleDeltaWaiter = undefined;
+            resolve();
+          }, waitMs);
+          const finish = (): void => {
+            clearTimeout(timer);
+            resolve();
+          };
+          moduleDeltaWaiter = finish;
+        });
+        return;
+      }
+      await yieldOneTurn();
+    })();
   };
   let phase: UserspaceVcpuFailurePhase = "instantiate";
   let instance: WebAssembly.Instance | undefined;

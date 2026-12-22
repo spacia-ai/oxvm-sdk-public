@@ -1,10 +1,11 @@
 import { VMError } from "../../errors.js";
 import { MAX_LINKED_JIT_MEMBERS } from "../../jit-cache.js";
 import type { SystemJitInstallMode } from "../../protocol/system-trace-background-compile.js";
-import { assertStatus, callNumber, type Core } from "./core.js";
+import { assertStatus, callNumber, type Core, type JitBlock } from "./core.js";
 import type { CompiledJitAction } from "./jit-blocks.js";
 import type { JitCompileResult, JitCompilerClient } from "./jit-compiler-client.js";
-import type { SharedCompiledModuleCache } from "../userspace-vcpu-protocol.js";
+import { JitCompileGovernor } from "./jit-compile-governor.js";
+import { type SharedCompiledModuleCache, wasmModuleContentKey } from "../userspace-vcpu-protocol.js";
 import { jitLinkSignature, linkJitModules, MAX_LINKED_BYTES } from "./jit-link.js";
 import { recordCompileLatency } from "./telemetry.js";
 import {
@@ -23,6 +24,7 @@ import {
   recordPromotionDiscard,
 } from "./jit-health.js";
 import { decodeDeferredTraceValidation } from "./jit-promotion-validation.js";
+import { synchronizeJitDispatchGeneration } from "./jit-runtime-helpers.js";
 
 /** The core's `JitSettleOutcome` wire values. */
 const SETTLE_COMPILED = 0;
@@ -47,6 +49,10 @@ interface DeferredCompile {
   readonly batch: number | null;
   /** Bytes of the module sent to the compiler. */
   readonly bytes: number;
+  /** Wall-clock submission timestamp for host compile pressure pacing. */
+  readonly submittedAt: number;
+  /** Individual member content keys when sharing linked batches across ADR 0032 vCPUs. */
+  readonly sharedKeys: readonly string[] | undefined;
 }
 
 /** Modules of one core sharing a link signature, waiting to be linked into one compile. */
@@ -98,6 +104,8 @@ interface ParkedArtifact {
  */
 export class JitDeferredInstall {
   readonly #compiler: JitCompilerClient | undefined;
+  readonly #governor: JitCompileGovernor;
+  #sharedModules: SharedCompiledModuleCache | undefined;
   readonly #compiles = new Map<number, DeferredCompile>();
   readonly #open = new Map<string, OpenBatch>();
   /** Artifacts in flight and the core that deferred them, so another visit joins them. */
@@ -114,10 +122,12 @@ export class JitDeferredInstall {
     mode: SystemJitInstallMode = "immediate",
     compiler?: JitCompilerClient,
     batchPolicy: JitBatchPolicy = IDLE_SEAL_BATCH_POLICY,
+    governor: JitCompileGovernor = new JitCompileGovernor(),
   ) {
     this.#mode = compiler === undefined ? "immediate" : mode;
     this.#compiler = compiler;
     this.#batchPolicy = batchPolicy;
+    this.#governor = governor;
   }
 
   get mode(): SystemJitInstallMode {
@@ -139,6 +149,7 @@ export class JitDeferredInstall {
 
   /** Attaches or detaches a cross-vCPU shared compiled-module cache on the underlying compiler client. */
   setSharedModules(cache: SharedCompiledModuleCache | undefined): void {
+    this.#sharedModules = cache;
     this.#compiler?.setSharedModules(cache);
   }
 
@@ -156,7 +167,7 @@ export class JitDeferredInstall {
     const compiler = this.#compiler;
     return this.#abandonAll
       || compiler?.hasResults() === true
-      || this.#open.size !== 0 && compiler?.inFlight === 0 && this.#idleSealDue();
+      || this.#open.size !== 0 && compiler?.hasIdleWorker() === true && this.#idleSealDue();
   }
 
   /** Whether any deferred compile or open batch has not settled yet. */
@@ -240,7 +251,7 @@ export class JitDeferredInstall {
     // A degraded JIT seals no new compiles; the open members settle as abandoned.
     if (compiler.unavailable !== null || loaded.jitHealth.state !== "active") {
       this.#abandonOpen(loaded);
-    } else if (compiler.inFlight === 0 && this.#open.size !== 0) {
+    } else if (compiler.hasIdleWorker() && this.#open.size !== 0) {
       const now = performance.now();
       for (const [signature, batch] of [...this.#open]) {
         if (batch.core !== loaded) this.#dropBatch(signature, batch);
@@ -285,6 +296,7 @@ export class JitDeferredInstall {
     this.#artifacts.clear();
     this.#parked.clear();
     this.#abandonAll = false;
+    this.#governor.reset();
     this.#compiler?.dispose();
   }
 
@@ -311,12 +323,30 @@ export class JitDeferredInstall {
     batch.members.push(deferred);
     batch.modules.push(bytes);
     batch.bytes += bytes.byteLength;
+    const pacing = this.#evaluateGovernor(loaded);
+    const sealMembers = pacing.tier === "normal"
+      ? this.#batchPolicy.sealMembers
+      : Math.max(this.#batchPolicy.sealMembers, pacing.minIdleBatch);
     if (
-      batch.members.length >= Math.min(this.#batchPolicy.sealMembers, MAX_LINKED_JIT_MEMBERS)
-      || this.#compiler?.inFlight === 0 && this.#batchWaited(batch, deferred.deferredAt)
+      batch.members.length >= Math.min(sealMembers, MAX_LINKED_JIT_MEMBERS)
+      || this.#compiler?.inFlight === 0 && pacing.allowSubmit && this.#batchWaited(batch, deferred.deferredAt)
     ) {
       this.#seal(signature, batch);
     }
+  }
+
+  #evaluateGovernor(loaded: Core): ReturnType<JitCompileGovernor["evaluate"]> {
+    let oldestSubmittedAt: number | undefined;
+    for (const compile of this.#compiles.values()) {
+      oldestSubmittedAt = oldestSubmittedAt === undefined
+        ? compile.submittedAt
+        : Math.min(oldestSubmittedAt, compile.submittedAt);
+    }
+    const budgetBytes = loaded.jitCode.budget?.budgetBytes;
+    const deadRatio = budgetBytes !== undefined && budgetBytes > 0
+      ? loaded.jitCode.deadBytes / budgetBytes
+      : 0;
+    return this.#governor.evaluate(this.#compiles.size, oldestSubmittedAt, deadRatio);
   }
 
   /** Whether an open batch has waited long enough to be sealed while the compiler is idle. */
@@ -343,6 +373,9 @@ export class JitDeferredInstall {
       return;
     }
     const profile = loaded.traceProfile.worker.backgroundCompile;
+    const sharedKeys = this.#sharedModules === undefined
+      ? undefined
+      : batch.modules.map(member => wasmModuleContentKey(member));
     const linked = linkJitModules(loaded, batch.modules);
     if (linked === undefined) {
       profile.linkFailures += 1;
@@ -356,7 +389,7 @@ export class JitDeferredInstall {
     profile.batches += 1;
     profile.batchedModules += batch.members.length;
     profile.largestBatch = Math.max(profile.largestBatch, batch.members.length);
-    this.#submit(loaded, batch.members, linked, this.#batches);
+    this.#submit(loaded, batch.members, linked, this.#batches, sharedKeys);
   }
 
   #submit(
@@ -364,6 +397,7 @@ export class JitDeferredInstall {
     members: readonly DeferredModule[],
     bytes: Uint8Array<ArrayBuffer>,
     batch: number | null,
+    sharedKeys?: readonly string[],
   ): void {
     const compiler = this.#compiler;
     if (compiler?.accepts() !== true) {
@@ -371,7 +405,14 @@ export class JitDeferredInstall {
       return;
     }
     const length = bytes.byteLength;
-    this.#compiles.set(compiler.submit(bytes), { core: loaded, members, batch, bytes: length });
+    this.#compiles.set(compiler.submit(bytes), {
+      core: loaded,
+      members,
+      batch,
+      bytes: length,
+      submittedAt: performance.now(),
+      sharedKeys,
+    });
   }
 
   /** Drops the open batch of a core that no longer runs; its members cannot settle. */
@@ -479,6 +520,10 @@ export class JitDeferredInstall {
       }
       return recordJitFailure(loaded.jitHealth, failure);
     }
+    this.#governor.recordCompile(compile.bytes, result.compileMilliseconds);
+    if (compile.batch !== null && compile.sharedKeys !== undefined && compile.sharedKeys.length >= 2) {
+      this.#sharedModules?.publishLinkedBatch?.(compile.sharedKeys, result.module, compile.bytes);
+    }
     const failure = compile.batch === null
       ? installStandalone(loaded, first, result)
       : installLinked(loaded, compile, compile.batch, result);
@@ -514,12 +559,24 @@ function installStandalone(
       return undefined;
     }
   }
+  let block: JitBlock;
   try {
-    installCompiledJitModule(loaded, member.prepared, result.module, result.compileMilliseconds);
+    block = installCompiledJitModule(loaded, member.prepared, result.module, result.compileMilliseconds);
   } catch (error) {
     return failInstall(loaded, [member], error);
   }
   settleCompiled(loaded, member);
+  if (
+    member.prepared.entry.tier === "tier2"
+    && typeof loaded.exports["oxidevm_jit_emission_register_settled"] === "function"
+  ) {
+    const registration = callNumber(loaded, "oxidevm_jit_emission_register_settled", [
+      member.prepared.action.artifactCacheKey,
+      member.prepared.action.artifactModuleLength,
+      block.slot,
+    ]);
+    if (registration === 0) synchronizeJitDispatchGeneration(loaded, block);
+  }
   return undefined;
 }
 

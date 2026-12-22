@@ -686,6 +686,17 @@ private alpha, released with the module networking changes above.
   adapter's unit tests needs the two members; `testHost` serves them from the
   artifact bytes it is given.
 
+## Submitting forms without a request stream
+
+The [preview host](deployment.md#preview-host) can forward submissions in
+browsers that provide a blob but omit `Request.body`, including Firefox.
+Previously these requests returned HTTP 501. On isolated hosts, native POST
+forms can also reach origin-checking servers before client scripts load
+when the browser supplies the same-origin referrer. Refresh the host's preview
+assets together and reload the preview. No application, guest, or transport
+protocol change is required. The hosted behavior changes when the shared
+preview assets roll out.
+
 ## Preview site access
 
 A preview page now reaches only its own session origin. Some ways a page can reach

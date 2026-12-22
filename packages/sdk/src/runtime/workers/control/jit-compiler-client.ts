@@ -34,6 +34,8 @@ export interface JitCompilerHost {
   readonly warmEntries?: boolean;
   readonly sharedModules?: SharedCompiledModuleCache;
   readonly codeCache?: WasmCodeCacheScope | null;
+  /** Maximum parallel compiler workers (clamped to `1..=2`; defaults to `1`). */
+  readonly workerCount?: number;
 }
 
 export interface JitCompilerLimits {
@@ -72,21 +74,32 @@ export type JitCompileResult =
 export type JitCompilerUnavailableReason = "compiler-unavailable" | "compiler-failed";
 
 const MAX_ID = 0x7fff_ffff;
+const MAX_COMPILER_WORKERS = 2;
 
-/** Sends translated modules to the JIT compiler worker and collects the compiled modules. Every
- * submitted compile yields exactly one result, unless `reset` drops it. */
+interface CompilerWorkerSlot {
+  transport: JitCompilerTransport | undefined;
+  readonly inFlight: Set<number>;
+  readonly onMessage: (event: Event) => void;
+  readonly onFailure: () => void;
+}
+
+/** Sends translated modules to up to two parallel JIT compiler workers and collects the compiled
+ * modules. Every submitted compile yields exactly one result, unless `reset` drops it. */
 export class JitCompilerClient {
   readonly #host: JitCompilerHost;
   readonly #limits: JitCompilerLimits;
+  readonly #workerCount: number;
+  readonly #slots: CompilerWorkerSlot[] = [];
   readonly #inFlight = new Map<number, number>();
   readonly #inFlightKeys = new Map<number, string>();
+  readonly #inFlightSlot = new Map<number, CompilerWorkerSlot>();
   #sharedModules: SharedCompiledModuleCache | undefined;
   #results: JitCompileResult[] = [];
-  #transport: JitCompilerTransport | undefined;
   #ready: AttentionCounter | null = null;
   #received: AttentionReceipts | undefined;
   #epoch = 1;
   #nextId = 1;
+  #nextSlot = 0;
   #failures = 0;
   #unavailable: JitCompilerUnavailableReason | null = null;
   #timerArmed = false;
@@ -95,6 +108,17 @@ export class JitCompilerClient {
     this.#host = host;
     this.#limits = limits;
     this.#sharedModules = host.sharedModules;
+    const requested = host.workerCount ?? 1;
+    this.#workerCount = Math.max(1, Math.min(MAX_COMPILER_WORKERS, Math.floor(requested)));
+    for (let index = 0; index < this.#workerCount; index += 1) {
+      const slot: CompilerWorkerSlot = {
+        transport: undefined,
+        inFlight: new Set<number>(),
+        onMessage: (event: Event) => this.#receive(slot, event),
+        onFailure: () => this.#failSlot(slot),
+      };
+      this.#slots.push(slot);
+    }
   }
 
   /** Attaches or detaches a cross-vCPU shared compiled-module cache (ADR 0032 SMP). */
@@ -110,6 +134,11 @@ export class JitCompilerClient {
 
   get inFlight(): number {
     return this.#inFlight.size;
+  }
+
+  /** Whether at least one configured compiler worker currently has zero compiles in flight. */
+  hasIdleWorker(): boolean {
+    return this.#unavailable === null && this.#inFlight.size < this.#workerCount;
   }
 
   /** Whether another compile can be sent now. */
@@ -131,11 +160,14 @@ export class JitCompilerClient {
         return id;
       }
     }
+    const slot = this.#pickSlot();
     this.#inFlight.set(id, this.#host.now());
     if (contentKey !== undefined) this.#inFlightKeys.set(id, contentKey);
-    const transport = this.#connect();
+    this.#inFlightSlot.set(id, slot);
+    slot.inFlight.add(id);
+    const transport = this.#connectSlot(slot);
     if (transport === undefined) {
-      this.#abandonInFlight("worker-failure");
+      this.#abandonSlot(slot, "worker-failure");
       return id;
     }
     const request: JitCompilerRequest = {
@@ -148,14 +180,14 @@ export class JitCompilerClient {
     try {
       transport.postMessage(request, [bytes.buffer]);
     } catch {
-      this.#failWorker();
+      this.#failSlot(slot);
       return id;
     }
     this.#armTimer();
     return id;
   }
 
-  /** Whether a result is waiting in `take`, or the compiler has posted one this worker has not
+  /** Whether a result is waiting in `take`, or a compiler has posted one this worker has not
    * received yet: the guest's slice can end so the result is installed sooner. */
   resultReady(): boolean {
     return this.#results.length !== 0 || this.#received?.pending() === true;
@@ -182,6 +214,8 @@ export class JitCompilerClient {
   reset(): void {
     this.#inFlight.clear();
     this.#inFlightKeys.clear();
+    this.#inFlightSlot.clear();
+    for (const slot of this.#slots) slot.inFlight.clear();
     this.#results = [];
     this.#epoch = this.#epoch === MAX_ID ? 1 : this.#epoch + 1;
     this.#cancelTimer();
@@ -189,11 +223,30 @@ export class JitCompilerClient {
 
   dispose(): void {
     this.reset();
-    this.#disconnect();
+    this.#disconnectAll();
   }
 
-  #connect(): JitCompilerTransport | undefined {
-    if (this.#transport !== undefined) return this.#transport;
+  #pickSlot(): CompilerWorkerSlot {
+    const count = this.#slots.length;
+    if (count === 1) {
+      const only = this.#slots[0];
+      if (only === undefined) throw new Error("JIT compiler pool is empty");
+      return only;
+    }
+    let chosen = this.#slots[this.#nextSlot % count];
+    if (chosen === undefined) throw new Error("JIT compiler pool is empty");
+    for (let offset = 1; offset < count; offset += 1) {
+      const candidate = this.#slots[(this.#nextSlot + offset) % count];
+      if (candidate !== undefined && candidate.inFlight.size < chosen.inFlight.size) {
+        chosen = candidate;
+      }
+    }
+    this.#nextSlot = (this.#nextSlot + 1) % count;
+    return chosen;
+  }
+
+  #connectSlot(slot: CompilerWorkerSlot): JitCompilerTransport | undefined {
+    if (slot.transport !== undefined) return slot.transport;
     let transport: JitCompilerTransport;
     try {
       transport = this.#host.createTransport();
@@ -201,12 +254,14 @@ export class JitCompilerClient {
       this.#unavailable = "compiler-unavailable";
       return undefined;
     }
-    transport.addEventListener("message", this.#receive);
-    transport.addEventListener("error", this.#workerFailure);
-    transport.addEventListener("messageerror", this.#workerFailure);
-    this.#transport = transport;
-    this.#ready = this.#host.sharedCounter();
-    this.#received = this.#ready === null ? undefined : new AttentionReceipts(this.#ready);
+    transport.addEventListener("message", slot.onMessage);
+    transport.addEventListener("error", slot.onFailure);
+    transport.addEventListener("messageerror", slot.onFailure);
+    slot.transport = transport;
+    if (this.#ready === null && this.#received === undefined) {
+      this.#ready = this.#host.sharedCounter();
+      this.#received = this.#ready === null ? undefined : new AttentionReceipts(this.#ready);
+    }
     const attach: JitCompilerRequest = {
       version: JIT_COMPILER_PROTOCOL_VERSION,
       type: "attach",
@@ -217,22 +272,27 @@ export class JitCompilerClient {
     try {
       transport.postMessage(attach, []);
     } catch {
-      this.#failWorker();
+      this.#failSlot(slot);
       return undefined;
     }
     return transport;
   }
 
-  readonly #receive = (event: Event): void => {
-    if (!(event instanceof MessageEvent)) return this.#failWorker();
+  #receive(slot: CompilerWorkerSlot, event: Event): void {
+    if (!(event instanceof MessageEvent)) {
+      this.#failSlot(slot);
+      return;
+    }
     let response;
     try {
       response = decodeJitCompilerResponse(event.data);
     } catch {
-      this.#failWorker();
+      this.#failSlot(slot);
       return;
     }
     this.#received?.delivered();
+    slot.inFlight.delete(response.id);
+    this.#inFlightSlot.delete(response.id);
     if (response.epoch !== this.#epoch || !this.#inFlight.delete(response.id)) return;
     const contentKey = this.#inFlightKeys.get(response.id);
     this.#inFlightKeys.delete(response.id);
@@ -255,32 +315,55 @@ export class JitCompilerClient {
           },
     );
     if (this.#inFlight.size === 0) this.#cancelTimer();
-  };
-
-  readonly #workerFailure = (): void => this.#failWorker();
-
-  #failWorker(): void {
-    this.#abandonInFlight("worker-failure");
-    this.#disconnect();
-    this.#failures += 1;
-    if (this.#failures >= this.#limits.maximumFailures) this.#unavailable = "compiler-failed";
   }
 
-  #abandonInFlight(reason: JitCompileAbandonReason): void {
+  #failSlot(slot: CompilerWorkerSlot): void {
+    this.#abandonSlot(slot, "worker-failure");
+    this.#disconnectSlot(slot);
+    this.#failures += 1;
+    if (this.#failures >= this.#limits.maximumFailures) {
+      this.#unavailable = "compiler-failed";
+      this.#abandonAll("worker-failure");
+      this.#disconnectAll();
+    }
+  }
+
+  #abandonSlot(slot: CompilerWorkerSlot, reason: JitCompileAbandonReason): void {
+    for (const id of slot.inFlight) {
+      this.#inFlight.delete(id);
+      this.#inFlightKeys.delete(id);
+      this.#inFlightSlot.delete(id);
+      this.#results.push({ kind: "abandoned", id, reason });
+    }
+    slot.inFlight.clear();
+    if (this.#inFlight.size === 0) this.#cancelTimer();
+  }
+
+  #abandonAll(reason: JitCompileAbandonReason): void {
     for (const id of this.#inFlight.keys()) this.#results.push({ kind: "abandoned", id, reason });
     this.#inFlight.clear();
     this.#inFlightKeys.clear();
+    this.#inFlightSlot.clear();
+    for (const slot of this.#slots) slot.inFlight.clear();
     this.#cancelTimer();
   }
 
-  #disconnect(): void {
-    const transport = this.#transport;
+  #disconnectSlot(slot: CompilerWorkerSlot): void {
+    const transport = slot.transport;
     if (transport === undefined) return;
-    transport.removeEventListener("message", this.#receive);
-    transport.removeEventListener("error", this.#workerFailure);
-    transport.removeEventListener("messageerror", this.#workerFailure);
+    transport.removeEventListener("message", slot.onMessage);
+    transport.removeEventListener("error", slot.onFailure);
+    transport.removeEventListener("messageerror", slot.onFailure);
     transport.terminate();
-    this.#transport = undefined;
+    slot.transport = undefined;
+    if (this.#slots.every((candidate) => candidate.transport === undefined)) {
+      this.#ready = null;
+      this.#received = undefined;
+    }
+  }
+
+  #disconnectAll(): void {
+    for (const slot of this.#slots) this.#disconnectSlot(slot);
     this.#ready = null;
     this.#received = undefined;
   }
@@ -308,18 +391,21 @@ export class JitCompilerClient {
       this.#host.timer.arm(this.#timeout, this.#limits.timeoutMilliseconds - waited);
       return;
     }
-    this.#abandonInFlight("timeout");
-    this.#disconnect();
+    this.#abandonAll("timeout");
+    this.#disconnectAll();
   };
 }
 
-/** The browser host: a module worker, `performance.now`, `setTimeout` and, when cross-origin
- * isolated, a shared ready counter. */
+/** The browser host: up to two parallel module workers (on 4+ core hosts), `performance.now`,
+ * `setTimeout` and, when cross-origin isolated, a shared ready counter. */
 export function browserJitCompilerHost(
   warmEntries = false,
   codeCache?: WasmCodeCacheScope | null,
 ): JitCompilerHost {
   let handle: ReturnType<typeof setTimeout> | undefined;
+  const cores = typeof navigator === "object" && typeof navigator.hardwareConcurrency === "number"
+    ? navigator.hardwareConcurrency
+    : 1;
   return {
     createTransport: () => new Worker(
       new URL("../jit-compiler.worker.js", import.meta.url),
@@ -338,6 +424,7 @@ export function browserJitCompilerHost(
     },
     sharedCounter: createAttentionCounter,
     warmEntries,
+    workerCount: cores >= 4 ? MAX_COMPILER_WORKERS : 1,
     ...(codeCache === undefined ? {} : { codeCache }),
   };
 }

@@ -1,6 +1,6 @@
 import { expect, it } from "vitest";
 
-import { requestClient } from "./client-context";
+import { previewRequestHeaders, requestClient } from "./client-context";
 
 const ORIGIN = "https://0123456789abcdef0123456789abcdef.oxvm.test";
 const PARENT = "https://ide.test:4473";
@@ -35,4 +35,26 @@ it("knows nothing about a request without its own client", () => {
     .toEqual({ frame: "none", ancestor: null, navigate: false });
   expect(requestClient({ navigate: false, destination: "", referrer: "", client: { frameType: "top-level" } }, ORIGIN, PARENT))
     .toEqual({ frame: "top", ancestor: null, navigate: false });
+});
+
+it("restores a missing origin only for the isolated session's own native POST", () => {
+  const post = {
+    method: "POST", mode: "navigate", destination: "iframe", referrer: `${ORIGIN}/account?private=1`, headers: new Headers({ host: "ignored" }),
+  } as const;
+  expect(previewRequestHeaders(post, ORIGIN)).toEqual([["origin", ORIGIN]]);
+  expect(previewRequestHeaders({ ...post, destination: "document" }, ORIGIN)).toEqual([["origin", ORIGIN]]);
+  expect(previewRequestHeaders(post, null)).toEqual([]);
+  expect(previewRequestHeaders({ ...post, method: "GET" }, ORIGIN)).toEqual([]);
+  expect(previewRequestHeaders({ ...post, mode: "cors" }, ORIGIN)).toEqual([]);
+  for (const referrer of ["", "about:client", PARENT, `${ORIGIN}:8080/`, `${ORIGIN}.other.test/`, `blob:${ORIGIN}/id`]) {
+    expect(previewRequestHeaders({ ...post, referrer }, ORIGIN)).toEqual([]);
+  }
+  for (const origin of ["null", PARENT, ORIGIN]) {
+    const headers = new Headers({ Origin: origin });
+    expect(previewRequestHeaders({ ...post, headers }, ORIGIN)).toEqual([["origin", origin]]);
+  }
+  for (const site of ["cross-site", "same-site", "none"]) {
+    const headers = new Headers({ "Sec-Fetch-Site": site });
+    expect(previewRequestHeaders({ ...post, headers }, ORIGIN)).toEqual([["sec-fetch-site", site]]);
+  }
 });

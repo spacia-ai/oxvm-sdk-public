@@ -2,6 +2,7 @@
 // and the worker's own error pages. The parent is the Playground origin the
 // keeper validated and handed over when it attached; with none, nothing may frame.
 
+import type { PreviewBodyError } from "./request-body";
 import { siteSources, type SiteAccess } from "../site-access";
 
 /** A bare origin a keeper may name as its parent: https, or http on this machine. */
@@ -73,14 +74,24 @@ export function upstreamLateResponse(parent: string | null): Response {
   });
 }
 
-/** Fail before contacting the guest when the browser cannot stream an upload. */
-export function unsupportedRequestBodyResponse(parent: string | null): Response {
-  return new Response("This browser cannot forward streaming request bodies to a local preview", {
-    status: 501,
+const BODY_FAILURES = {
+  unsupported: [501, "This browser cannot read this preview request body"],
+  invalid: [400, "Invalid preview request body"],
+  cancelled: [400, "Preview request cancelled"],
+  large: [413, "Preview request exceeds 16 MiB"],
+  timeout: [408, "Preview request body timed out"],
+  busy: [503, "Too many preview uploads in progress"],
+} as const;
+
+/** A body failure never opens the guest connection or reflects form values. */
+export function requestBodyFailureResponse(parent: string | null, reason: PreviewBodyError["reason"]): Response {
+  const [status, text] = BODY_FAILURES[reason];
+  return new Response(text, {
+    status,
     headers: {
       ...workerPageHeaders(parent),
       "Content-Type": "text/plain; charset=utf-8",
-      "X-OxideVM-Preview-Error": "request-body-unsupported",
+      "X-OxideVM-Preview-Error": `request-body-${reason}`,
     },
   });
 }

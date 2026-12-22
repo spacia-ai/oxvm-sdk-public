@@ -6,6 +6,7 @@ import {
   ACTION_STEPS_MIN,
   actionSteps,
   nextActionSteps,
+  nextActionStepsAfterTurn,
   INLINE_SERVICE_MILLISECONDS,
   INTERACTIVE_SLICE_MILLISECONDS,
   NON_INTERACTIVE_ACTION_MILLISECONDS,
@@ -129,5 +130,12 @@ describe("the budget after an action", () => {
     let budget = ACTION_STEPS_MAX;
     for (let action = 0; action < 8; action += 1) budget = nextActionSteps(budget, undefined);
     expect(budget).toBe(ACTION_STEPS_MIN);
+  });
+
+  it("preserves budget across fast non-boundary step-limit handoffs and halves on true boundaries or slow handoffs", () => {
+    expect(nextActionStepsAfterTurn(8_000_000, 0, 0.25, false, NON_INTERACTIVE_ACTION_MILLISECONDS)).toBe(8_000_000);
+    expect(nextActionStepsAfterTurn(8_000_000, 0, INLINE_SERVICE_MILLISECONDS, false, NON_INTERACTIVE_ACTION_MILLISECONDS)).toBe(4_000_000);
+    expect(nextActionStepsAfterTurn(8_000_000, 0, 0.1, true, NON_INTERACTIVE_ACTION_MILLISECONDS)).toBe(4_000_000);
+    expect(nextActionStepsAfterTurn(1_000_000, 1_000_000, 1, false, NON_INTERACTIVE_ACTION_MILLISECONDS)).toBe(2_000_000);
   });
 });
