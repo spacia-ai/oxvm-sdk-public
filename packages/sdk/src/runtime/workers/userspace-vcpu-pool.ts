@@ -3,12 +3,16 @@ import { AttentionReceipts, createAttentionCounter, type AttentionCounter } from
 import type { UserspaceJitTier } from "../jit-tier-option.js";
 import { callUserspaceU32 as call } from "./userspace-exports.js";
 import { UserspaceVcpuHydration } from "./userspace-vcpu-hydration.js";
+import type { AotIndexIsa } from "../core-abi/aot-index.js";
+import type { CompiledAotPackBroadcast } from "./control/aot-runtime.js";
 import {
   MAX_SHARED_MODULE_DELTA_ENTRIES,
   USERSPACE_VCPU_PROTOCOL_VERSION,
   type SharedCompiledEntry,
   type SharedCompiledModuleCache,
   type SharedModuleDeltaEntry,
+  type UserspaceVcpuAotIndexReadyCommand,
+  type UserspaceVcpuAotPackReadyCommand,
   type UserspaceVcpuAttach,
   type UserspaceVcpuSharedModuleDeltaCommand,
   type UserspaceVcpuTarget,
@@ -23,6 +27,8 @@ const PULL_DELTA_CHUNK_LIMIT = MAX_SHARED_MODULE_DELTA_ENTRIES;
 export interface UserspaceVcpuPoolOptions {
   readonly module: WebAssembly.Module;
   readonly memory: WebAssembly.Memory;
+  readonly guestMemory64?: WebAssembly.Memory;
+  readonly threadedTier0Module?: WebAssembly.Module;
   readonly source: string;
   readonly cpus: number;
   readonly target: UserspaceVcpuTarget;
@@ -54,6 +60,8 @@ export class UserspaceVcpuPool implements SharedCompiledModuleCache {
   #sharedPrevious = new Map<string, SharedCompiledEntry>();
   #sharedLog: SharedModuleDeltaEntry[] = [];
   #logBase = 0;
+  #aotIndex: { readonly indexBytes: Uint8Array; readonly isa: AotIndexIsa; readonly catalogGeneration: bigint } | undefined;
+  readonly #aotPacks = new Map<string, CompiledAotPackBroadcast>();
   readonly #hydration = new UserspaceVcpuHydration();
   readonly #receipts: AttentionReceipts | undefined;
   readonly #onWake: () => void;
@@ -95,6 +103,8 @@ export class UserspaceVcpuPool implements SharedCompiledModuleCache {
         vcpu,
         module: options.module,
         memory: options.memory,
+        ...(options.guestMemory64 === undefined ? {} : { guestMemory64: options.guestMemory64 }),
+        ...(options.threadedTier0Module === undefined ? {} : { threadedTier0Module: options.threadedTier0Module }),
         source: options.source,
         target: options.target,
         jitTier: options.jitTier,
@@ -148,6 +158,55 @@ export class UserspaceVcpuPool implements SharedCompiledModuleCache {
     this.publishKey(wasmModuleContentKey(bytes), module);
   }
 
+  /** Broadcasts the active verified `OXAI v4` index to all secondary vCPUs (and remembers it for future pushes). */
+  publishAotIndex(indexBytes: Uint8Array, isa: AotIndexIsa, catalogGeneration: bigint): void {
+    if (this.#disposed || this.#failed) return;
+    this.#aotIndex = { indexBytes: indexBytes.slice(), isa, catalogGeneration };
+    this.#aotPacks.clear();
+    const command: UserspaceVcpuAotIndexReadyCommand = {
+      version: USERSPACE_VCPU_PROTOCOL_VERSION,
+      type: "aot-index-ready",
+      isa,
+      catalogGeneration,
+      indexBytes: this.#aotIndex.indexBytes,
+    };
+    for (const entry of this.#workers) {
+      if (entry.detached) continue;
+      try {
+        entry.worker.postMessage(command);
+      } catch {
+        // Teardown handled by worker error/detach path.
+      }
+    }
+  }
+
+  /** Broadcasts one precompiled `WebAssembly.Module` AOT pack to all secondary vCPUs (zero re-fetch, zero re-compile). */
+  publishAotPack(pack: CompiledAotPackBroadcast): void {
+    if (this.#disposed || this.#failed) return;
+    if (this.#aotPacks.has(pack.sha256)) return;
+    this.#aotPacks.set(pack.sha256, pack);
+    const command: UserspaceVcpuAotPackReadyCommand = {
+      version: USERSPACE_VCPU_PROTOCOL_VERSION,
+      type: "aot-pack-ready",
+      sha256: pack.sha256,
+      sourceSha256: pack.sourceSha256,
+      phase: pack.phase,
+      bytes: pack.bytes,
+      memberCount: pack.memberCount,
+      score: pack.score,
+      isa: pack.isa,
+      module: pack.module,
+    };
+    for (const entry of this.#workers) {
+      if (entry.detached) continue;
+      try {
+        entry.worker.postMessage(command);
+      } catch {
+        // Teardown handled by worker error/detach path.
+      }
+    }
+  }
+
   hasPendingWake(): boolean {
     return this.#receipts?.pending() === true;
   }
@@ -192,6 +251,8 @@ export class UserspaceVcpuPool implements SharedCompiledModuleCache {
     this.#sharedPrevious.clear();
     this.#sharedLog.length = 0;
     this.#logBase = 0;
+    this.#aotIndex = undefined;
+    this.#aotPacks.clear();
     this.#hydration.clear();
   }
 

@@ -31,6 +31,14 @@ export { decodeSerializedError as decodeBuilderError } from "../runtime/errors.j
 export { decodeSHA256 as decodeImageDigest } from "../values.js";
 
 export { buildRootfsPacks, packImage, type BuiltRootfsPacks, type ImagePackReport, type RootfsPackLayout } from "./rootfs-packs.js";
+export {
+  attachUserspaceAotSidecar,
+  stageUserspaceAotSidecar,
+  type AttachUserspaceAotSidecarOptions,
+  type AttachedUserspaceAotSidecarResult,
+  type StageUserspaceAotSidecarOptions,
+  type UserspaceAotCatalogArtifact,
+} from "./aot-sidecar.js";
 export {isAuthoringName as isSnapshotProcessName} from "../snapshot-authoring-receipt.js";
 export { createAccelerationProfile, type AccelerationProfileOptions } from "./acceleration.js";
 export { createBionicLibraryPathProfile, type BionicLibraryPathProfileOptions } from "./bionic-library-path.js";

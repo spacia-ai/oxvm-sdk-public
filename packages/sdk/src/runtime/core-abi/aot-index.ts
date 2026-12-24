@@ -7,7 +7,7 @@ const MEMBER_LENGTH = 64;
 const SPAN_LENGTH = 48;
 const MAX_INDEX_BYTES = 128 * 1024 * 1024;
 const MAX_SOURCES = 4_096;
-const MAX_PACKS = 64;
+const MAX_PACKS = 256;
 const MAX_MEMBERS = MAX_PACKS * 256;
 const MAX_SPANS = MAX_MEMBERS * 128;
 const U64_MAX = 0xffff_ffff_ffff_ffffn;
@@ -16,6 +16,7 @@ const SOURCE_ANCHOR_LENGTH = 64;
 
 export type AotIndexPhase = "command" | "ready" | "first-request" | "warm-request" | "rebuild";
 export type AotIndexExecutionMode = "system" | "userspace";
+export type AotIndexIsa = "x86_64" | "aarch64";
 
 export interface AotIndexSpan {
   readonly imageOffset: bigint;
@@ -51,11 +52,16 @@ export interface AotIndexPack {
   readonly byteLength: number;
 }
 
+export const FLAG_MEM64_ARENA = 0x10;
+
 export interface DecodedAotIndex {
   readonly executionMode: AotIndexExecutionMode;
+  readonly isa: AotIndexIsa;
   readonly flatWindowMode: boolean;
   readonly smpCoherent: boolean;
   readonly sharedMemory: boolean;
+  readonly wasmOptimized: boolean;
+  readonly mem64Arena: boolean;
   readonly sources: readonly string[];
   readonly packs: readonly AotIndexPack[];
   readonly members: readonly AotIndexMember[];
@@ -80,12 +86,15 @@ export function decodeAotIndex(bytes: Uint8Array, options?: DecodeAotIndexOption
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   if (text(bytes.subarray(0, 4)) !== "OXAI") throw invalid("magic");
   const version = view.getUint16(4, true);
-  if (![1, 2, 3].includes(version) || view.getUint16(6, true) !== HEADER_LENGTH) throw invalid("version");
+  if (![1, 2, 3, 4].includes(version) || view.getUint16(6, true) !== HEADER_LENGTH) throw invalid("version");
   if (view.getUint32(8, true) !== bytes.byteLength) throw invalid("length");
   let executionMode: AotIndexExecutionMode = "system";
+  let isa: AotIndexIsa = "x86_64";
   let flatWindowMode = false;
   let smpCoherent = false;
   let sharedMemory = false;
+  let wasmOptimized = false;
+  let mem64Arena = false;
   if (version === 3) {
     const modeByte = view.getUint8(48);
     if (modeByte === 0) executionMode = "system";
@@ -97,6 +106,23 @@ export function decodeAotIndex(bytes: Uint8Array, options?: DecodeAotIndexOption
     smpCoherent = (flags & 0x02) !== 0;
     sharedMemory = (flags & 0x04) !== 0;
     if (bytes.subarray(50, 64).some((byte) => byte !== 0)) throw invalid("reserved header");
+  } else if (version === 4) {
+    const modeByte = view.getUint8(48);
+    if (modeByte === 0) executionMode = "system";
+    else if (modeByte === 1) executionMode = "userspace";
+    else throw invalid("execution mode");
+    const flags = view.getUint8(49);
+    if ((flags & ~0x1f) !== 0) throw invalid("execution flags");
+    flatWindowMode = (flags & 0x01) !== 0;
+    smpCoherent = (flags & 0x02) !== 0;
+    sharedMemory = (flags & 0x04) !== 0;
+    wasmOptimized = (flags & 0x08) !== 0;
+    mem64Arena = (flags & FLAG_MEM64_ARENA) !== 0;
+    const isaByte = view.getUint8(50);
+    if (isaByte === 0) isa = "x86_64";
+    else if (isaByte === 1) isa = "aarch64";
+    else throw invalid("ISA");
+    if (bytes.subarray(51, 64).some((byte) => byte !== 0)) throw invalid("reserved header");
   } else if (bytes.subarray(48, 64).some((byte) => byte !== 0)) {
     throw invalid("reserved header");
   }
@@ -137,13 +163,13 @@ export function decodeAotIndex(bytes: Uint8Array, options?: DecodeAotIndexOption
     byteCount,
   );
   const packs = decodePacks(bytes, view, packsOffset, packCount, sources.length, memberCount);
-  const rawMembers = decodeMembers(bytes, view, membersOffset, memberCount, sources.length, packs.length, spanCount);
+  const rawMembers = decodeMembers(bytes, view, membersOffset, memberCount, sources.length, packs.length, spanCount, isa);
   const expectedPackMembers = new Uint16Array(packs.length);
 
   let members: AotIndexMember[];
   if (includeSpans) {
     const dataCopy = bytes.slice(dataOffset, dataOffset + byteCount);
-    const spans = decodeSpans(view, spansOffset, spanCount, dataCopy, byteCount, minimumDataStart);
+    const spans = decodeSpans(view, spansOffset, spanCount, dataCopy, byteCount, minimumDataStart, isa);
     members = rawMembers.map((member, index) => {
       const pack = packs[member.packIndex];
       if (
@@ -160,7 +186,7 @@ export function decodeAotIndex(bytes: Uint8Array, options?: DecodeAotIndexOption
       return { ...identity, spans: memberSpans };
     });
   } else {
-    validateAllSpanRecordsInPlace(view, spansOffset, spanCount, byteCount, minimumDataStart);
+    validateAllSpanRecordsInPlace(view, spansOffset, spanCount, byteCount, minimumDataStart, isa);
     members = rawMembers.map((member, index) => {
       const pack = packs[member.packIndex];
       if (
@@ -179,7 +205,7 @@ export function decodeAotIndex(bytes: Uint8Array, options?: DecodeAotIndexOption
   if (packs.some((pack, index) => expectedPackMembers[index] !== pack.memberCount)) {
     throw invalid("pack member coverage");
   }
-  return { executionMode, flatWindowMode, smpCoherent, sharedMemory, sources, packs, members };
+  return { executionMode, isa, flatWindowMode, smpCoherent, sharedMemory, wasmOptimized, mem64Arena, sources, packs, members };
 }
 
 /**
@@ -296,6 +322,7 @@ function decodeMembers(
   sourceCount: number,
   packCount: number,
   totalSpans: number,
+  isa: AotIndexIsa,
 ): RawMember[] {
   const members: RawMember[] = [];
   let previous: readonly [number, bigint] | undefined;
@@ -305,6 +332,9 @@ function decodeMembers(
     const packIndex = view.getUint16(start + 2, true);
     const packMemberIndex = view.getUint16(start + 4, true);
     const entryOffset = view.getBigUint64(start + 12, true);
+    if (isa === "aarch64" && (entryOffset & 3n) !== 0n) {
+      throw invalid("ARM64 entry alignment");
+    }
     const capabilityRevision = view.getUint8(start + 7);
     if (capabilityRevision > 1 || view.getUint16(4, true) === 1 && capabilityRevision !== 0) {
       throw invalid("capability revision");
@@ -346,10 +376,12 @@ function decodeSpans(
   dataCopy: Uint8Array<ArrayBuffer>,
   dataLength: number,
   minimumDataStart: number,
+  isa: AotIndexIsa,
 ): AotIndexSpan[] {
   const out = new Array<AotIndexSpan>(count);
   for (let index = 0; index < count; index += 1) {
     const start = offset + index * SPAN_LENGTH;
+    const imageOffset = view.getBigUint64(start, true);
     const dataStart = view.getUint32(start + 8, true);
     const byteLength = view.getUint16(start + 12, true);
     const edgeKind = view.getUint8(start + 22);
@@ -358,10 +390,11 @@ function decodeSpans(
     if (
       dataStart < minimumDataStart || byteLength < 1 || byteLength > 15
       || dataStart + byteLength > dataLength
+      || (isa === "aarch64" && (byteLength !== 4 || (imageOffset & 3n) !== 0n))
       || view.getUint8(start + 23) !== 0 || !validEdge(edgeKind, target, continuation)
     ) throw invalid("span record");
     out[index] = {
-      imageOffset: view.getBigUint64(start, true),
+      imageOffset,
       fileOffset: view.getBigUint64(start + 40, true),
       bytes: dataCopy.subarray(dataStart, dataStart + byteLength),
       blockIndex: view.getUint16(start + 14, true),
@@ -423,9 +456,11 @@ function validateAllSpanRecordsInPlace(
   count: number,
   dataLength: number,
   minimumDataStart: number,
+  isa: AotIndexIsa,
 ): void {
   for (let index = 0; index < count; index += 1) {
     const start = offset + index * SPAN_LENGTH;
+    const imageOffset = view.getBigUint64(start, true);
     const dataStart = view.getUint32(start + 8, true);
     const byteLength = view.getUint16(start + 12, true);
     const edgeKind = view.getUint8(start + 22);
@@ -434,6 +469,7 @@ function validateAllSpanRecordsInPlace(
     if (
       dataStart < minimumDataStart || byteLength < 1 || byteLength > 15
       || dataStart + byteLength > dataLength
+      || (isa === "aarch64" && (byteLength !== 4 || (imageOffset & 3n) !== 0n))
       || view.getUint8(start + 23) !== 0 || !validEdge(edgeKind, target, continuation)
     ) throw invalid("span record");
   }

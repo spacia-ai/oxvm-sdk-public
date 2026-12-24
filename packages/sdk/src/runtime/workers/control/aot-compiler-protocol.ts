@@ -1,10 +1,10 @@
 import { boolean, exactKeys, integer, record, string } from "../../decode.js";
 import { VMError } from "../../errors.js";
-import type { AotIndexExecutionMode } from "../../core-abi/aot-index.js";
+import type { AotIndexExecutionMode, AotIndexIsa } from "../../core-abi/aot-index.js";
 import type { WasmCodeCacheScope } from "./wasm-code-cache.js";
 
-/** Version 3 carries `sharedMemory` for off-thread AOT Liftoff warm-up alongside `executionMode` and `cacheScope`. */
-export const AOT_COMPILER_PROTOCOL_VERSION = 3;
+/** Version 4 adds `isa` (`"x86_64" | "aarch64"`) for dual-ISA Userspace AOT pack validation and warm-up. */
+export const AOT_COMPILER_PROTOCOL_VERSION = 4;
 
 export interface AotCompilerRequest {
   readonly version: typeof AOT_COMPILER_PROTOCOL_VERSION;
@@ -13,6 +13,7 @@ export interface AotCompilerRequest {
   readonly runtimeEpoch: number;
   readonly catalogGeneration: bigint;
   readonly executionMode: AotIndexExecutionMode;
+  readonly isa: AotIndexIsa;
   readonly sharedMemory: boolean;
   readonly cacheScope: WasmCodeCacheScope | null;
   readonly url: string;
@@ -48,8 +49,8 @@ export type AotCompilerResponse =
 export function decodeAotCompilerRequest(value: unknown): AotCompilerRequest {
   const message = record(value, "AOT compiler request");
   exactKeys(message, [
-    "version", "type", "id", "runtimeEpoch", "catalogGeneration", "executionMode", "sharedMemory",
-    "cacheScope", "url", "byteLength", "sha256", "sourceSha256", "memberCount",
+    "version", "type", "id", "runtimeEpoch", "catalogGeneration", "executionMode", "isa",
+    "sharedMemory", "cacheScope", "url", "byteLength", "sha256", "sourceSha256", "memberCount",
   ]);
   if (
     integer(message["version"], "AOT compiler protocol") !== AOT_COMPILER_PROTOCOL_VERSION
@@ -59,6 +60,10 @@ export function decodeAotCompilerRequest(value: unknown): AotCompilerRequest {
   if (executionMode !== "system" && executionMode !== "userspace") {
     throw protocol("AOT compiler execution mode is invalid");
   }
+  const isa = message["isa"];
+  if (isa !== "x86_64" && isa !== "aarch64") {
+    throw protocol("AOT compiler ISA is invalid");
+  }
   return {
     version: AOT_COMPILER_PROTOCOL_VERSION,
     type: "compile",
@@ -66,6 +71,7 @@ export function decodeAotCompilerRequest(value: unknown): AotCompilerRequest {
     runtimeEpoch: integer(message["runtimeEpoch"], "AOT runtime epoch", 1),
     catalogGeneration: positiveBigint(message["catalogGeneration"], "AOT catalog generation"),
     executionMode,
+    isa,
     sharedMemory: boolean(message["sharedMemory"], "AOT pack shared memory"),
     cacheScope: decodeCacheScope(message["cacheScope"]),
     url: httpUrl(message["url"]),

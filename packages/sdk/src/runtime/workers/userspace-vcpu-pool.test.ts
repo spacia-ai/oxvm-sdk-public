@@ -282,4 +282,66 @@ describe("UserspaceVcpuPool drain lifecycle", () => {
 
     pool.dispose();
   });
+
+  it("broadcasts AOT index and compiled packs to all active secondary vCPU workers", () => {
+    const created: FakeWorker[] = [];
+    vi.stubGlobal("crossOriginIsolated", true);
+    vi.stubGlobal("Worker", class MockWorker extends FakeWorker {
+      constructor() {
+        super();
+        created.push(this);
+      }
+    });
+
+    const pool = new UserspaceVcpuPool({
+      module: new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0])),
+      memory: new WebAssembly.Memory({ initial: 1, maximum: 2, shared: true }),
+      source: "/oxidevm_userspace_shared.wasm",
+      cpus: 3,
+      target: "android-arm64",
+      jitTier: "tier2",
+      onWake: vi.fn(),
+      onFatal: vi.fn(),
+    });
+    const packMod = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));
+    const sha = "cd".repeat(32);
+    const indexBytes = new Uint8Array(64);
+    indexBytes.set([0x4f, 0x58, 0x41, 0x49]);
+    pool.publishAotIndex(indexBytes, "aarch64", 1n);
+    pool.publishAotPack({
+      sha256: sha,
+      sourceSha256: "ef".repeat(32),
+      phase: "command",
+      bytes: 512,
+      memberCount: 2,
+      score: 8,
+      isa: "aarch64",
+      module: packMod,
+    });
+    for (const worker of created) {
+      expect(worker.messages).toHaveLength(3);
+      expect(decodeUserspaceVcpuCommand(worker.messages[1]).type).toBe("aot-index-ready");
+      expect(decodeUserspaceVcpuCommand(worker.messages[2]).type).toBe("aot-pack-ready");
+    }
+
+    const sha2 = "12".repeat(32);
+    pool.publishAotPack({
+      sha256: sha2,
+      sourceSha256: "ef".repeat(32),
+      phase: "ready",
+      bytes: 256,
+      memberCount: 1,
+      score: 4,
+      isa: "aarch64",
+      module: packMod,
+    });
+    for (const worker of created) {
+      expect(worker.messages).toHaveLength(4);
+      const msg = decodeUserspaceVcpuCommand(worker.messages[3]);
+      expect(msg.type).toBe("aot-pack-ready");
+      if (msg.type === "aot-pack-ready") expect(msg.sha256).toBe(sha2);
+    }
+
+    pool.dispose();
+  });
 });

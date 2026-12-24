@@ -57,10 +57,18 @@ export interface CommonImageRecipe {
   readonly evidence?: EvidenceInputs;
 }
 
+export interface UserspaceAotSidecarRecipe {
+  readonly sidecarDir: string;
+  readonly coreRuntimeKey: string;
+  readonly command?: string;
+  readonly environment?: readonly { readonly name: string; readonly value: string }[];
+}
+
 export interface UserspaceImageRecipe extends CommonImageRecipe {
   readonly mode: "userspace";
   readonly cpuProfile?: UserspaceCpuProfile;
   readonly nativeUtilities?: NativeUtilityRequirement;
+  readonly aotSidecar?: UserspaceAotSidecarRecipe;
   readonly source: RootfsSource;
   readonly resources?: { readonly memoryMiB?: number; readonly maxProcesses?: number };
   /** Owner recorded for `/workspace` and every entry below it, whatever the source recorded.

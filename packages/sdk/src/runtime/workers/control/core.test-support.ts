@@ -1,4 +1,4 @@
-import { JIT_API_VERSION } from "../../core-abi/jit.js";
+import { JIT_API_VERSION, JIT_CONTEXT_LENGTH } from "../../core-abi/jit.js";
 import { JIT_CACHE_BYTES } from "../../jit-cache.js";
 import { CORE_API_VERSION, createCore } from "./core.js";
 
@@ -19,6 +19,7 @@ export function recordingCore(validateStatus = 0, memoryPages = 2) {
     oxidevm_jit_api_version: () => JIT_API_VERSION,
     oxidevm_staging_ptr: () => 0,
     oxidevm_staging_resize: () => 0,
+    oxidevm_jit_context_len: () => (memoryPages * 65_536 >= JIT_CONTEXT_LENGTH ? JIT_CONTEXT_LENGTH : 0),
     oxidevm_system_restore_validate: (...args: unknown[]) => {
       calls.push({ name: "oxidevm_system_restore_validate", args });
       return validateStatus;

@@ -8,8 +8,7 @@ import {
 } from "./decode.js";
 import { decodeEd25519Signature, verifyEd25519 } from "./ed25519.js";
 import { managedImageUrl } from "./managed-image.js";
-import { CORE_API_VERSION, JIT_API_VERSION, JIT_CONTEXT_VERSION } from "./core-abi.js";
-import { USERSPACE_API_VERSION } from "./userspace-abi.js";
+import { CORE_API_VERSION, JIT_API_VERSION, JIT_CONTEXT_VERSION, USERSPACE_API_VERSION } from "./core-abi/versions.js";
 
 const SHA256 = /^[0-9a-f]{64}$/u;
 const IDENTIFIER = /^[a-z0-9][a-z0-9._-]{0,63}$/u;
@@ -20,7 +19,7 @@ const MAX_ENVIRONMENT_VALUE_BYTES = 64 * 1024;
 const MAX_INDEX_BYTES = 128 * 1024 * 1024;
 const MAX_PACK_BYTES = 4 * 1024 * 1024;
 const MAX_CATALOG_PACK_BYTES = 128 * 1024 * 1024;
-const MAX_PACKS = 64;
+const MAX_PACKS = 256;
 const MAX_PACK_MEMBERS = 256;
 
 export interface AotArtifact {
@@ -91,11 +90,23 @@ interface CurrentAotCompatibility extends AotCpuCompatibility {
   readonly capabilityRevision: 0 | 1;
 }
 
-interface UserspaceAotCompatibility extends CurrentAotCompatibility {
+interface UserspaceAotCompatibility {
+  readonly coreRuntimeKey: string;
+  readonly coreApi: typeof CORE_API_VERSION;
+  readonly jitApi: typeof JIT_API_VERSION;
+  readonly jitContext: typeof JIT_CONTEXT_VERSION;
+  readonly ripMap: 2;
+  readonly irMap: 5;
+  readonly cpuProfile: "x86-64-v3" | "android-arm64";
+  readonly mode: "long" | "aarch64";
+  readonly cpl: 3;
+  readonly codeAttributes: number;
+  readonly capabilityRevision: 0 | 1;
   readonly userspaceApi: typeof USERSPACE_API_VERSION;
   readonly flatWindowMode: boolean;
   readonly smpCoherent: boolean;
   readonly sharedMemory: boolean;
+  readonly wasmOptimized?: boolean;
 }
 
 type AotVersion =
@@ -249,67 +260,90 @@ function decodeTrainingDigests(value: unknown): AotCatalog["trainingSha256"] {
 
 function decodeCompatibility(value: unknown, schemaVersion: 1 | 2 | 3): AotVersion {
   const compatibility = record(value, "AOT compatibility");
+  const hasWasmOptimized = schemaVersion === 3 && Object.prototype.hasOwnProperty.call(compatibility, "wasmOptimized");
   exactKeys(compatibility, [
     "coreRuntimeKey", "coreApi", "jitApi", "jitContext", "ripMap", "irMap", "cpuProfile",
     "mode", "cpl", "codeAttributes",
     ...(schemaVersion >= 2 ? ["capabilityRevision"] : []),
     ...(schemaVersion === 3 ? ["userspaceApi", "flatWindowMode", "smpCoherent", "sharedMemory"] : []),
+    ...(hasWasmOptimized ? ["wasmOptimized"] : []),
   ]);
+  const rawCpuProfile = string(compatibility["cpuProfile"], "AOT CPU profile");
+  const rawMode = string(compatibility["mode"], "AOT mode");
+  const validProfileAndMode = schemaVersion === 3
+    ? (rawCpuProfile === "x86-64-v3" && rawMode === "long")
+      || (rawCpuProfile === "android-arm64" && rawMode === "aarch64")
+    : rawCpuProfile === "x86-64-v3" && rawMode === "long";
   if (
     integer(compatibility["coreApi"], "AOT core API") !== (schemaVersion === 1 ? 7 : CORE_API_VERSION)
     || integer(compatibility["jitApi"], "AOT JIT API") !== (schemaVersion === 1 ? 51 : JIT_API_VERSION)
     || integer(compatibility["jitContext"], "AOT JIT context") !== (schemaVersion === 1 ? 31 : JIT_CONTEXT_VERSION)
     || integer(compatibility["ripMap"], "AOT RIP map") !== 2
     || integer(compatibility["irMap"], "AOT IR map") !== 5
-    || string(compatibility["cpuProfile"], "AOT CPU profile") !== "x86-64-v3"
-    || string(compatibility["mode"], "AOT mode") !== "long"
+    || !validProfileAndMode
     || integer(compatibility["cpl"], "AOT CPL") !== 3
   ) {
     throw protocolError("AOT catalog is incompatible with this runtime");
   }
-  const cpu: AotCpuCompatibility = {
-    coreRuntimeKey: digest(
-      compatibility["coreRuntimeKey"],
-      "AOT core runtime key",
-    ),
-    ripMap: 2,
-    irMap: 5,
-    cpuProfile: "x86-64-v3",
-    mode: "long",
-    cpl: 3,
-    codeAttributes: integer(
-      compatibility["codeAttributes"],
-      "AOT code attributes",
-      0,
-      0xffff,
-    ),
-  };
+  const coreRuntimeKey = digest(compatibility["coreRuntimeKey"], "AOT core runtime key");
+  const codeAttributes = integer(compatibility["codeAttributes"], "AOT code attributes", 0, 0xffff);
   if (schemaVersion === 1) {
+    const cpu: AotCpuCompatibility = {
+      coreRuntimeKey,
+      ripMap: 2,
+      irMap: 5,
+      cpuProfile: "x86-64-v3",
+      mode: "long",
+      cpl: 3,
+      codeAttributes,
+    };
     return { schemaVersion: 1, runtime: "system", compatibility: { ...cpu, coreApi: 7, jitApi: 51, jitContext: 31 } };
   }
   const capabilityRevision = integer(compatibility["capabilityRevision"], "AOT capability revision", 0, 1);
-  const current: CurrentAotCompatibility = {
-    ...cpu,
-    coreApi: CORE_API_VERSION,
-    jitApi: JIT_API_VERSION,
-    jitContext: JIT_CONTEXT_VERSION,
-    capabilityRevision: capabilityRevision === 1 ? 1 : 0,
-  };
+  const rev: 0 | 1 = capabilityRevision === 1 ? 1 : 0;
   if (schemaVersion === 2) {
+    const current: CurrentAotCompatibility = {
+      coreRuntimeKey,
+      ripMap: 2,
+      irMap: 5,
+      cpuProfile: "x86-64-v3",
+      mode: "long",
+      cpl: 3,
+      codeAttributes,
+      coreApi: CORE_API_VERSION,
+      jitApi: JIT_API_VERSION,
+      jitContext: JIT_CONTEXT_VERSION,
+      capabilityRevision: rev,
+    };
     return { schemaVersion: 2, runtime: "system", compatibility: current };
   }
   if (integer(compatibility["userspaceApi"], "AOT Userspace API") !== USERSPACE_API_VERSION) {
     throw protocolError("AOT catalog Userspace API is incompatible with this runtime");
   }
+  const userspaceProfile: "x86-64-v3" | "android-arm64" = rawCpuProfile === "android-arm64" ? "android-arm64" : "x86-64-v3";
+  const userspaceMode: "long" | "aarch64" = rawMode === "aarch64" ? "aarch64" : "long";
   return {
     schemaVersion: 3,
     runtime: "userspace",
     compatibility: {
-      ...current,
+      coreRuntimeKey,
+      coreApi: CORE_API_VERSION,
+      jitApi: JIT_API_VERSION,
+      jitContext: JIT_CONTEXT_VERSION,
+      ripMap: 2,
+      irMap: 5,
+      cpuProfile: userspaceProfile,
+      mode: userspaceMode,
+      cpl: 3,
+      codeAttributes,
+      capabilityRevision: rev,
       userspaceApi: USERSPACE_API_VERSION,
       flatWindowMode: boolean(compatibility["flatWindowMode"], "AOT flat-window mode"),
       smpCoherent: boolean(compatibility["smpCoherent"], "AOT SMP coherence"),
       sharedMemory: boolean(compatibility["sharedMemory"], "AOT shared memory"),
+      ...(hasWasmOptimized
+        ? { wasmOptimized: boolean(compatibility["wasmOptimized"], "AOT Wasm optimized") }
+        : {}),
     },
   };
 }

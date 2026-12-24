@@ -181,7 +181,7 @@ describe("AOT prewarm priority", () => {
       indexSha256: "cc".repeat(32),
       coreRuntimeKey: core.runtimeKey,
       keyId: "test-key",
-      signatureVerified: true,
+      signatureVerified: true as const,
       index,
       packs: digests.map((sha256, idx) => ({
         url: `https://example.test/aot/pack-${String(idx)}.wasm`,
@@ -237,7 +237,7 @@ describe("AOT prewarm priority", () => {
       indexSha256: "cc".repeat(32),
       coreRuntimeKey: core.runtimeKey,
       keyId: "test-key",
-      signatureVerified: true,
+      signatureVerified: true as const,
       index,
       packs: digests.map((sha256, idx) => ({
         url: `https://example.test/aot/pack-${String(idx)}.wasm`,
@@ -255,5 +255,203 @@ describe("AOT prewarm priority", () => {
 
     expect(workers.every((worker) => worker.terminated)).toBe(true);
     expect(runtime.status().packs.every((pack) => pack.state === "failed")).toBe(true);
+  });
+
+  it("enforces monotonic smpCoherent compatibility and broadcasts compiled packs to shadow secondary runtimes", () => {
+    const workers: FakeCompilerWorker[] = [];
+    const compiledBroadcasts: string[] = [];
+    const runtime = new AotRuntime({
+      mode: "userspace",
+      maxWorkers: 1,
+      codeCacheScope: null,
+      factory: () => {
+        const worker = new FakeCompilerWorker();
+        workers.push(worker);
+        return worker;
+      },
+    });
+    runtime.setOnPackCompiled((pack) => compiledBroadcasts.push(pack.sha256));
+    const { core } = recordingCore();
+    const digests = ["11".repeat(32)];
+    const sourceSha256 = "01".repeat(32);
+
+    // Non-SMP index MUST fail closed on an SMP-coherent (4-CPU) runtime.
+    const nonSmpIndex = buildUserspaceOxaiIndex(digests, 1024, true);
+    const makeConfig = (index: Uint8Array) => ({
+      kind: "ready" as const,
+      catalogUrl: "https://example.test/aot/catalog.json",
+      catalogSha256: "aa".repeat(32),
+      machineSha256: "bb".repeat(32),
+      indexSha256: "cc".repeat(32),
+      coreRuntimeKey: core.runtimeKey,
+      keyId: "test-key",
+      signatureVerified: true as const,
+      index,
+      packs: digests.map((sha256) => ({
+        url: `https://example.test/aot/${sha256}.wasm`,
+        sha256,
+        sourceSha256,
+        phase: "command" as const,
+        bytes: 1024,
+        memberCount: 1,
+        score: 10,
+      })),
+    });
+    runtime.configure(core, makeConfig(nonSmpIndex), {
+      isa: "x86_64",
+      flatWindowMode: true,
+      smpCoherent: true,
+      sharedMemory: true,
+    });
+    expect(runtime.status().kind).toBe("disabled");
+    expect(runtime.status().reason).toBe("invalid-catalog");
+
+    // Monotonic: an smpCoherent=true index IS accepted on BOTH 1-CPU (smpCoherent: false) and 4-CPU.
+    const smpIndex = buildUserspaceOxaiIndex(digests, 1024, true);
+    smpIndex[49] = 0x07; // flatWindow + smpCoherent + sharedMemory
+    runtime.configure(core, makeConfig(smpIndex), {
+      isa: "x86_64",
+      flatWindowMode: true,
+      smpCoherent: false,
+      sharedMemory: true,
+    });
+    expect(runtime.status().kind).toBe("configured");
+    const req = workers[0]?.sent[0];
+    if (req === undefined) throw new Error("expected compile request");
+    workers[0]?.emitCompiled(req);
+    expect(compiledBroadcasts).toEqual(digests);
+    expect(runtime.lookupCompiledModule(digests[0] ?? "")).toBe(EMPTY_WASM);
+
+    // Secondary vCPU shadow hydration receives the broadcast index + compiled pack.
+    const broadcast = runtime.catalogBroadcast();
+    if (broadcast === undefined) throw new Error("expected catalog broadcast");
+    expect(broadcast.isa).toBe("x86_64");
+    expect(broadcast.packs).toHaveLength(1);
+    const secondary = new AotRuntime({ mode: "userspace", codeCacheScope: null });
+    expect(secondary.configureSecondaryShadow(broadcast.indexBytes, broadcast.isa, broadcast.catalogGeneration)).toBe(true);
+    for (const pack of broadcast.packs) secondary.receiveBroadcastPack(pack);
+    expect(secondary.lookupCompiledModule(digests[0] ?? "")).toBe(EMPTY_WASM);
+  });
+
+  it("synchronizes catalogGeneration from Rust oxidevm_jit_aot_catalog_generation export", () => {
+    const workers: FakeCompilerWorker[] = [];
+    const runtime = new AotRuntime({
+      mode: "userspace",
+      maxWorkers: 1,
+      codeCacheScope: null,
+      factory: () => {
+        const worker = new FakeCompilerWorker();
+        workers.push(worker);
+        return worker;
+      },
+    });
+    const { core } = recordingCore();
+    const exportsWithGen: Readonly<Record<string, unknown>> = new Proxy(core.exports, {
+      get(target, prop, receiver): unknown {
+        if (prop === "oxidevm_jit_aot_catalog_generation") return () => 7n;
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+    const coreWithGen = { ...core, exports: exportsWithGen };
+    const digests = ["11".repeat(32)];
+    const index = buildUserspaceOxaiIndex(digests, 1024, false);
+    runtime.configure(coreWithGen, {
+      kind: "ready",
+      catalogUrl: "https://example.test/aot/catalog.json",
+      catalogSha256: "aa".repeat(32),
+      machineSha256: "bb".repeat(32),
+      indexSha256: "cc".repeat(32),
+      coreRuntimeKey: coreWithGen.runtimeKey,
+      keyId: "test-key",
+      signatureVerified: true as const,
+      index,
+      packs: [{
+        url: "https://example.test/aot/pack-0.wasm",
+        sha256: digests[0] ?? "",
+        sourceSha256: "01".repeat(32),
+        phase: "command" as const,
+        bytes: 1024,
+        memberCount: 1,
+        score: 10,
+      }],
+    }, { isa: "x86_64", flatWindowMode: true, sharedMemory: false });
+
+    const req = workers[0]?.sent[0];
+    if (req === undefined) throw new Error("expected compile request");
+    expect(req.catalogGeneration).toBe(7n);
+    workers[0]?.emitCompiled(req);
+    expect(runtime.catalogBroadcast()?.catalogGeneration).toBe(7n);
+  });
+
+  it("hydrates Tier A packs at full depth then throttles Tier B background packs and releases excess workers", () => {
+    const workers: FakeCompilerWorker[] = [];
+    const compiled: string[] = [];
+    const runtime = new AotRuntime({
+      mode: "userspace",
+      maxWorkers: 6,
+      codeCacheScope: null,
+      factory: () => {
+        const worker = new FakeCompilerWorker();
+        workers.push(worker);
+        return worker;
+      },
+    });
+    runtime.setOnPackCompiled((pack) => compiled.push(pack.sha256));
+    const { core } = recordingCore();
+    const digests = Array.from({ length: 20 }, (_, i) => i.toString(16).padStart(2, "0").repeat(32));
+    const sourceSha256 = "01".repeat(32);
+    const index = buildUserspaceOxaiIndex(digests, 1024, true);
+
+    runtime.configure(core, {
+      kind: "ready",
+      catalogUrl: "https://example.test/aot/catalog.json",
+      catalogSha256: "aa".repeat(32),
+      machineSha256: "bb".repeat(32),
+      indexSha256: "cc".repeat(32),
+      coreRuntimeKey: core.runtimeKey,
+      keyId: "test-key",
+      signatureVerified: true as const,
+      index,
+      packs: digests.map((sha256, idx) => ({
+        url: `https://example.test/aot/pack-${String(idx)}.wasm`,
+        sha256,
+        sourceSha256,
+        phase: "command" as const,
+        bytes: 1024,
+        memberCount: 1,
+        score: (idx + 1) * 10,
+      })),
+    }, { flatWindowMode: true, sharedMemory: true });
+
+    // 6 workers spawned for Tier A (top 16), 2 inflight per worker = 12 dispatched immediately.
+    expect(workers).toHaveLength(6);
+    expect(runtime.tierAReady()).toBe(false);
+    expect(workers.reduce((sum, w) => sum + w.sent.length, 0)).toBe(12);
+
+    // Finish all Tier A requests (top 16 packs).
+    const tierAShas = new Set(digests.slice(-16));
+    const completed = new Set<number>();
+    while (!runtime.tierAReady()) {
+      for (const worker of workers) {
+        for (const req of [...worker.sent]) {
+          if (!completed.has(req.id) && tierAShas.has(req.sha256)) {
+            completed.add(req.id);
+            worker.emitCompiled(req);
+          }
+        }
+      }
+    }
+    expect(runtime.tierAReady()).toBe(true);
+    // Excess workers 4 and 5 are terminated once idle in Tier B.
+    for (const worker of workers) {
+      for (const req of [...worker.sent]) {
+        if (!completed.has(req.id)) {
+          completed.add(req.id);
+          worker.emitCompiled(req);
+        }
+      }
+    }
+    expect(compiled).toHaveLength(20);
+    expect(workers.every((worker) => worker.terminated)).toBe(true);
   });
 });

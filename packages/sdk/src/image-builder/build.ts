@@ -1,4 +1,5 @@
 import { buildRootfsPacks } from "./rootfs-packs.js";
+import { stageUserspaceAotSidecar } from "./aot-sidecar.js";
 import { sign } from "node:crypto";
 import { mkdtemp, open, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -124,8 +125,26 @@ async function buildImageOnce(input: ImageRecipe, options: BuildImageOptions, re
           blobs: tree.blobs.map(blob => ({ bytes: blob.bytes, sha256: blob.sha256, url: `./blobs/${blob.sha256}` })), entries: tree.entries,
           runtimes: { ...(muslLoader === undefined ? {} : { muslLoader }), ...(glibcLoader === undefined ? {} : { glibcLoader }), supportingFiles: [] }, provenance };
         const packs = await buildRootfsPacks(bundle, manifest, url, options.signal, { kind: "locality", first: recipe.packFirst ?? [] });
-        manifest = { ...record(manifest, "rootfs authoring manifest"), schemaVersion: android ? ANDROID_ARM64_ROOTFS_SCHEMA : USERSPACE_ROOTFS_SCHEMA, packs,
+        const stagedManifest = { ...record(manifest, "rootfs authoring manifest"), schemaVersion: android ? ANDROID_ARM64_ROOTFS_SCHEMA : USERSPACE_ROOTFS_SCHEMA, packs,
           ...(recipe.nativeUtilities === undefined ? {} : { nativeUtilities: recipe.nativeUtilities }) };
+        const decodedForAot = decodeUserspaceRootfsManifest(stagedManifest, url);
+        const aot = recipe.aotSidecar === undefined
+          ? undefined
+          : await stageUserspaceAotSidecar({
+            bundleDir: bundle,
+            manifestBaseUrl: url,
+            rootTreeSha256: decodedForAot.rootTreeSha256,
+            architecture: decodedForAot.architecture,
+            cpuProfile: decodedForAot.cpuProfile,
+            provenance: decodedForAot.provenance,
+            sidecarDir: resolve(options.recipeDir, recipe.aotSidecar.sidecarDir),
+            coreRuntimeKey: recipe.aotSidecar.coreRuntimeKey,
+            signing,
+            command: recipe.aotSidecar.command ?? recipe.smokeTest.command,
+            ...(recipe.aotSidecar.environment === undefined ? {} : { environment: recipe.aotSidecar.environment }),
+            ...(options.signal === undefined ? {} : { signal: options.signal }),
+          });
+        manifest = aot === undefined ? stagedManifest : { ...stagedManifest, aot };
         canonical = canonicalUserspaceRootfsBytes(decodeUserspaceRootfsManifest(manifest, url));
       } else {
         let kernel: Uint8Array<ArrayBuffer>; let initrd: Uint8Array<ArrayBuffer> | undefined; let diskPath: string; let commandLine: string;

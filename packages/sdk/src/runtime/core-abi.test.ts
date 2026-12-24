@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 
+import { JIT_THREADED_OP_PTR_OFFSET } from "./core-abi/jit.js";
 import {
   CORE_API_VERSION,
   CoreAbiError,
@@ -477,7 +478,8 @@ describe("core ABI JIT-action codec", () => {
   it("matches the 256K direct-dispatch context layout", () => {
     expect(CORE_API_VERSION).toBe(19);
     expect(JIT_API_VERSION).toBe(107);
-    expect(JIT_CONTEXT_LENGTH).toBe(17_100_480);
+    expect(JIT_CONTEXT_LENGTH).toBe(18_689_792);
+    expect(JIT_THREADED_OP_PTR_OFFSET).toBe(18_673_344);
   });
 
   it("decodes compile, install-only, and interpreter actions", () => {

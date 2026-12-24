@@ -29,7 +29,7 @@ export { decodeUserspaceSpawnResult, type UserspaceSpawnResult } from "./userspa
 /** API 162 bumps OXJR to version 6, adds bounded compound file operations (OXJR 65560..=65563), OXJT 26, and `oxidevm_userspace_js_submit_immediate`. */
 /** API 163 adds `HostNativeEntry::Test` (`sourceTag = 3`) for fast-path `node --test` CLI launches. */
 /** API 164 bumps OXJR to version 7, adds bounded batched module candidate resolution (OXJR 65564), OXJT 27, and unconditional VFS mutation_generation. */
-export const USERSPACE_API_VERSION = 165;
+export { USERSPACE_API_VERSION } from "./core-abi/versions.ts";
 /** Default encoder version, including every x86 trace. */
 export const USERSPACE_SYSCALL_TRACE_VERSION = 53;
 /** An OXLT record with an Android runtime-probe wait needs this version. */

@@ -3,6 +3,7 @@ import { equalBytes } from "../../equal-bytes.js";
 import {
   type CoreRunExit,
   JIT_ADDRESS_SPACE_OFFSET,
+  JIT_CONTEXT_LENGTH,
   JIT_DISPATCH_SLOT_GENERATIONS_OFFSET,
   decodeJitDispatchGeneration,
   decodeJitModuleExit,
@@ -179,11 +180,22 @@ export function synchronizeJitDispatchGeneration(
   loaded: Pick<Core, "exports" | "memory">,
   block: JitBlock,
 ): void {
+  const contextLength = typeof loaded.exports["oxidevm_jit_context_len"] === "function"
+    ? callNumber(loaded, "oxidevm_jit_context_len")
+    : loaded.memory.buffer.byteLength;
   const contextPointer = callNumber(loaded, "oxidevm_jit_context_ptr");
-  const word = new DataView(loaded.memory.buffer).getUint32(
-    contextPointer + JIT_DISPATCH_SLOT_GENERATIONS_OFFSET + block.slot * 4,
-    true,
-  );
+  const relativeOffset = JIT_DISPATCH_SLOT_GENERATIONS_OFFSET + block.slot * 4;
+  const offset = contextPointer + relativeOffset;
+  if (
+    contextLength < JIT_CONTEXT_LENGTH
+    || block.slot < 0
+    || relativeOffset + 4 > contextLength
+    || offset < 0
+    || offset + 4 > loaded.memory.buffer.byteLength
+  ) {
+    throw new VMError("VM_FAULT", "JIT context buffer is out of bounds for dispatch generation");
+  }
+  const word = new DataView(loaded.memory.buffer).getUint32(offset, true);
   const generation = decodeJitDispatchGeneration(word);
   if (generation === 0) {
     throw new VMError(

@@ -6,7 +6,7 @@ import { VMError } from "../runtime/errors.js";
 import { decodeNativeUtilitySuite } from "../runtime/native-utilities.js";
 import { exactKeys, integer, record, string } from "../runtime/decode.js";
 import { decodeSHA256 } from "../values.js";
-import type { BootFilesSource, CommonImageRecipe, SystemImageRecipe, EvidenceInputs, FileArtifactInput, ImageRecipe, UserspaceImageRecipe, KernelSource, RootfsSource } from "./contracts.js";
+import type { BootFilesSource, CommonImageRecipe, SystemImageRecipe, EvidenceInputs, FileArtifactInput, ImageRecipe, UserspaceAotSidecarRecipe, UserspaceImageRecipe, KernelSource, RootfsSource } from "./contracts.js";
 
 function text(value: unknown, label: string): string {
   const result = string(value, label);
@@ -108,9 +108,36 @@ function packFirst(value: unknown): readonly string[] {
   });
 }
 
+function aotSidecar(value: unknown): UserspaceAotSidecarRecipe {
+  const input = record(value, "aotSidecar");
+  exactKeys(input, ["sidecarDir", "coreRuntimeKey"], ["command", "environment"]);
+  const rawEnvironment = input["environment"];
+  let environment: readonly { readonly name: string; readonly value: string }[] | undefined;
+  if (rawEnvironment !== undefined) {
+    if (!Array.isArray(rawEnvironment) || rawEnvironment.length > 128) {
+      throw new VMError("INVALID_ARGUMENT", "aotSidecar.environment must be a bounded array");
+    }
+    const items: readonly unknown[] = rawEnvironment;
+    environment = items.map((entry, idx) => {
+      const item = record(entry, `aotSidecar.environment[${String(idx)}]`);
+      exactKeys(item, ["name", "value"]);
+      return {
+        name: text(item["name"], `aotSidecar.environment[${String(idx)}].name`),
+        value: string(item["value"], `aotSidecar.environment[${String(idx)}].value`),
+      };
+    });
+  }
+  return {
+    sidecarDir: text(input["sidecarDir"], "aotSidecar.sidecarDir"),
+    coreRuntimeKey: decodeSHA256(input["coreRuntimeKey"], "aotSidecar.coreRuntimeKey"),
+    ...(input["command"] === undefined ? {} : { command: text(input["command"], "aotSidecar.command") }),
+    ...(environment === undefined ? {} : { environment }),
+  };
+}
+
 export function decodeImageRecipe(value: unknown): ImageRecipe {
   const input = record(value, "image recipe");
-  exactKeys(input, ["id", "version", "mode", "source", "smokeTest"], ["cpuProfile", "sourceDateEpoch", "evidence", "resources", "boot", "disk", "workspace", "packFirst", "nativeUtilities"]);
+  exactKeys(input, ["id", "version", "mode", "source", "smokeTest"], ["cpuProfile", "sourceDateEpoch", "evidence", "resources", "boot", "disk", "workspace", "packFirst", "nativeUtilities", "aotSidecar"]);
   const id = text(input["id"], "id"); const version = text(input["version"], "version");
   if (![id, version].every(value => /^[a-z0-9][a-z0-9._-]{0,63}$/u.test(value))) throw new VMError("INVALID_ARGUMENT", "image ID/version must be bounded portable identifiers");
   const cpuProfile = input["cpuProfile"];
@@ -130,6 +157,7 @@ export function decodeImageRecipe(value: unknown): ImageRecipe {
     }
     return { ...common, mode: "userspace", source: decodedSource, ...(cpuProfile === undefined ? {} : { cpuProfile }),
       ...(input["nativeUtilities"] === undefined ? {} : { nativeUtilities: decodeNativeUtilitySuite(input["nativeUtilities"]) }),
+      ...(input["aotSidecar"] === undefined ? {} : { aotSidecar: aotSidecar(input["aotSidecar"]) }),
       ...(resources === undefined ? {} : { resources: { ...memoryMiB, ...(resources["maxProcesses"] === undefined ? {} : { maxProcesses: integer(resources["maxProcesses"], "maxProcesses", 1, 64) }) } }),
       ...(input["workspace"] === undefined ? {} : { workspace: workspace(input["workspace"]) }),
       ...(input["packFirst"] === undefined ? {} : { packFirst: packFirst(input["packFirst"]) }) };
@@ -137,6 +165,7 @@ export function decodeImageRecipe(value: unknown): ImageRecipe {
   if (input["mode"] !== "system") throw new VMError("INVALID_ARGUMENT", "mode must be system or userspace");
   if (cpuProfile === "android-arm64") throw new VMError("INVALID_ARGUMENT", "Android ARM64 requires Userspace mode");
   if (input["nativeUtilities"] !== undefined) throw new VMError("INVALID_ARGUMENT", "nativeUtilities is a Userspace recipe option");
+  if (input["aotSidecar"] !== undefined) throw new VMError("INVALID_ARGUMENT", "aotSidecar is a Userspace recipe option");
   if (input["workspace"] !== undefined) throw new VMError("INVALID_ARGUMENT", "workspace ownership is a Userspace recipe option; a System disk keeps the owners its source recorded");
   if (input["packFirst"] !== undefined) throw new VMError("INVALID_ARGUMENT", "packFirst is a Userspace recipe option; a System disk is delivered in fixed chunks");
   if (resources !== undefined) exactKeys(resources, [], ["memoryMiB", "vcpus"]);

@@ -156,33 +156,37 @@ it("pre-warms a bounded standby worker pool after modules load, claims ready wor
     await import("./broker.worker.js");
     if (scope.onmessage === undefined) throw new Error("Native broker did not install its bootstrap handler");
     scope.onmessage(new MessageEvent("message", { data: { version: 1, port: broker.port1, nonce: "standby-fixture" } }));
-    // Once modules resolve, 3 unassigned standby workers are prepared with zero guest data.
-    await vi.waitFor(() => expect(created).toHaveLength(3));
+    // Once modules resolve, 6 unassigned standby workers are prepared with zero guest data.
+    await vi.waitFor(() => expect(created).toHaveLength(6));
     const [standby0, standby1, standby2] = created;
-    if (standby0 === undefined || standby1 === undefined || standby2 === undefined) throw new Error("Expected 3 standby workers");
+    if (standby0 === undefined || standby1 === undefined || standby2 === undefined) throw new Error("Expected 6 standby workers");
     expect(standby0.posted).toEqual([]);
     expect(standby1.posted).toEqual([]);
     expect(standby2.posted).toEqual([]);
     // Unexpected message before assignment discards and terminates that standby slot.
     standby0.onmessage?.(new MessageEvent("message", { data: { version: 1, type: "forged" } }));
     expect(standby0.terminated).toBe(true);
-    // Mark standby2 ready (leaving standby1 still warming); claimWorker prefers the ready worker first.
+    // Mark standby2 ready (receiving stateless Wasm prewarm) and warm; claim prefers warm first.
     standby2.onmessage?.(new MessageEvent("message", { data: { version: 1, type: "worker-ready" } }));
     expect(standby2.terminated).toBe(false);
-    // A spawn claims ready standby2 and replenishes the pool back up to 3 standby workers (2 new workers: total 5).
+    expect(standby2.posted).toEqual([{ version: 1, type: "prewarm", compilerModule: empty, httpParserModule: empty }]);
+    standby2.onmessage?.(new MessageEvent("message", { data: { version: 1, type: "worker-warm" } }));
+    expect(standby2.terminated).toBe(false);
+    // A spawn claims warm standby2 and replenishes the pool back up to 6 standby workers (2 new workers: total 8).
     broker.port2.postMessage({ version: NATIVE_BROKER_PROCESS_VERSION, type: "spawn", pid: 1000, port: conn1.port1 }, [conn1.port1]);
-    await vi.waitFor(() => expect(created).toHaveLength(5));
-    // Active worker's own duplicate/late worker-ready is absorbed and never forwarded upstream.
+    await vi.waitFor(() => expect(created).toHaveLength(8));
+    // Active worker's own duplicate/late worker-ready or worker-warm is absorbed and never forwarded upstream.
     standby2.onmessage?.(new MessageEvent("message", { data: { version: 1, type: "worker-ready" } }));
+    standby2.onmessage?.(new MessageEvent("message", { data: { version: 1, type: "worker-warm" } }));
     await new Promise<void>(accept => setImmediate(accept));
     expect(received1).toEqual([]);
     // Stopping active standby2 terminates it permanently (never recycled).
     conn1.port2.postMessage({ version: NATIVE_BROKER_PROCESS_VERSION, type: "stop" });
     await vi.waitFor(() => expect(standby2.terminated).toBe(true));
-    // Next spawn claims standby1 (oldest remaining) and replenishes back to 3 (total 6).
+    // Next spawn claims standby1 (oldest remaining) and replenishes back to 6 (total 9).
     const conn2 = new MessageChannel(), sync1 = new MessageChannel();
     broker.port2.postMessage({ version: NATIVE_BROKER_PROCESS_VERSION, type: "spawn", pid: 1001, port: conn2.port1 }, [conn2.port1]);
-    await vi.waitFor(() => expect(created).toHaveLength(6));
+    await vi.waitFor(() => expect(created).toHaveLength(9));
     conn2.port2.postMessage({ version: NATIVE_BROKER_PROCESS_VERSION, type: "start", port: upstream1.port1, syncPort: sync1.port1, attention: null,
       value: { version: JS_PROCESS_PROTOCOL_VERSION, type: "start", port: upstream1.port1, generation: 1n, id: 1n, program: PROGRAM } }, [upstream1.port1, sync1.port1]);
     await vi.waitFor(() => expect(standby1.posted).toHaveLength(1));

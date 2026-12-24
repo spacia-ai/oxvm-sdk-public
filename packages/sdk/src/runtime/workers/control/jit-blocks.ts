@@ -50,11 +50,20 @@ export function jitDispatchers(loaded: Core): JitDispatchers {
   if (typeof memoryAccess !== "function" || typeof sideExit !== "function") {
     throw new VMError("CORE_LOAD_FAILED", "the JIT dispatcher host boundaries are missing");
   }
-  const bytes = localBytes(readExportedView(loaded, "oxidevm_jit_dispatcher_module"));
+  const mem64Dispatcher =
+    typeof loaded.exports["oxidevm_jit_dispatcher_mem64_module_ptr"] === "function"
+    && typeof loaded.exports["oxidevm_jit_dispatcher_mem64_module_len"] === "function"
+      ? loaded.guestMemory64
+      : undefined;
+  const bytes = localBytes(readExportedView(
+    loaded,
+    mem64Dispatcher !== undefined ? "oxidevm_jit_dispatcher_mem64_module" : "oxidevm_jit_dispatcher_module",
+  ));
   const module = engineJitCall("synchronous-compile", () => new WebAssembly.Module(bytes));
   const exports = engineJitCall("instantiation", () => new WebAssembly.Instance(module, {
     oxidevm: {
       memory: loaded.memory,
+      ...(mem64Dispatcher === undefined ? {} : { guest_memory: mem64Dispatcher }),
       dispatch_table: loaded.jitTable,
       record_dispatch_table: loaded.jitRecordingTable,
       memory_access: memoryAccess,
@@ -508,8 +517,25 @@ export function writeProfileModuleId(
   slot: number,
   profileModuleId: string | null,
 ): void {
+  const contextLength = callNumber(loaded, "oxidevm_jit_context_len");
+  if (contextLength === 0) {
+    if (profileModuleId !== null) {
+      throw new VMError("VM_FAULT", "JIT context is uninitialized for profile module slot");
+    }
+    return;
+  }
   const contextPointer = callNumber(loaded, "oxidevm_jit_context_ptr");
-  const offset = contextPointer + JIT_PROFILE_MODULE_IDS_OFFSET + slot * 8;
+  const relativeOffset = JIT_PROFILE_MODULE_IDS_OFFSET + slot * 8;
+  const offset = contextPointer + relativeOffset;
+  if (
+    contextLength < JIT_CONTEXT_LENGTH
+    || slot < 0
+    || relativeOffset + 8 > contextLength
+    || offset < 0
+    || offset + 8 > loaded.memory.buffer.byteLength
+  ) {
+    throw new VMError("VM_FAULT", "JIT context buffer is out of bounds for profile module slot");
+  }
   const view = new DataView(loaded.memory.buffer);
   view.setBigUint64(
     offset,

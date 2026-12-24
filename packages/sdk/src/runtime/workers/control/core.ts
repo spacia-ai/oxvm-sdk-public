@@ -235,6 +235,8 @@ export function readCoreRuntimeProfile(
 export interface Core {
   readonly exports: Readonly<Record<string, unknown>>;
   readonly memory: WebAssembly.Memory;
+  /** Optional `shared memory64` (`memory 1`) guest arena for Userspace Phase 3B. */
+  readonly guestMemory64?: WebAssembly.Memory;
   readonly runtimeKey: string;
   readonly jitBlocks: Map<string, JitBlock>;
   readonly jitBlocksBySlot: Map<number, JitBlock>;
@@ -496,6 +498,7 @@ export function createCore(
   jitCacheBytes: number,
   jitPolicy: JitEnginePolicy = jitEnginePolicy(),
   profile: CoreExportProfile = "system",
+  guestMemory64?: WebAssembly.Memory,
 ): Core {
   for (const name of requiredCoreFunctions(profile)) {
     if (typeof exports[name] !== "function") {
@@ -508,6 +511,7 @@ export function createCore(
   const loaded: Core = {
     exports,
     memory,
+    ...(guestMemory64 === undefined ? {} : { guestMemory64 }),
     runtimeKey,
     jitBlocks: new Map(),
     jitBlocksBySlot: new Map(),

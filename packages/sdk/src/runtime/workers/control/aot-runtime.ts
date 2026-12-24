@@ -1,7 +1,9 @@
 import {
   CORE_API_VERSION,
   type AotIndexExecutionMode,
+  type AotIndexIsa,
   type AotIndexMember,
+  type AotIndexPhase,
   type CorePendingAot,
   type DecodedAotIndex,
   decodeAotIndex,
@@ -37,9 +39,29 @@ export interface AotRuntimeOptions {
 }
 
 export interface AotRuntimeEnvironmentCheck {
+  readonly isa?: AotIndexIsa;
   readonly flatWindowMode?: boolean;
   readonly smpCoherent?: boolean;
   readonly sharedMemory?: boolean;
+  readonly arm64Instance?: WebAssembly.Instance;
+}
+
+export interface CompiledAotPackBroadcast {
+  readonly sha256: string;
+  readonly sourceSha256: string;
+  readonly phase: AotIndexPhase;
+  readonly bytes: number;
+  readonly memberCount: number;
+  readonly score: number;
+  readonly isa: AotIndexIsa;
+  readonly module: WebAssembly.Module;
+}
+
+export interface AotCatalogBroadcast {
+  readonly indexBytes: Uint8Array;
+  readonly isa: AotIndexIsa;
+  readonly catalogGeneration: bigint;
+  readonly packs: readonly CompiledAotPackBroadcast[];
 }
 
 export interface PreloadedAotPack {
@@ -101,6 +123,9 @@ export function compareAotPackPriority(
 
 const MAX_COMPILER_WORKERS = 8;
 const MAX_INFLIGHT_PER_WORKER = 2;
+const TIER_A_PACK_COUNT = 16;
+const TIER_B_MAX_WORKERS = 4;
+const TIER_B_MAX_INFLIGHT_PER_WORKER = 1;
 
 interface CompilerSlot {
   readonly transport: CompilerTransport;
@@ -140,9 +165,13 @@ export class AotRuntime {
   readonly #slots: CompilerSlot[] = [];
   readonly #packIndexBySha = new Map<string, number>();
   readonly #membersByPackKey = new Map<string, { readonly member: AotIndexMember; readonly index: number }>();
+  readonly #tierAShas = new Set<string>();
   #loaded: Core | undefined;
+  #arm64Instance: WebAssembly.Instance | undefined;
   #configuration: ReadyAot | undefined;
   #index: DecodedAotIndex | undefined;
+  #indexBytes: Uint8Array | undefined;
+  #onPackCompiled: ((pack: CompiledAotPackBroadcast, allCompiled: boolean) => void) | undefined;
   #queue: Pack[] = [];
   #runtimeEpoch = 0;
   #catalogGeneration = 0n;
@@ -165,14 +194,25 @@ export class AotRuntime {
     return this.#mode;
   }
 
+  /** Whether all Tier A (highest-priority boot/startup) packs have finished compiling or failed. */
+  tierAReady(): boolean {
+    for (const sha of this.#tierAShas) {
+      if (!this.#compiled.has(sha) && !this.#failed.has(sha)) return false;
+    }
+    return true;
+  }
+
   initialize(): void {
     this.#clearCacheAccounting();
     this.#loaded = undefined;
+    this.#arm64Instance = undefined;
     this.#disposeWorker();
     this.#configuration = undefined;
     this.#index = undefined;
+    this.#indexBytes = undefined;
     this.#packIndexBySha.clear();
     this.#membersByPackKey.clear();
+    this.#tierAShas.clear();
     this.#queue = [];
     this.#compiled.clear();
     this.#instances.clear();
@@ -186,6 +226,102 @@ export class AotRuntime {
     this.#skippedReason = "no-catalog";
   }
 
+  setOnPackCompiled(listener: ((pack: CompiledAotPackBroadcast, allCompiled: boolean) => void) | undefined): void {
+    this.#onPackCompiled = listener;
+  }
+
+  lookupCompiledModule(sha256: string): WebAssembly.Module | undefined {
+    this.#encountered.add(sha256);
+    const compiled = this.#compiled.get(sha256);
+    if (compiled !== undefined) return compiled.module;
+    const queuedIdx = this.#queue.findIndex((item) => item.sha256 === sha256);
+    if (queuedIdx > 0) {
+      const [promoted] = this.#queue.splice(queuedIdx, 1);
+      if (promoted !== undefined) this.#queue.unshift(promoted);
+    }
+    return undefined;
+  }
+
+  catalogBroadcast(): AotCatalogBroadcast | undefined {
+    const index = this.#index;
+    const indexBytes = this.#indexBytes;
+    if (index === undefined || indexBytes === undefined) return undefined;
+    const packs: CompiledAotPackBroadcast[] = [];
+    for (const [sha256, compiled] of this.#compiled) {
+      packs.push({
+        sha256,
+        sourceSha256: compiled.descriptor.sourceSha256,
+        phase: compiled.descriptor.phase,
+        bytes: compiled.descriptor.bytes,
+        memberCount: compiled.descriptor.memberCount,
+        score: compiled.descriptor.score,
+        isa: index.isa,
+        module: compiled.module,
+      });
+    }
+    return {
+      indexBytes: indexBytes.slice(),
+      isa: index.isa,
+      catalogGeneration: this.#catalogGeneration,
+      packs,
+    };
+  }
+
+  /** Hydrates a secondary x86-64 vCPU's shadow AOT map from the primary vCPU's verified index
+   *  (Rust already shares `Arc<AotIndex>` across vCPUs, so no catalog install call is made). */
+  configureSecondaryShadow(
+    indexBytes: Uint8Array,
+    isa: AotIndexIsa,
+    catalogGeneration: bigint,
+  ): boolean {
+    let index: DecodedAotIndex;
+    try {
+      index = decodeAotIndex(indexBytes, { includeSpans: false });
+    } catch {
+      return false;
+    }
+    if (index.executionMode !== this.#mode || index.isa !== isa) return false;
+    this.#disposeWorker();
+    this.#configuration = undefined;
+    this.#index = undefined;
+    this.#indexBytes = indexBytes.slice();
+    this.#packIndexBySha.clear();
+    this.#membersByPackKey.clear();
+    this.#tierAShas.clear();
+    this.#queue = [];
+    this.#compiled.clear();
+    this.#instances.clear();
+    this.#encountered.clear();
+    this.#failed.clear();
+    this.#catalogGeneration = catalogGeneration;
+    this.#armedForBoot = false;
+    this.#installDecodedIndex(index);
+    return true;
+  }
+
+  /** Installs a structured-cloned precompiled AOT pack received from vCPU 0 into this secondary worker. */
+  receiveBroadcastPack(pack: CompiledAotPackBroadcast): void {
+    const index = this.#index;
+    if (index === undefined || index.isa !== pack.isa) return;
+    if (this.#compiled.has(pack.sha256)) return;
+    this.#compiled.set(pack.sha256, {
+      descriptor: {
+        url: `https://oxvm-broadcast.invalid/${pack.sha256}.wasm`,
+        sha256: pack.sha256,
+        sourceSha256: pack.sourceSha256,
+        phase: pack.phase,
+        bytes: pack.bytes,
+        memberCount: pack.memberCount,
+        score: pack.score,
+      },
+      module: pack.module,
+      fetchMilliseconds: 0,
+      hashMilliseconds: 0,
+      compileMilliseconds: 0,
+      beforeFirstEncounter: true,
+    });
+  }
+
   configure(
     loaded: Core,
     configuration: PreparedManagedImage["aot"],
@@ -193,11 +329,14 @@ export class AotRuntime {
   ): void {
     this.#clearCacheAccounting();
     this.#loaded = loaded;
+    this.#arm64Instance = environment?.arm64Instance;
     this.#disposeWorker();
     this.#configuration = undefined;
     this.#index = undefined;
+    this.#indexBytes = undefined;
     this.#packIndexBySha.clear();
     this.#membersByPackKey.clear();
+    this.#tierAShas.clear();
     this.#queue = [];
     this.#compiled.clear();
     this.#instances.clear();
@@ -207,14 +346,15 @@ export class AotRuntime {
     this.#catalogGeneration += 1n;
     this.#instantiateMilliseconds = 0;
     this.#armedForBoot = true;
+    const isArm64Target = environment?.isa === "aarch64";
     if (configuration.kind === "skipped") {
       this.#skippedReason = configuration.reason;
-      assertStatus(callNumber(loaded, "oxidevm_jit_aot_catalog_clear"));
+      this.#clearEngineCatalog(loaded, isArm64Target);
       return;
     }
-    if (configuration.coreRuntimeKey !== loaded.runtimeKey) {
+    if (!isArm64Target && configuration.coreRuntimeKey !== loaded.runtimeKey) {
       this.#skippedReason = "invalid-catalog";
-      assertStatus(callNumber(loaded, "oxidevm_jit_aot_catalog_clear"));
+      this.#clearEngineCatalog(loaded, isArm64Target);
       return;
     }
     let index: DecodedAotIndex;
@@ -223,29 +363,36 @@ export class AotRuntime {
       reconcileIndex(index, configuration);
     } catch {
       this.#skippedReason = "invalid-catalog";
-      assertStatus(callNumber(loaded, "oxidevm_jit_aot_catalog_clear"));
+      this.#clearEngineCatalog(loaded, isArm64Target);
       return;
     }
     if (
       index.executionMode !== this.#mode
+      || (environment?.isa !== undefined && index.isa !== environment.isa)
       || (environment?.flatWindowMode !== undefined && index.flatWindowMode !== environment.flatWindowMode)
-      || (environment?.smpCoherent !== undefined && index.smpCoherent !== environment.smpCoherent)
+      || (environment?.smpCoherent === true && !index.smpCoherent)
       || (environment?.sharedMemory !== undefined && index.sharedMemory !== environment.sharedMemory)
+      || (index.mem64Arena && loaded.guestMemory64 === undefined)
     ) {
       this.#skippedReason = "invalid-catalog";
-      assertStatus(callNumber(loaded, "oxidevm_jit_aot_catalog_clear"));
+      this.#clearEngineCatalog(loaded, isArm64Target);
       return;
     }
-    stage(loaded, configuration.index);
-    const installStatus = callNumber(loaded, "oxidevm_jit_aot_catalog_install", [configuration.index.byteLength]);
+    const installStatus = this.#installEngineCatalog(loaded, configuration.index, index.isa);
     if (installStatus !== 0) {
       this.#skippedReason = "invalid-catalog";
-      assertStatus(callNumber(loaded, "oxidevm_jit_aot_catalog_clear"));
+      this.#clearEngineCatalog(loaded, index.isa === "aarch64");
       return;
     }
+    this.#syncCatalogGeneration(loaded, index.isa);
     this.#configuration = configuration;
+    this.#indexBytes = configuration.index.slice();
     this.#installDecodedIndex(index);
     this.#queue = [...configuration.packs].sort(compareAotPackPriority);
+    this.#tierAShas.clear();
+    for (const pack of this.#queue.slice(0, TIER_A_PACK_COUNT)) {
+      this.#tierAShas.add(pack.sha256);
+    }
     this.#spawnWorkers(resolveCompilerWorkerCount(this.#queue.length, this.#maxWorkers));
     this.#compileNext();
   }
@@ -263,11 +410,14 @@ export class AotRuntime {
   ): boolean {
     this.#clearCacheAccounting();
     this.#loaded = loaded;
+    this.#arm64Instance = environment?.arm64Instance;
     this.#disposeWorker();
     this.#configuration = undefined;
     this.#index = undefined;
+    this.#indexBytes = undefined;
     this.#packIndexBySha.clear();
     this.#membersByPackKey.clear();
+    this.#tierAShas.clear();
     this.#queue = [];
     this.#compiled.clear();
     this.#instances.clear();
@@ -277,22 +427,25 @@ export class AotRuntime {
     this.#catalogGeneration += 1n;
     this.#instantiateMilliseconds = 0;
     this.#armedForBoot = true;
+    const isArm64Target = environment?.isa === "aarch64";
     let index: DecodedAotIndex;
     try {
       index = decodeAotIndex(indexBytes, { includeSpans: false });
     } catch {
       this.#skippedReason = "invalid-catalog";
-      assertStatus(callNumber(loaded, "oxidevm_jit_aot_catalog_clear"));
+      this.#clearEngineCatalog(loaded, isArm64Target);
       return false;
     }
     if (
       index.executionMode !== this.#mode
+      || (environment?.isa !== undefined && index.isa !== environment.isa)
       || (environment?.flatWindowMode !== undefined && index.flatWindowMode !== environment.flatWindowMode)
-      || (environment?.smpCoherent !== undefined && index.smpCoherent !== environment.smpCoherent)
+      || (environment?.smpCoherent === true && !index.smpCoherent)
       || (environment?.sharedMemory !== undefined && index.sharedMemory !== environment.sharedMemory)
+      || (index.mem64Arena && loaded.guestMemory64 === undefined)
     ) {
       this.#skippedReason = "invalid-catalog";
-      assertStatus(callNumber(loaded, "oxidevm_jit_aot_catalog_clear"));
+      this.#clearEngineCatalog(loaded, isArm64Target);
       return false;
     }
     const syntheticPacks: Pack[] = packs.map((pack) => ({
@@ -323,20 +476,22 @@ export class AotRuntime {
           sourceSha256: pack.sourceSha256,
           memberCount: pack.memberCount,
           executionMode: this.#mode,
+          isa: index.isa,
         });
       }
     } catch {
       this.#skippedReason = "invalid-catalog";
-      assertStatus(callNumber(loaded, "oxidevm_jit_aot_catalog_clear"));
+      this.#clearEngineCatalog(loaded, index.isa === "aarch64");
       return false;
     }
-    stage(loaded, indexBytes);
-    if (callNumber(loaded, "oxidevm_jit_aot_catalog_install", [indexBytes.byteLength]) !== 0) {
+    if (this.#installEngineCatalog(loaded, indexBytes, index.isa) !== 0) {
       this.#skippedReason = "invalid-catalog";
-      assertStatus(callNumber(loaded, "oxidevm_jit_aot_catalog_clear"));
+      this.#clearEngineCatalog(loaded, index.isa === "aarch64");
       return false;
     }
+    this.#syncCatalogGeneration(loaded, index.isa);
     this.#configuration = configuration;
+    this.#indexBytes = indexBytes.slice();
     this.#installDecodedIndex(index);
     for (const [idx, pack] of packs.entries()) {
       const descriptor = syntheticPacks[idx];
@@ -352,6 +507,17 @@ export class AotRuntime {
         compileMilliseconds: 0,
         beforeFirstEncounter: true,
       });
+      const allCompiled = idx === packs.length - 1;
+      this.#onPackCompiled?.({
+        sha256: pack.sha256,
+        sourceSha256: descriptor.sourceSha256,
+        phase: descriptor.phase,
+        bytes: descriptor.bytes,
+        memberCount: descriptor.memberCount,
+        score: descriptor.score,
+        isa: index.isa,
+        module: pack.module,
+      }, allCompiled);
     }
     return true;
   }
@@ -462,8 +628,8 @@ export class AotRuntime {
     const spans = includeInstructions
       ? (member.spans.length > 0
         ? member.spans
-        : this.#configuration !== undefined
-          ? decodeAotMemberSpans(this.#configuration.index, entry.index)
+        : this.#indexBytes !== undefined
+          ? decodeAotMemberSpans(this.#indexBytes, entry.index)
           : [])
       : [];
     return {
@@ -576,6 +742,18 @@ export class AotRuntime {
       if (loaded === undefined || !reserveAotPackBytes(loaded, inflightPack.bytes)) {
         this.#compiled.delete(response.sha256);
         this.#failed.add(response.sha256);
+      } else {
+        const allCompiled = this.#queue.length === 0 && !this.#hasInflight();
+        this.#onPackCompiled?.({
+          sha256: response.sha256,
+          sourceSha256: inflightPack.sourceSha256,
+          phase: inflightPack.phase,
+          bytes: inflightPack.bytes,
+          memberCount: inflightPack.memberCount,
+          score: inflightPack.score,
+          isa: this.#index?.isa ?? "x86_64",
+          module: response.module,
+        }, allCompiled);
       }
     }
     this.#compileNext();
@@ -584,10 +762,15 @@ export class AotRuntime {
   #compileNext(): void {
     if (this.#slots.length === 0) return;
     const sharedMemory = this.#index?.sharedMemory ?? false;
+    const isa = this.#index?.isa ?? "x86_64";
     const cacheScope = this.#resolveCacheScope();
-    for (let depth = 1; depth <= MAX_INFLIGHT_PER_WORKER && this.#queue.length > 0; depth += 1) {
-      for (const slot of this.#slots) {
-        if (slot.inflight.size >= depth) continue;
+    const tierBOnly = this.tierAReady();
+    const maxDepth = tierBOnly ? TIER_B_MAX_INFLIGHT_PER_WORKER : MAX_INFLIGHT_PER_WORKER;
+    const activeWorkerLimit = tierBOnly ? Math.min(this.#slots.length, TIER_B_MAX_WORKERS) : this.#slots.length;
+    for (let depth = 1; depth <= maxDepth && this.#queue.length > 0; depth += 1) {
+      for (let slotIndex = 0; slotIndex < activeWorkerLimit; slotIndex += 1) {
+        const slot = this.#slots[slotIndex];
+        if (slot === undefined || slot.inflight.size >= depth) continue;
         const pack = this.#queue.shift();
         if (pack === undefined) break;
         const id = this.#nextRequestId++;
@@ -599,6 +782,7 @@ export class AotRuntime {
           runtimeEpoch: this.#runtimeEpoch,
           catalogGeneration: this.#catalogGeneration,
           executionMode: this.#mode,
+          isa,
           sharedMemory,
           cacheScope,
           url: pack.url,
@@ -610,9 +794,70 @@ export class AotRuntime {
         slot.transport.postMessage(request);
       }
     }
+    if (tierBOnly && this.#slots.length > TIER_B_MAX_WORKERS) {
+      // Release idle excess compiler workers once Tier A completes so Tier B stays background-throttled.
+      for (let i = this.#slots.length - 1; i >= TIER_B_MAX_WORKERS; i -= 1) {
+        const slot = this.#slots[i];
+        if (slot !== undefined && slot.inflight.size === 0) {
+          slot.transport.removeEventListener("message", slot.onMessage);
+          slot.transport.removeEventListener("error", slot.onError);
+          slot.transport.removeEventListener("messageerror", slot.onError);
+          slot.transport.terminate();
+          this.#slots.splice(i, 1);
+        }
+      }
+    }
     if (this.#queue.length === 0 && !this.#hasInflight()) {
       // All packs finished compiling and prewarming; release worker threads and scratch Wasm memory.
       this.#disposeWorker();
+    }
+  }
+
+  #installEngineCatalog(loaded: Core, indexBytes: Uint8Array, isa: AotIndexIsa): number {
+    if (isa === "aarch64") {
+      const instance = this.#arm64Instance;
+      if (instance === undefined) return 1;
+      const resize = instance.exports["oxidevm_userspace_staging_resize"];
+      const ptr = instance.exports["oxidevm_userspace_staging_ptr"];
+      const install = instance.exports["oxidevm_userspace_arm64_probe_aot_catalog_install"];
+      if (typeof resize !== "function" || typeof ptr !== "function" || typeof install !== "function") {
+        return 1;
+      }
+      const resized: unknown = Reflect.apply(resize, undefined, [indexBytes.byteLength]);
+      if (resized !== 0) return 1;
+      const address: unknown = Reflect.apply(ptr, undefined, []);
+      if (typeof address !== "number" || address === 0) return 1;
+      new Uint8Array(loaded.memory.buffer, address >>> 0, indexBytes.byteLength).set(indexBytes);
+      const status: unknown = Reflect.apply(install, undefined, [indexBytes.byteLength]);
+      return typeof status === "number" ? status >>> 0 : 1;
+    }
+    stage(loaded, indexBytes);
+    return callNumber(loaded, "oxidevm_jit_aot_catalog_install", [indexBytes.byteLength]);
+  }
+
+  #syncCatalogGeneration(loaded: Core, isa: AotIndexIsa): void {
+    if (isa !== "x86_64") return;
+    const getter = loaded.exports["oxidevm_jit_aot_catalog_generation"];
+    if (typeof getter !== "function") return;
+    const raw: unknown = Reflect.apply(getter, undefined, []);
+    if (typeof raw === "bigint" && raw > 0n) {
+      this.#catalogGeneration = BigInt.asUintN(64, raw);
+    } else if (typeof raw === "number" && Number.isSafeInteger(raw) && raw > 0) {
+      this.#catalogGeneration = BigInt(raw);
+    }
+  }
+
+  #clearEngineCatalog(loaded: Core, isArm64: boolean): void {
+    if (isArm64) {
+      const clear = this.#arm64Instance?.exports["oxidevm_userspace_arm64_probe_aot_catalog_clear"];
+      if (typeof clear === "function") {
+        Reflect.apply(clear, undefined, []);
+      }
+      return;
+    }
+    if (typeof loaded.exports["oxidevm_jit_aot_catalog_clear"] === "function") {
+      assertStatus(callNumber(loaded, "oxidevm_jit_aot_catalog_clear"));
+      this.#syncCatalogGeneration(loaded, "x86_64");
     }
   }
 
@@ -628,10 +873,11 @@ export class AotRuntime {
     const loaded = this.#loaded;
     if (loaded === undefined) return null;
     const releaseId = loaded.runtimeKey.replace(/[^A-Za-z0-9._:-]/gu, "_").slice(0, 96) || "default";
+    const isaTag = this.#index?.isa === "aarch64" ? "arm64" : "x86-64-v3";
     return {
       engineReleaseId: releaseId,
       jitApiVersion: this.#mode === "userspace" ? USERSPACE_API_VERSION : CORE_API_VERSION,
-      cpuKey: `${this.#mode}-x86-64-v3${this.#index?.sharedMemory === true ? "-shared" : ""}`,
+      cpuKey: `${this.#mode}-${isaTag}${this.#index?.sharedMemory === true ? "-shared" : ""}`,
     };
   }
 

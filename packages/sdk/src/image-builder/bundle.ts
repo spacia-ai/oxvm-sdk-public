@@ -6,6 +6,7 @@ import type { RuntimeMode } from "../values.js";
 import { exactKeys, record, string } from "../runtime/decode.js";
 import { decodeUserspaceRootfsManifest, verifyUserspaceRootfsManifest, MAX_ROOTFS_METADATA_BYTES } from "../runtime/userspace-rootfs.js";
 import type { UserspaceRootfsManifest } from "../runtime/userspace-rootfs.js";
+import { decodeAotCatalog, verifyAotCatalog } from "../runtime/aot-catalog.js";
 import { decodeManagedImageManifest, managedImageIdentityBytes, verifyManagedImageManifest } from "../runtime/managed-image.js";
 import type { ManagedImageManifest } from "../runtime/managed-image.js";
 import { verifyShippedManifest } from "../runtime/workers/snapshot-archive/shipped.js";
@@ -84,7 +85,22 @@ export async function inspectImageFiles(bundleDir: string, options: { readonly t
   const evidence = [provenance.sbom, provenance.notices, provenance.correspondingSources, provenance.reproducibility];
   const closure = await readDistributionClosure(read, options.signal);
   const additional = closure?.artifacts ?? [];
-  const artifacts = "entries" in manifest ? [...manifest.blobs, ...(manifest.packs?.artifacts.map(pack => ({ url: pack.url, sha256: pack.encodedSha256, bytes: pack.encodedBytes })) ?? []), ...evidence, ...additional] : [manifest.kernel, ...(manifest.initrd === undefined ? [] : [manifest.initrd]), ...(manifest.aot === undefined ? [] : [manifest.aot]), ...manifest.disk.chunks.map(chunk => ({ url: chunk.url, sha256: chunk.encodedSha256, bytes: chunk.encodedBytes })), ...evidence, ...additional];
+  const artifacts = "entries" in manifest
+    ? [
+      ...manifest.blobs,
+      ...(manifest.packs?.artifacts.map(pack => ({ url: pack.url, sha256: pack.encodedSha256, bytes: pack.encodedBytes })) ?? []),
+      ...(manifest.aot === undefined ? [] : [manifest.aot]),
+      ...evidence,
+      ...additional,
+    ]
+    : [
+      manifest.kernel,
+      ...(manifest.initrd === undefined ? [] : [manifest.initrd]),
+      ...(manifest.aot === undefined ? [] : [manifest.aot]),
+      ...manifest.disk.chunks.map(chunk => ({ url: chunk.url, sha256: chunk.encodedSha256, bytes: chunk.encodedBytes })),
+      ...evidence,
+      ...additional,
+    ];
   const verified = new Map<string, { readonly bytes: number; readonly sha256: string }>(); let total = 0;
   const files = new Map<string, VerifiedBundleFile>();
   const remember = (relative: string, bytes: number, sha256: string) => { files.set(relative, { relative, bytes, sha256 }); };
@@ -110,6 +126,34 @@ export async function inspectImageFiles(bundleDir: string, options: { readonly t
       const key = `${chunk.url.href}:${String(chunk.bytes)}:${chunk.sha256}`;
       if (decoded.has(key)) continue;
       verifyDecodedGzip(await readBundleFile(bundle, artifactRelativePath(base, chunk.url), chunk.encodedBytes, options.signal), chunk); decoded.add(key);
+    }
+  }
+  if (manifest.aot !== undefined) {
+    const aotCatalogBytes = await readBundleFile(bundle, artifactRelativePath(base, manifest.aot.url), manifest.aot.bytes, options.signal);
+    const catalog = decodeAotCatalog(decodeBundleJSON(aotCatalogBytes), manifest.aot.url);
+    if (options.trust !== undefined) {
+      await verifyAotCatalog(catalog, { keyId: options.trust.keyId, publicKey: imagePublicKeyBytes(options.trust) });
+    }
+    const aotArtifacts = [
+      catalog.index,
+      ...catalog.packs,
+      catalog.provenance.sbom,
+      catalog.provenance.notices,
+      catalog.provenance.correspondingSources,
+      catalog.provenance.reproducibility,
+    ];
+    for (const artifact of aotArtifacts) {
+      const previous = verified.get(artifact.url.href);
+      if (previous !== undefined) {
+        if (previous.bytes !== artifact.bytes || previous.sha256 !== artifact.sha256) {
+          throw new VMError("PROTOCOL_ERROR", "AOT artifact URL has conflicting identities");
+        }
+        continue;
+      }
+      await verifyBundleArtifact(bundle, base, artifact, options.signal);
+      verified.set(artifact.url.href, artifact);
+      total += artifact.bytes;
+      remember(artifactRelativePath(base, artifact.url), artifact.bytes, artifact.sha256);
     }
   }
     for (const snapshot of manifest.snapshots ?? []) {

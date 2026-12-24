@@ -1,3 +1,4 @@
+import type { AotIndexIsa, AotIndexPhase } from "../core-abi/aot-index.js";
 import { exactKeys, integer, record, string } from "../decode.js";
 import { VMError } from "../errors.js";
 import { isAttentionCounter, type AttentionCounter } from "../host-attention.js";
@@ -6,12 +7,16 @@ import { decodeUserspaceJitTier, type UserspaceJitTier } from "../jit-tier-optio
 
 /**
  * Protocol between the primary Userspace worker (`vcpu 0`) and secondary ADR 0032 guest CPU
- * workers (`vcpu 1..7`). Each secondary worker joins the shared `WebAssembly.Memory`, attaches
- * its own thread-local vCPU slot, executes checked-out guest tasks concurrently, shares compiled
- * `WebAssembly.Module` objects (standalone and linked Tier-1 batches) across vCPUs, and signals
- * `wake` whenever the primary worker must drain output, exits, or host requests.
+ * workers (`vcpu 1..7`). Version 6 adds optional `guestMemory64` (`shared memory64`, `memory 1`)
+ * and precompiled `threadedTier0Module` (`return_call_indirect` Tier-0) on `attach` so secondary
+ * vCPUs join the shared `8 GiB` guest arena and Threaded Tier-0 with zero recompilation.
  */
-export const USERSPACE_VCPU_PROTOCOL_VERSION = 4;
+export const USERSPACE_VCPU_PROTOCOL_VERSION = 6;
+
+const MAX_AOT_INDEX_BYTES = 128 * 1024 * 1024;
+const MAX_AOT_PACK_BYTES = 4 * 1024 * 1024;
+const MAX_AOT_PACK_MEMBERS = 256;
+const SHA256_RE = /^[0-9a-f]{64}$/u;
 
 const MAX_GUEST_CPUS = 8;
 const MAX_ERROR_NAME = 64;
@@ -82,6 +87,8 @@ export interface UserspaceVcpuAttach {
   readonly vcpu: number;
   readonly module: WebAssembly.Module;
   readonly memory: WebAssembly.Memory;
+  readonly guestMemory64?: WebAssembly.Memory;
+  readonly threadedTier0Module?: WebAssembly.Module;
   readonly source: string;
   readonly target: UserspaceVcpuTarget;
   readonly jitTier: UserspaceJitTier;
@@ -124,11 +131,34 @@ export interface UserspaceVcpuSharedModuleDeltaCommand {
   readonly nextIndex: number;
 }
 
+export interface UserspaceVcpuAotIndexReadyCommand {
+  readonly version: typeof USERSPACE_VCPU_PROTOCOL_VERSION;
+  readonly type: "aot-index-ready";
+  readonly isa: AotIndexIsa;
+  readonly catalogGeneration: bigint;
+  readonly indexBytes: Uint8Array;
+}
+
+export interface UserspaceVcpuAotPackReadyCommand {
+  readonly version: typeof USERSPACE_VCPU_PROTOCOL_VERSION;
+  readonly type: "aot-pack-ready";
+  readonly sha256: string;
+  readonly sourceSha256: string;
+  readonly phase: AotIndexPhase;
+  readonly bytes: number;
+  readonly memberCount: number;
+  readonly score: number;
+  readonly isa: AotIndexIsa;
+  readonly module: WebAssembly.Module;
+}
+
 export type UserspaceVcpuCommand =
   | UserspaceVcpuAttach
   | UserspaceVcpuSharedModuleCommand
   | UserspaceVcpuSharedModuleBatchCommand
-  | UserspaceVcpuSharedModuleDeltaCommand;
+  | UserspaceVcpuSharedModuleDeltaCommand
+  | UserspaceVcpuAotIndexReadyCommand
+  | UserspaceVcpuAotPackReadyCommand;
 
 export type UserspaceVcpuEvent =
   | { readonly version: typeof USERSPACE_VCPU_PROTOCOL_VERSION; readonly type: "started"; readonly vcpu: number }
@@ -166,15 +196,28 @@ export type UserspaceVcpuEvent =
 
 export function decodeUserspaceVcpuAttach(value: unknown): UserspaceVcpuAttach {
   const message = record(value, "Userspace vCPU attach request");
-  exactKeys(message, ["version", "type", "vcpu", "module", "memory", "source", "target", "jitTier", "wake", "moduleEpoch"]);
+  exactKeys(
+    message,
+    ["version", "type", "vcpu", "module", "memory", "source", "target", "jitTier", "wake", "moduleEpoch"],
+    ["guestMemory64", "threadedTier0Module"],
+  );
   if (message["version"] !== USERSPACE_VCPU_PROTOCOL_VERSION || message["type"] !== "attach") {
     throw protocol("Userspace vCPU attach version or type is invalid");
   }
   const vcpu = integer(message["vcpu"], "Userspace vCPU index", 1, MAX_GUEST_CPUS - 1);
-  const { module, memory, wake, moduleEpoch } = message;
+  const { module, memory, guestMemory64, threadedTier0Module, wake, moduleEpoch } = message;
   if (!(module instanceof WebAssembly.Module)) throw protocol("Userspace vCPU engine module is invalid");
   if (!(memory instanceof WebAssembly.Memory) || !(memory.buffer instanceof SharedArrayBuffer)) {
     throw protocol("Userspace vCPU engine memory must be shared");
+  }
+  if (
+    guestMemory64 !== undefined
+    && (!(guestMemory64 instanceof WebAssembly.Memory) || !(guestMemory64.buffer instanceof SharedArrayBuffer))
+  ) {
+    throw protocol("Userspace vCPU guest memory64 must be shared");
+  }
+  if (threadedTier0Module !== undefined && !(threadedTier0Module instanceof WebAssembly.Module)) {
+    throw protocol("Userspace vCPU threaded Tier-0 module is invalid");
   }
   const source = string(message["source"], "Userspace vCPU source");
   if (source.length === 0 || source.length > MAX_SOURCE_LENGTH) {
@@ -193,6 +236,8 @@ export function decodeUserspaceVcpuAttach(value: unknown): UserspaceVcpuAttach {
     vcpu,
     module,
     memory,
+    ...(guestMemory64 === undefined ? {} : { guestMemory64 }),
+    ...(threadedTier0Module === undefined ? {} : { threadedTier0Module }),
     source,
     target,
     jitTier,
@@ -259,7 +304,76 @@ export function decodeUserspaceVcpuCommand(value: unknown): UserspaceVcpuCommand
       nextIndex,
     };
   }
+  if (type === "aot-index-ready") {
+    exactKeys(message, ["version", "type", "isa", "catalogGeneration", "indexBytes"]);
+    const isa = decodeAotIsa(message["isa"]);
+    const catalogGeneration = message["catalogGeneration"];
+    if (typeof catalogGeneration !== "bigint" || catalogGeneration < 1n || catalogGeneration > 0xffff_ffff_ffff_ffffn) {
+      throw protocol("Userspace vCPU AOT catalog generation is invalid");
+    }
+    const indexBytes = message["indexBytes"];
+    if (!(indexBytes instanceof Uint8Array) || indexBytes.byteLength < 64 || indexBytes.byteLength > MAX_AOT_INDEX_BYTES) {
+      throw protocol("Userspace vCPU AOT index bytes are invalid");
+    }
+    return {
+      version: USERSPACE_VCPU_PROTOCOL_VERSION,
+      type: "aot-index-ready",
+      isa,
+      catalogGeneration,
+      indexBytes,
+    };
+  }
+  if (type === "aot-pack-ready") {
+    exactKeys(message, [
+      "version", "type", "sha256", "sourceSha256", "phase", "bytes", "memberCount", "score", "isa", "module",
+    ]);
+    const sha256 = string(message["sha256"], "Userspace vCPU AOT pack digest");
+    const sourceSha256 = string(message["sourceSha256"], "Userspace vCPU AOT source digest");
+    if (!SHA256_RE.test(sha256) || !SHA256_RE.test(sourceSha256)) {
+      throw protocol("Userspace vCPU AOT pack digest is invalid");
+    }
+    const phase = decodeAotPhase(message["phase"]);
+    const bytes = integer(message["bytes"], "Userspace vCPU AOT pack bytes", 1, MAX_AOT_PACK_BYTES);
+    const memberCount = integer(message["memberCount"], "Userspace vCPU AOT pack members", 1, MAX_AOT_PACK_MEMBERS);
+    const score = message["score"];
+    if (typeof score !== "number" || !Number.isFinite(score) || score < 0) {
+      throw protocol("Userspace vCPU AOT pack score is invalid");
+    }
+    const isa = decodeAotIsa(message["isa"]);
+    const { module } = message;
+    if (!(module instanceof WebAssembly.Module)) {
+      throw protocol("Userspace vCPU AOT pack module is invalid");
+    }
+    return {
+      version: USERSPACE_VCPU_PROTOCOL_VERSION,
+      type: "aot-pack-ready",
+      sha256,
+      sourceSha256,
+      phase,
+      bytes,
+      memberCount,
+      score,
+      isa,
+      module,
+    };
+  }
   throw protocol("Userspace vCPU command type is invalid");
+}
+
+function decodeAotIsa(value: unknown): AotIndexIsa {
+  if (value === "x86_64" || value === "aarch64") return value;
+  throw protocol("Userspace vCPU AOT ISA is invalid");
+}
+
+function decodeAotPhase(value: unknown): AotIndexPhase {
+  if (
+    value === "command"
+    || value === "ready"
+    || value === "first-request"
+    || value === "warm-request"
+    || value === "rebuild"
+  ) return value;
+  throw protocol("Userspace vCPU AOT pack phase is invalid");
 }
 
 export function decodeUserspaceVcpuEvent(value: unknown): UserspaceVcpuEvent {

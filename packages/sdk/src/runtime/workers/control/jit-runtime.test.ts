@@ -9,6 +9,7 @@ import {
   JIT_OPERATION_SAMPLE_DROPPED_OFFSET,
   JIT_OPERATION_SAMPLE_TOTAL_OFFSET,
   JIT_OPERATION_SAMPLES_OFFSET,
+  JIT_PROFILE_MODULE_IDS_OFFSET,
   JIT_TRACE_RECORD_COUNT_OFFSET,
   JIT_TRACE_RECORD_DROPPED_OFFSET,
   JIT_TRACE_RECORD_TOTAL_OFFSET,
@@ -30,6 +31,7 @@ import {
   selectSecondChanceJitBlock,
   touchJitBlock,
   touchLastDispatchedJitBlock,
+  writeProfileModuleId,
 } from "./jit-blocks.js";
 import {
   artifactTimingStart,
@@ -770,6 +772,50 @@ it("dispatch-slot eviction releases eager blocks without executable bytes instea
   expect(core.dormantJitBlocks.has(block.key)).toBe(false);
   expect(core.dormantJitBlockBytes).toBe(0);
   expect(core.jitCode.liveBytes).toBe(0);
+});
+
+it("does not corrupt linear memory when installJitBlock runs before jit_context is allocated", () => {
+  const { core } = recordingCore(0, CONTEXT_PAGES);
+  const sentinel = Uint8Array.of(0xdc, 0x00, 0xdc, 0x00, 0x81, 0x3f, 0xa0, 0x00, 0x07, 0x00, 0x00, 0x00);
+  const bytes = new Uint8Array(core.memory.buffer);
+  bytes.set(sentinel, JIT_PROFILE_MODULE_IDS_OFFSET);
+  // Simulate an uninitialized Rust jit_context (`len === 0`, dangling `ptr === 1`).
+  const uninitialized = {
+    ...core,
+    exports: {
+      ...core.exports,
+      oxidevm_jit_context_ptr: () => 1,
+      oxidevm_jit_context_len: () => 0,
+    },
+  };
+  const instance = instantiateJitModule(moduleWithTraces(), {});
+  installJitBlock(
+    uninitialized,
+    128,
+    instance,
+    {
+      cacheKey: 99n,
+      bindingKey: "eager:128",
+      artifactCacheKey: 99n,
+      artifact: { kind: "dynamic" },
+      key: "eager:128",
+      tier: "tier1",
+      instructions: [],
+      profileModuleId: null,
+      compileGeneration: 1,
+      codeUnit: null,
+      bindingId: 1n,
+      eagerWithoutExecutableBytes: true,
+    },
+    instance.exports["trace"],
+    instance.exports["record_trace"],
+  );
+  expect(
+    Array.from(bytes.subarray(JIT_PROFILE_MODULE_IDS_OFFSET, JIT_PROFILE_MODULE_IDS_OFFSET + sentinel.byteLength)),
+  ).toEqual(Array.from(sentinel));
+  expect(() => writeProfileModuleId(uninitialized, 0, "0000000000000001")).toThrow(
+    "JIT context is uninitialized for profile module slot",
+  );
 });
 
 it("retaining a full-module alias on an eager block captures its executable prefix bytes", () => {

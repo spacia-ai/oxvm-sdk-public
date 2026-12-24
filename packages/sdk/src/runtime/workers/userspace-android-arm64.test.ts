@@ -17,6 +17,7 @@ function engineExports(arm64: WebAssembly.Exports): WebAssembly.Exports {
       if (key === "oxidevm_api_version") return () => CORE_API_VERSION;
       if (key === "oxidevm_jit_api_version") return () => JIT_API_VERSION;
       if (key === "oxidevm_userspace_arm64_probe_resident_version"
+        || key === "oxidevm_userspace_arm64_probe_threaded_tier0_version"
         || key === "oxidevm_userspace_arm64_probe_compilation_metric"
         || key === "oxidevm_userspace_arm64_probe_enable_read_page_cache"
         || key === "oxidevm_userspace_arm64_probe_enable_write_page_cache"
@@ -36,12 +37,12 @@ it("admits only the matching ARM64 translation context before mounting", () => {
     },
   }, 64, 256);
 
-  expect(() => mountVersion(28)).toThrow(expect.objectContaining({ code: "FEATURE_NOT_AVAILABLE" }));
   expect(() => mountVersion(30)).toThrow(expect.objectContaining({ code: "FEATURE_NOT_AVAILABLE" }));
-  expect(() => mountVersion(29, 3)).toThrow(expect.objectContaining({ code: "FEATURE_NOT_AVAILABLE" }));
+  expect(() => mountVersion(32)).toThrow(expect.objectContaining({ code: "FEATURE_NOT_AVAILABLE" }));
+  expect(() => mountVersion(31, 3)).toThrow(expect.objectContaining({ code: "FEATURE_NOT_AVAILABLE" }));
   expect(mount).not.toHaveBeenCalled();
-  mountVersion(29);
-  mountVersion(29, 5);
+  mountVersion(31);
+  mountVersion(31, 5);
   expect(mount.mock.calls).toEqual([[64, 256, 37, 4096], [64, 256, 37, 4096]]);
   const engine = (version: number) => ({ exports: { oxidevm_userspace_android_arm64_api_version: () => version } });
   for (const version of [2, 3, 4, 6]) {
@@ -86,7 +87,7 @@ it("keeps Tier 1 as the default and refuses an unavailable Tier 2 on mount", () 
 
 it("rejects an incompatible resident dispatcher before admitting entries", () => {
   const memory = new WebAssembly.Memory({ initial: 1 });
-  for (const version of [1, 2, 3, 4, 5, 7]) {
+  for (const version of [1, 2, 3, 4, 5, 6, 8]) {
     const exports = engineExports({ resident_version: () => version });
     const core = createCore(exports, memory, `arm64-resident-version-${String(version)}`, 4 * 1024 * 1024);
     expect(() => new AndroidArm64Execution({ instance: { exports }, core, memory }, 1, false))
@@ -143,7 +144,7 @@ it("clears rejected and evicted ARM64 table slots before reusing them", () => {
     return id === 1 ? 4 : 0;
   });
   const exports = engineExports({
-    resident_version: () => 6, resident_ptr: () => 16, resident_len: () => header.length,
+    resident_version: () => 7, resident_ptr: () => 16, resident_len: () => header.length,
     resident_slots: () => 2, install_slot: install, released_binding: () => { const r = released; released = 0; return r; },
   });
   const bind = vi.spyOn(WebAssembly, "Instance").mockImplementation(class {
@@ -185,7 +186,7 @@ it("reuses exact code through the ordinary resident worker", () => {
     7, 7, 1, 3, 114, 117, 110, 0, 0, 10, 4, 1, 2, 0, 0x0b,
   );
   const name = new TextEncoder().encode("oxidevm.aarch64.mapped");
-  const member = Uint8Array.of(...run, 0, name.length + 9, name.length, ...name, 29, 0, 0, 0, 0x50, 0x04, 0x20, 0);
+  const member = Uint8Array.of(...run, 0, name.length + 9, name.length, ...name, 31, 0, 0, 0, 0x90, 0x44, 0x20, 0);
   const bytes = new Uint8Array(memory.buffer);
   bytes.set(run, 16);
   bytes.set(member, 64);
@@ -193,7 +194,7 @@ it("reuses exact code through the ordinary resident worker", () => {
   inlinePending.setUint32(0, pending.size, true);
   const install = vi.fn((id: number) => { pending.delete(id); inlinePending.setUint32(0, pending.size, true); return 0; });
   const exports = engineExports({
-    resident_version: () => 6, resident_ptr: () => 16, resident_len: () => run.length,
+    resident_version: () => 7, resident_ptr: () => 16, resident_len: () => run.length,
     resident_slots: () => 3, install_slot: install,
     execution_budget: (requested: number) => requested, context_ptr: () => context,
     interpret_until_translation: () => {
@@ -277,7 +278,7 @@ it.each([false, true])("settles ARM64 code accounting for a compiler failure or 
   const retire = () => { retired.setBigUint64(0, retired.getBigUint64(0, true) + 1n, true); return 0; };
   const name = new TextEncoder().encode("oxidevm.aarch64.mapped");
   const bytecode = (tag: number) => Uint8Array.of(0, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
-    0, name.length + 9, name.length, ...name, 29, 0, 0, 0, 0x50, 0x04, 0x20, 0,
+    0, name.length + 9, name.length, ...name, 31, 0, 0, 0, 0x90, 0x44, 0x20, 0,
     0, 3, 1, 120, tag);
   const address = (id: number) => 16 + (id - 1) * 64;
   for (const id of [1, 2, 3]) new Uint8Array(memory.buffer).set(bytecode(id), address(id));
@@ -487,6 +488,87 @@ it("uses a 1ms compiled-module yield threshold when compiled results are ready",
     expect(execution.shouldYieldForCompiledModule(20)).toBe(false);
   } finally {
     readySpy.mockRestore();
+    execution.dispose();
+  }
+});
+
+it("drains ARM64 AOT pending bindings even after non-zero retired progress and batches declined clears", () => {
+  const context = 256;
+  const recordPtr = 1024;
+  const memory = new WebAssembly.Memory({ initial: 33 });
+  const retired = new DataView(memory.buffer, context + 264, 8);
+  let pendingLen = 0;
+  const declined: number[] = [];
+  let clearDeclinedCalls = 0;
+  // Minimal 64-byte OXAA v1 record for id=9, packSha256 = "aa" * 32.
+  const record = new Uint8Array(memory.buffer, recordPtr, 64);
+  const view = new DataView(memory.buffer, recordPtr, 64);
+  record.set([0x4f, 0x58, 0x41, 0x41], 0);
+  view.setUint16(4, 1, true);
+  view.setUint16(6, 64, true);
+  view.setUint32(8, 9, true);
+  view.setUint16(12, 0, true);
+  view.setUint16(14, 1, true);
+  view.setBigUint64(16, 0x400000n, true);
+  record.fill(0xaa, 24, 56);
+  view.setUint32(56, 1024, true);
+
+  let stepsCalled = 0;
+  const select = vi.fn((remaining: number) => {
+    stepsCalled += 1;
+    // Retire 5 instructions AND stage a pending AOT record on the first iteration.
+    retired.setBigUint64(0, retired.getBigUint64(0, true) + BigInt(Math.min(remaining, 5)), true);
+    if (stepsCalled === 1) pendingLen = 64;
+    return 0;
+  });
+  const exports = engineExports({
+    execution_budget: (steps: number) => steps,
+    context_ptr: () => context,
+    interpret_until_translation: select,
+    aot_pending_len: () => pendingLen,
+    aot_pending_ptr: () => recordPtr,
+    aot_install_slot: () => 0,
+    aot_decline: (id: number) => {
+      declined.push(id);
+      pendingLen = 0;
+      return 0;
+    },
+    aot_clear_declined: () => {
+      clearDeclinedCalls += 1;
+      return 0;
+    },
+    resident_version: () => 7,
+    resident_ptr: () => 2048,
+    resident_len: () => 41,
+    resident_slots: () => 4,
+    selected_slot: () => 0,
+    finish_resident: () => 0,
+    finish_fast: () => 0,
+    install_slot: () => 0,
+    released_binding: () => 0,
+  });
+  // Minimal valid Wasm module exporting `run(i32, i32, i32, i32, i32) -> i32` with the required imports.
+  const residentWasm = new Uint8Array([
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+    0x01, 0x0a, 0x01, 0x60, 0x05, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x01, 0x7f,
+    0x03, 0x02, 0x01, 0x00,
+    0x07, 0x07, 0x01, 0x03, 0x72, 0x75, 0x6e, 0x00, 0x00,
+    0x0a, 0x06, 0x01, 0x04, 0x00, 0x41, 0x00, 0x0b,
+  ]);
+  new Uint8Array(memory.buffer, 2048, residentWasm.byteLength).set(residentWasm);
+  const core = createCore(exports, memory, "android-aot-drain", 4 * 1024 * 1024);
+  const execution = new AndroidArm64Execution({ instance: { exports }, core, memory }, 2, false);
+  execution.setAotPackLookup(() => undefined);
+  try {
+    execution.run(5);
+    expect(declined).toEqual([9]);
+    // Unrelated pack arriving must NOT clear declined sites.
+    execution.notifyAotPackReady("bb".repeat(32), false);
+    expect(clearDeclinedCalls).toBe(0);
+    // Declined pack arriving clears declined sites exactly once.
+    execution.notifyAotPackReady("aa".repeat(32), false);
+    expect(clearDeclinedCalls).toBe(1);
+  } finally {
     execution.dispose();
   }
 });

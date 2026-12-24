@@ -6,6 +6,7 @@ import { VMError } from "../errors.js";
 import { postCounted } from "../host-attention.js";
 import { USERSPACE_JIT_CACHE_BYTES } from "../jit-cache.js";
 import { USERSPACE_API_VERSION } from "../userspace-abi.js";
+import { AotRuntime } from "./control/aot-runtime.js";
 import { createCore } from "./control/core.js";
 import {
   JitCompilerClient,
@@ -22,6 +23,7 @@ import { userspaceJitEnginePolicy } from "./control/jit-engine-policy.js";
 import { JitRuntime } from "./control/jit-runtime.js";
 import { AndroidArm64Execution } from "./userspace-android-arm64.js";
 import { assertUserspaceStatus as assertStatus, callUserspaceU32 as call } from "./userspace-exports.js";
+import { createMem64Bridge, createUnavailableMem64Imports } from "./memory64-support.js";
 import { initializeFurtherSharedInstance } from "./userspace-shared-engine.js";
 import {
   USERSPACE_VCPU_PROTOCOL_VERSION,
@@ -139,6 +141,9 @@ class SecondarySharedModules implements SharedCompiledModuleCache {
 }
 
 const sharedModules = new SecondarySharedModules();
+const secondaryAotRuntime = new AotRuntime({ mode: "userspace" });
+const secondaryArm64AotPacks = new Map<string, WebAssembly.Module>();
+let activeArm64Execution: AndroidArm64Execution | undefined;
 let started = false;
 let seenModuleLogIndex = 0;
 let moduleSyncInFlight = false;
@@ -160,6 +165,28 @@ self.addEventListener("message", (event: MessageEvent<unknown>) => {
     sharedModules.receive(command.key, command.module);
   } else if (command.type === "shared-module-batch") {
     sharedModules.receiveLinkedBatch(command.keys, command.module, command.linkedBytes);
+  } else if (command.type === "aot-index-ready") {
+    if (command.isa === "aarch64") {
+      secondaryArm64AotPacks.clear();
+    } else {
+      secondaryAotRuntime.configureSecondaryShadow(command.indexBytes, command.isa, command.catalogGeneration);
+    }
+  } else if (command.type === "aot-pack-ready") {
+    if (command.isa === "aarch64") {
+      secondaryArm64AotPacks.set(command.sha256, command.module);
+      activeArm64Execution?.notifyAotPackReady(command.sha256, false);
+    } else {
+      secondaryAotRuntime.receiveBroadcastPack({
+        sha256: command.sha256,
+        sourceSha256: command.sourceSha256,
+        phase: command.phase,
+        bytes: command.bytes,
+        memberCount: command.memberCount,
+        score: command.score,
+        isa: command.isa,
+        module: command.module,
+      });
+    }
   } else if (command.type === "shared-module-delta") {
     for (const entry of command.entries) {
       if (entry.kind === "standalone") {
@@ -305,6 +332,9 @@ async function runSecondaryWorker(attach: UserspaceVcpuAttach): Promise<void> {
 function instantiateSecondaryEngine(attach: UserspaceVcpuAttach): WebAssembly.Instance {
   const memory = attach.memory;
   const unavailableDisk = () => 1;
+  const mem64HostImports = attach.guestMemory64 !== undefined
+    ? createMem64Bridge(memory, attach.guestMemory64).imports
+    : createUnavailableMem64Imports();
   const instance = new WebAssembly.Instance(attach.module, {
     env: { memory },
     oxidevm_host: {
@@ -319,6 +349,7 @@ function instantiateSecondaryEngine(attach: UserspaceVcpuAttach): WebAssembly.In
       disk_discard: unavailableDisk,
     },
     oxidevm_userspace_host: {
+      ...mem64HostImports,
       clock_gettime: (clock: number, address: number) => {
         if (clock !== 0 && clock !== 1) return 1;
         const now = clock === 0 ? Date.now() : performance.now();
@@ -448,7 +479,7 @@ async function runX86Loop(
   };
   const jitRuntime = new JitRuntime(
     { kind: "disabled" },
-    undefined,
+    secondaryAotRuntime,
     new JitDeferredInstall(
       "immediate",
       new JitCompilerClient(createInlineJitCompilerHost({ ...compileHooks, sharedModules })),
@@ -465,6 +496,7 @@ async function runX86Loop(
     onBeforeCompile: compileHooks.onBeforeCompile,
     onAfterCompile: compileHooks.onAfterCompile,
   });
+  jitRuntime.setThreadedTier0Module(attach.threadedTier0Module);
   jitRuntime.initialize();
   const core = createCore(
     record(instance.exports, "Secondary Userspace Wasm exports"),
@@ -473,6 +505,7 @@ async function runX86Loop(
     USERSPACE_JIT_CACHE_BYTES,
     jitPolicy,
     "userspace-x86_64",
+    attach.guestMemory64,
   );
   try {
     while (call(instance, "oxidevm_userspace_smp_is_stopped") === 0) {
@@ -546,15 +579,24 @@ async function runArm64Loop(
     USERSPACE_JIT_CACHE_BYTES,
     jitPolicy,
     "userspace-arm64",
+    attach.guestMemory64,
   );
   const execution = new AndroidArm64Execution(
     { instance, memory: attach.memory, core },
     attach.jitTier === "tier2" ? 2 : 1,
     false,
     undefined,
-    { vcpu: attach.vcpu, compilerHost: createInlineJitCompilerHost({ sharedModules }) },
+    {
+      vcpu: attach.vcpu,
+      compilerHost: createInlineJitCompilerHost({ sharedModules }),
+      ...(attach.guestMemory64 === undefined ? {} : { guestMemory64: attach.guestMemory64 }),
+      ...(attach.threadedTier0Module === undefined ? {} : { threadedTier0Module: attach.threadedTier0Module }),
+    },
   );
+  activeArm64Execution = execution;
   execution.setSharedModules(sharedModules);
+  execution.setAotPackLookup(sha256 => secondaryArm64AotPacks.get(sha256));
+  if (secondaryArm64AotPacks.size > 0) execution.notifyAotPackReady();
   try {
     while (call(instance, "oxidevm_userspace_smp_is_stopped") === 0) {
       const sync = syncSharedModules();
@@ -572,6 +614,7 @@ async function runArm64Loop(
       }
     }
   } finally {
+    if (activeArm64Execution === execution) activeArm64Execution = undefined;
     execution.dispose();
   }
 }

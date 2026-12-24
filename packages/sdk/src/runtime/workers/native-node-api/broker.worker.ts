@@ -9,9 +9,9 @@ import { NativeThreadRouter } from "./thread-router.js";
 import { NATIVE_PROCESS_BOOTSTRAP_VERSION } from "./thread-metadata.js";
 import { decodeTimerServicesVersion } from "../../js-process/timer-clock.js";
 import { NATIVE_OPERATION_SET } from "./versions.js";
+import { isWorkerReady, isWorkerWarm, NativeStandbyPool, type PrewarmModules } from "./standby-pool.js";
 
 const MAX_NATIVE_PROCESSES = 32;
-const STANDBY_POOL_TARGET = 3;
 // Keep the large compiler and optional codec payloads out of the bounded bootstrap handshake.
 const modules = import("./compiler-modules.js").then(module => module.modules);
 const optionalCodecs: Promise<readonly [WebAssembly.Module | null, WebAssembly.Module | null, WebAssembly.Module | null, WebAssembly.Module | null]> = import("./codec-modules.js")
@@ -22,17 +22,6 @@ void modules.catch(() => undefined);
 void optionalCodecs.catch(() => undefined);
 let attached = false;
 
-interface StandbyWorker {
-  readonly worker: Worker;
-  ready: boolean;
-}
-
-function isWorkerReady(input: Record<string, unknown>): boolean {
-  if (input["version"] !== 1 || input["type"] !== "worker-ready") return false;
-  exactKeys(input, ["version", "type"]);
-  return true;
-}
-
 self.onmessage = (event: MessageEvent<unknown>) => {
   if (attached) protocol("Native broker is already attached"); attached = true;
   const input = record(event.data, "native broker bootstrap"); exactKeys(input, ["version", "port", "nonce"], ["target"]);
@@ -40,49 +29,16 @@ self.onmessage = (event: MessageEvent<unknown>) => {
   if (target !== undefined && target !== "android-arm64") protocol("Invalid native broker target");
   if (input["version"] !== 1 || !(input["port"] instanceof MessagePort) || typeof input["nonce"] !== "string" || !crossOriginIsolated) protocol("Invalid native broker bootstrap");
   const broker = input["port"], workers = new Set<Worker>(), threads = new NativeThreadRouter();
-  let reserved = 0, open = true, modulesReady = false;
-  const standby: StandbyWorker[] = [];
+  let reserved = 0, open = true;
+  const standby = new NativeStandbyPool(
+    name => new Worker(new URL("./process.worker.ts", import.meta.url), { type: "module", name }),
+    MAX_NATIVE_PROCESSES,
+  );
 
-  /** Prepares up to STANDBY_POOL_TARGET clean, unassigned process workers so back-to-back
-   * `node`/`bun` launches avoid cold Worker creation and module evaluation. Before assignment
-   * every standby worker receives zero guest state and is capped by MAX_NATIVE_PROCESSES. */
-  const fillStandby = (): void => {
-    while (open && modulesReady && standby.length < STANDBY_POOL_TARGET && reserved + standby.length < MAX_NATIVE_PROCESSES) {
-      let worker: Worker;
-      try { worker = new Worker(new URL("./process.worker.ts", import.meta.url), { type: "module", name: "oxidevm-native-js-standby" }); }
-      catch { return; }
-      const slot: StandbyWorker = { worker, ready: false };
-      standby.push(slot);
-      const discard = (): void => {
-        const index = standby.indexOf(slot);
-        if (index === -1) return;
-        standby.splice(index, 1);
-        worker.terminate();
-      };
-      worker.onmessage = (message: MessageEvent<unknown>) => {
-        try {
-          const payload = record(message.data, "native standby event");
-          if (slot.ready || !isWorkerReady(payload)) { discard(); return; }
-          slot.ready = true;
-        } catch { discard(); }
-      };
-      worker.onerror = (error: ErrorEvent) => { error.preventDefault(); discard(); };
-      worker.onmessageerror = discard;
-    }
-  };
-
-  const claimWorker = (pid: number): Worker => {
-    if (standby.length > 0) {
-      const readyIndex = standby.findIndex(slot => slot.ready);
-      const [claimed] = standby.splice(readyIndex === -1 ? 0 : readyIndex, 1);
-      if (claimed !== undefined) return claimed.worker;
-    }
-    return new Worker(new URL("./process.worker.ts", import.meta.url), { type: "module", name: `oxidevm-native-js-${String(pid)}` });
-  };
-
-  void modules.then(() => {
-    modulesReady = true;
-    fillStandby();
+  void Promise.all([modules, optionalCodecs]).then(([[compilerModule, httpParserModule], [brotliModule, sqliteModule, zstdModule, fastCodecsModule]]) => {
+    if (!open) return;
+    const prewarm: PrewarmModules = { compilerModule, httpParserModule, brotliModule, sqliteModule, zstdModule, fastCodecsModule };
+    standby.enable(reserved, prewarm);
   }).catch(() => undefined);
 
   broker.onmessage = (event: MessageEvent<unknown>) => {
@@ -95,16 +51,16 @@ self.onmessage = (event: MessageEvent<unknown>) => {
       reserved++;
       void Promise.all([modules, optionalCodecs]).then(([[compiler, parser], [brotliModule, sqliteModule, zstdModule, fastCodecsModule]]) => {
         if (!open) { reserved--; connection.close(); return; }
-        modulesReady = true;
-        const worker = claimWorker(pid);
-        serve(connection, pid, worker, workers, compiler, parser, brotliModule, sqliteModule, zstdModule, fastCodecsModule, threads, () => { reserved--; fillStandby(); });
-        fillStandby();
+        standby.enable(reserved, { compilerModule: compiler, httpParserModule: parser, brotliModule, sqliteModule, zstdModule, fastCodecsModule });
+        const worker = standby.claim(pid);
+        serve(connection, pid, worker, workers, compiler, parser, brotliModule, sqliteModule, zstdModule, fastCodecsModule, threads, () => { reserved--; standby.fill(reserved); });
+        standby.fill(reserved);
       }).catch((error: unknown) => { reserved--; connection.postMessage({ version: NATIVE_BROKER_PROCESS_VERSION, type: "error", message: error instanceof Error ? error.message : "Native runtime initialization failed" }); connection.close(); });
     } catch (error) { connection.postMessage({ version: NATIVE_BROKER_PROCESS_VERSION, type: "error", message: error instanceof Error ? error.message : "Native broker failed" }); connection.close(); }
   };
   broker.onmessageerror = () => {
     open = false;
-    for (const slot of standby.splice(0)) slot.worker.terminate();
+    standby.dispose();
     for (const worker of workers) worker.terminate();
     workers.clear();
     broker.close();
@@ -149,7 +105,7 @@ function serve(
   worker.onmessage = (event: MessageEvent<unknown>) => {
     try {
       const input = record(event.data, "native process event");
-      if (isWorkerReady(input)) return;
+      if (isWorkerReady(input) || isWorkerWarm(input)) return;
       if (input["version"] === 1 && input["type"] === "thread-online") { exactKeys(input, ["version", "type"]); routing?.online(); }
       else if (input["version"] === 1 && input["type"] === "thread-error") { exactKeys(input, ["version", "type", "error"]); routing?.error(input["error"]); }
       else if (input["version"] === 1 && input["type"] === "thread-exception") { exactKeys(input, ["version", "type", "error"]); routing?.exception(input["error"]); }

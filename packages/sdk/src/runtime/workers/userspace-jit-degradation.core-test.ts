@@ -122,10 +122,11 @@ it("keeps every process running when compiles run out of executable memory", asy
     expect(call(runtime.instance, "oxidevm_userspace_mount_rootfs", EMPTY_ROOTFS.byteLength, 1, 256)).toBe(0);
     const Original = WebAssembly.Module;
     let compiles = 0;
-    // The engine compiles the dispatcher and the first translation, then has no code memory left.
+    // The engine compiles the Threaded Tier-0 module, the dispatcher, and the first translation,
+    // then has no code memory left.
     vi.spyOn(WebAssembly, "Module").mockImplementation(function (source: BufferSource) {
       compiles += 1;
-      if (compiles > 2) throw new RangeError("WebAssembly.Module(): Out of memory: Cannot allocate Wasm code");
+      if (compiles > 3) throw new RangeError("WebAssembly.Module(): Out of memory: Cannot allocate Wasm code");
       return new Original(source);
     });
     const first = spawn(runtime, summingElf(20_000, 0));

@@ -3,10 +3,16 @@ import type { Arm64ResidentDispatchProfile } from "../userspace-protocol.js";
 import { callUserspaceU32 } from "./userspace-exports.js";
 
 const PREFIX = "oxidevm_userspace_arm64_probe_";
-const RESIDENT_VERSION = 6;
+const RESIDENT_VERSION = 7;
+const THREADED_TIER0_ABI_VERSION = 2;
 const MAX_SLOTS = 524_288;
 const INTERPRETED_RETIRED_OFFSET = 1_020;
 const EMPTY_ARGS: readonly number[] = [];
+
+export interface Arm64ResidentOpenOptions {
+  readonly guestMemory64?: WebAssembly.Memory;
+  readonly threadedTier0Module?: WebAssembly.Module;
+}
 
 export interface ResidentDispatch {
   readonly status: number;
@@ -21,7 +27,9 @@ export class Arm64ResidentDispatcher {
   readonly #memory: WebAssembly.Memory;
   readonly #table: WebAssembly.Table;
   readonly #run: CallableFunction;
+  readonly #threadedTier0Module: WebAssembly.Module | undefined;
   readonly #installSlot: CallableFunction;
+  readonly #installAotSlot: CallableFunction | undefined;
   readonly #releasedBinding: CallableFunction;
   readonly #pairArgs: [number, number] = [0, 0];
   readonly #runArgs: [number, number, number, number, number] = [0, 0, 0, 0, 0];
@@ -32,15 +40,23 @@ export class Arm64ResidentDispatcher {
   #workerCalls = 0;
   #memberDispatches = 0;
 
-  static open(instance: WebAssembly.Instance, memory: WebAssembly.Memory): Arm64ResidentDispatcher | undefined {
+  static open(
+    instance: WebAssembly.Instance,
+    memory: WebAssembly.Memory,
+    options?: Arm64ResidentOpenOptions,
+  ): Arm64ResidentDispatcher | undefined {
     if (instance.exports[PREFIX + "resident_version"] === undefined) return undefined;
     if (callUserspaceU32(instance, PREFIX + "resident_version") !== RESIDENT_VERSION) {
       throw new VMError("FEATURE_NOT_AVAILABLE", "This engine has an unsupported ARM64 resident dispatch version");
     }
-    return new Arm64ResidentDispatcher(instance, memory);
+    return new Arm64ResidentDispatcher(instance, memory, options);
   }
 
-  private constructor(instance: WebAssembly.Instance, memory: WebAssembly.Memory) {
+  private constructor(
+    instance: WebAssembly.Instance,
+    memory: WebAssembly.Memory,
+    options?: Arm64ResidentOpenOptions,
+  ) {
     this.#memory = memory;
     const pointer = callUserspaceU32(instance, PREFIX + "resident_ptr");
     const bytes = callUserspaceU32(instance, PREFIX + "resident_len");
@@ -61,14 +77,28 @@ export class Arm64ResidentDispatcher {
       throw new VMError("PROTOCOL_ERROR", "ARM64 resident dispatch imports are missing");
     }
     this.#installSlot = installSlot;
+    const installAotSlot = instance.exports[PREFIX + "aot_install_slot"];
+    this.#installAotSlot = typeof installAotSlot === "function" ? installAotSlot : undefined;
     this.#releasedBinding = releasedBinding;
+    const threaded = openArm64ThreadedTier0(instance, memory, options);
+    this.#threadedTier0Module = threaded?.module;
+    const threadedTier0Import = threaded?.run ?? ((_opPtr: number, budget: number) => ((budget << 2) | 2));
     const module = new WebAssembly.Module(new Uint8Array(buffer, pointer, bytes).slice());
     const dispatcher = new WebAssembly.Instance(module, { env: {
-      memory, table: this.#table, selected_slot: selectedSlot, finish_resident: finish, finish_fast: finishFast,
+      memory,
+      table: this.#table,
+      selected_slot: selectedSlot,
+      finish_resident: finish,
+      finish_fast: finishFast,
+      threaded_tier0: threadedTier0Import,
     } });
     const run = dispatcher.exports["run"];
     if (typeof run !== "function") throw new VMError("PROTOCOL_ERROR", "ARM64 resident dispatcher has no entry");
     this.#run = run;
+  }
+
+  get threadedTier0Module(): WebAssembly.Module | undefined {
+    return this.#threadedTier0Module;
   }
 
   get table(): WebAssembly.Table {
@@ -88,6 +118,34 @@ export class Arm64ResidentDispatcher {
       this.#pairArgs[0] = id;
       this.#pairArgs[1] = slot;
       if (decodeU32Result(Reflect.apply(this.#installSlot, undefined, this.#pairArgs), PREFIX + "install_slot") !== 0) {
+        return;
+      }
+      this.#bindings.set(id, slot);
+      published = true;
+      const released = decodeU32Result(
+        Reflect.apply(this.#releasedBinding, undefined, EMPTY_ARGS),
+        PREFIX + "released_binding",
+      );
+      if (released !== 0) this.#release(released);
+      return released;
+    } finally {
+      if (!published) this.#recycle(slot);
+    }
+  }
+
+  installAot(id: number, run: CallableFunction): number | undefined {
+    const installAotSlot = this.#installAotSlot;
+    if (installAotSlot === undefined || this.#bindings.has(id)) {
+      throw new VMError("PROTOCOL_ERROR", "ARM64 resident AOT binding cannot be installed", { id });
+    }
+    const slot = this.#free.pop();
+    if (slot === undefined) throw new VMError("PROTOCOL_ERROR", "ARM64 resident table is full", { id });
+    let published = false;
+    try {
+      this.#table.set(slot, run);
+      this.#pairArgs[0] = id;
+      this.#pairArgs[1] = slot;
+      if (decodeU32Result(Reflect.apply(installAotSlot, undefined, this.#pairArgs), PREFIX + "aot_install_slot") !== 0) {
         return;
       }
       this.#bindings.set(id, slot);
@@ -180,4 +238,45 @@ function decodeU32Result(result: unknown, name: string): number {
     throw new VMError("PROTOCOL_ERROR", `Userspace export ${name} returned an invalid value`);
   }
   return result >>> 0;
+}
+
+function openArm64ThreadedTier0(
+  instance: WebAssembly.Instance,
+  memory: WebAssembly.Memory,
+  options?: Arm64ResidentOpenOptions,
+): { readonly module: WebAssembly.Module; readonly run: CallableFunction } | undefined {
+  if (typeof instance.exports[PREFIX + "threaded_tier0_version"] !== "function") {
+    return undefined;
+  }
+  const version = callUserspaceU32(instance, PREFIX + "threaded_tier0_version");
+  if (version !== THREADED_TIER0_ABI_VERSION) {
+    throw new VMError("FEATURE_NOT_AVAILABLE", "Unsupported ARM64 Threaded Tier-0 ABI version", { version });
+  }
+  const mem64Flag = options?.guestMemory64 !== undefined ? 1 : 0;
+  let module = options?.threadedTier0Module;
+  if (module === undefined) {
+    const ptr = callUserspaceU32(instance, PREFIX + "threaded_tier0_ptr", mem64Flag);
+    const len = callUserspaceU32(instance, PREFIX + "threaded_tier0_len", mem64Flag);
+    const buffer = memory.buffer;
+    if (ptr === 0 || len === 0 || ptr + len > buffer.byteLength) {
+      throw new VMError("PROTOCOL_ERROR", "ARM64 Threaded Tier-0 module bytes are invalid");
+    }
+    module = new WebAssembly.Module(new Uint8Array(buffer, ptr, len).slice());
+  }
+  const envImports: Record<string, WebAssembly.ImportValue> = {
+    memory,
+    ...(options?.guestMemory64 === undefined ? {} : { guest_memory: options.guestMemory64 }),
+  };
+  const threadedInstance = new WebAssembly.Instance(module, { env: envImports });
+  const run = threadedInstance.exports["run"];
+  if (typeof run !== "function") {
+    throw new VMError("PROTOCOL_ERROR", "ARM64 Threaded Tier-0 module has no run export");
+  }
+  if (typeof instance.exports[PREFIX + "enable_threaded_tier0"] === "function") {
+    const status = callUserspaceU32(instance, PREFIX + "enable_threaded_tier0", 1);
+    if (status !== 0) {
+      throw new VMError("PROTOCOL_ERROR", "Failed to enable ARM64 Threaded Tier-0", { status });
+    }
+  }
+  return { module, run };
 }

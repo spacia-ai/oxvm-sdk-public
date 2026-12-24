@@ -85,6 +85,7 @@ import {
   type SharedCompiledModuleCache,
   wasmModuleContentKey,
 } from "../userspace-vcpu-protocol.js";
+import { JitThreadedX86 } from "./jit-threaded-x86.js";
 
 /** Optional cross-vCPU compiled-module cache + compile boundary hooks for `JitRuntime`. */
 export interface JitCompiledModulePool extends SharedCompiledModuleCache {
@@ -135,6 +136,9 @@ export class JitRuntime {
   >();
   #sharedLinkedBatches = 0;
   #compiledModulePool: JitCompiledModulePool | undefined;
+  #threadedX86: JitThreadedX86 | undefined;
+  #threadedX86CheckedCore: Core | undefined;
+  #precompiledThreadedModule: WebAssembly.Module | undefined;
   #lastActionInterpreted = false;
 
   /** `onDegraded` hears the JIT leave `active` after a compile or instantiation failure, once
@@ -170,9 +174,30 @@ export class JitRuntime {
   /** The machine or its JIT state is being replaced: compiles in flight are abandoned. */
   invalidate(): void {
     this.#lastActionInterpreted = false;
+    this.#threadedX86 = undefined;
+    this.#threadedX86CheckedCore = undefined;
     this.#sharedLinkedInstances.clear();
     this.#install.invalidate();
     this.#translated.invalidate();
+  }
+
+  /** Supplies a precompiled static x86-64 Threaded Tier-0 `WebAssembly.Module` (secondary vCPUs). */
+  setThreadedTier0Module(module: WebAssembly.Module | undefined): void {
+    this.#precompiledThreadedModule = module;
+  }
+
+  /** Returns the compiled static x86-64 Threaded Tier-0 module once opened (for vCPU broadcast). */
+  get threadedTier0Module(): WebAssembly.Module | undefined {
+    return this.#threadedX86?.module ?? this.#precompiledThreadedModule;
+  }
+
+  /** Eagerly opens x86-64 Threaded Tier-0 on `loaded` so its module can be shared with secondary vCPUs. */
+  ensureThreadedTier0(loaded: Core): WebAssembly.Module | undefined {
+    if (this.#threadedX86CheckedCore !== loaded) {
+      this.#threadedX86CheckedCore = loaded;
+      this.#threadedX86 = JitThreadedX86.open(loaded, this.#precompiledThreadedModule);
+    }
+    return this.#threadedX86?.module;
   }
 
   /** Starts the JIT translator on a shared engine memory (`jit-translated-install.ts`). */
@@ -293,6 +318,28 @@ export class JitRuntime {
         ),
         "degraded",
       );
+    }
+    if (!systemBooted) {
+      if (this.#threadedX86CheckedCore !== loaded) {
+        this.#threadedX86CheckedCore = loaded;
+        this.#threadedX86 = JitThreadedX86.open(loaded, this.#precompiledThreadedModule);
+      }
+      // Enter Threaded Tier-0 only once the previous turn was already cold/interpreted so hot
+      // JIT/AOT turns incur zero extra JS->Wasm round-trips.
+      if (this.#threadedX86 !== undefined && this.#lastActionInterpreted) {
+        const threadedSteps = this.#threadedX86.tryRunBurst(loaded, remaining);
+        if (threadedSteps > 0) {
+          this.#lastActionInterpreted = true;
+          return this.recordInterpreterResult(
+            loaded,
+            { kind: "step-limit", steps: BigInt(threadedSteps) },
+            remaining,
+            "admission",
+            before,
+            this.elapsed(prepareStartedAt),
+          );
+        }
+      }
     }
     const action = prepareJitAction(loaded, remaining, this.timingMode.kind);
     if (action.kind === "interpreted-result") {

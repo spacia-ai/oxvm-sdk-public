@@ -6,8 +6,9 @@ export const JIT_ACTION_PAYLOAD_LENGTH = 36;
 export const JIT_OWNER_ACTION_RECORD_VERSION = 7;
 export const JIT_OWNER_ACTION_PAYLOAD_LENGTH = 52;
 export const JIT_ADDRESS_SPACE_OFFSET = 16_571_640;
-export const JIT_CONTEXT_LENGTH = 17_100_480;
-export const JIT_CONTEXT_VERSION = 51;
+export const JIT_CONTEXT_LENGTH = 18_689_792;
+export const JIT_CONTEXT_VERSION = 53;
+export const JIT_THREADED_OP_PTR_OFFSET = 18_673_344;
 export const JIT_EXIT_PERFORMANCE_BOUNDARY = 5;
 export type CoreJitModuleExit = "continue" | "guard" | "budget" | "halted" | "fault" | "performance-overflow-boundary";
 

@@ -25,7 +25,10 @@ export function treeInventory(tree: { readonly entries: readonly UserspaceRootfs
 }
 
 export function payloadIdentity(value: Readonly<Record<string, unknown>>): string {
-  // Packs include provenance bytes; the reproduction identity names the logical guest payload.
-  const payload = Object.fromEntries(Object.entries(value).filter(([key]) => key !== "provenance" && key !== "packs"));
+  // Packs include provenance bytes and AOT catalogs are independently signed sidecars bound to
+  // `rootTreeSha256`; the reproduction identity names the logical guest payload.
+  const payload = Object.fromEntries(
+    Object.entries(value).filter(([key]) => key !== "provenance" && key !== "packs" && key !== "aot"),
+  );
   return hash(JSON.stringify(payload));
 }

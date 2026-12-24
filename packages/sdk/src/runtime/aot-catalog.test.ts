@@ -187,5 +187,32 @@ describe("AOT catalog", () => {
       { ...rawUserspace, compatibility: { ...rawUserspace.compatibility, userspaceApi: USERSPACE_API_VERSION - 1 } },
       new URL("https://profiles.example/aot/catalog.json"),
     )).toThrow(/Userspace API/u);
+
+    const rawArm64 = {
+      ...rawUserspace,
+      compatibility: {
+        ...rawUserspace.compatibility,
+        cpuProfile: "android-arm64",
+        mode: "aarch64",
+        smpCoherent: true,
+        wasmOptimized: true,
+      },
+    };
+    const decodedArm64 = decodeAotCatalog(rawArm64, new URL("https://profiles.example/aot/catalog.json"));
+    expect(decodedArm64.schemaVersion).toBe(3);
+    if (decodedArm64.schemaVersion !== 3) throw new Error("expected schema 3");
+    expect(decodedArm64.compatibility.cpuProfile).toBe("android-arm64");
+    expect(decodedArm64.compatibility.mode).toBe("aarch64");
+    expect(decodedArm64.compatibility.wasmOptimized).toBe(true);
+    const arm64Sig = sign(null, canonicalAotCatalogBytes(decodedArm64), keys.privateKey).toString("base64url");
+    const signedArm64 = decodeAotCatalog(
+      { ...rawArm64, signing: { ...rawArm64.signing, signature: arm64Sig } },
+      new URL("https://profiles.example/aot/catalog.json"),
+    );
+    await expect(verifyAotCatalog(signedArm64, { keyId: signedArm64.signing.keyId, publicKey })).resolves.toBeUndefined();
+    expect(() => decodeAotCatalog(
+      { ...rawArm64, compatibility: { ...rawArm64.compatibility, mode: "long" } },
+      new URL("https://profiles.example/aot/catalog.json"),
+    )).toThrow(/incompatible/u);
   });
 });

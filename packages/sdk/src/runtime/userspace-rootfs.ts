@@ -127,7 +127,7 @@ export function decodeUserspaceRootfsManifest(
     "sourceDateEpoch", "rootTreeSha256", "fileCount", "totalBytes", "blobs",
     "entries", "runtimes", "provenance", ...(schemaVersion >= 3 ? ["workspaceBaseSha256"] : []), ...(schemaVersion >= 8 && !android ? ["packs"] : []),
     ...(android ? ["androidApi", "pageBytes"] : []),
-  ], [...(schemaVersion >= 5 ? ["resources"] : []),...(schemaVersion >= 7 && !android ? ["snapshots"] : []), ...(schemaVersion >= 9 ? ["nativeUtilities"] : []), ...(schemaVersion >= 9 && !android ? ["aot"] : []), ...(android ? ["packs"] : [])]);
+  ], [...(schemaVersion >= 5 ? ["resources"] : []),...(schemaVersion >= 7 && !android ? ["snapshots"] : []), ...(schemaVersion >= 9 ? ["nativeUtilities", "aot"] : []), ...(android ? ["packs"] : [])]);
   if (schemaVersion !== 1 && schemaVersion !== 2 && schemaVersion !== 3 && schemaVersion !== 4 && schemaVersion !== 5 && schemaVersion !== 6 && schemaVersion !== 7 && schemaVersion !== 8 && schemaVersion !== USERSPACE_ROOTFS_SCHEMA && !android) {
     throw protocolError("unsupported Userspace rootfs schema");
   }

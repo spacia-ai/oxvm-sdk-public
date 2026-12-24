@@ -70,6 +70,7 @@ export function captureNativeChild(client: Pick<LinuxClient, "sync">, ...[input,
       ? undefined
       : clampU64(client.sync(clockOperations.now("monotonic")) + BigInt(options.timeout) * NS_PER_MS);
     const longTimeout = options?.timeout !== undefined && options.timeout > MAX_POLL_TIMEOUT_MS;
+    if (stdin !== null && bytes.byteLength === 0) { close(stdin); stdin = null; }
     for (const fd of open) client.sync(files.statusFlags(fd, client.sync(files.statusFlags(fd)) | 2048));
     while (open.size !== 0) {
       if (stdin !== null && (offset === bytes.byteLength || exceeded)) { close(stdin); stdin = null; }
