@@ -25,6 +25,7 @@ export interface RuntimeState {
   readonly instance: WebAssembly.Instance;
   readonly core: Core;
   readonly memory: WebAssembly.Memory;
+  readonly guestMemory64?: WebAssembly.Memory;
   readonly jitRuntime: JitRuntime;
   readonly aotRuntime: AotRuntime;
   readonly checkpoints: UserspaceCheckpoints;
@@ -69,7 +70,7 @@ export interface RuntimeState {
   lastException: Extract<CoreRunExit, { readonly kind: "exception" }>["exception"] | undefined;
 }
 /** The parts of a runtime its Wasm instantiation produces (`userspace-runtime.ts`). */
-export type RuntimeBinding = Pick<RuntimeState, "instance" | "core" | "memory" | "jitRuntime" | "aotRuntime" | "checkpoints">;
+export type RuntimeBinding = Pick<RuntimeState, "instance" | "core" | "memory" | "guestMemory64" | "jitRuntime" | "aotRuntime" | "checkpoints">;
 
 /** A freshly mounted runtime with zeroed worker counters. */
 export function newRuntimeState(

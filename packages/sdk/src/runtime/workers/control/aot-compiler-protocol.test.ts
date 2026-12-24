@@ -9,7 +9,7 @@ import {
 const digest = "ab".repeat(32);
 
 describe("AOT compiler protocol", () => {
-  it("strictly decodes a bounded compile request with executionMode, sharedMemory, and cacheScope", () => {
+  it("strictly decodes a bounded compile request with executionMode, isa, sharedMemory, and cacheScope", () => {
     expect(decodeAotCompilerRequest({
       version: AOT_COMPILER_PROTOCOL_VERSION,
       type: "compile",
@@ -17,8 +17,9 @@ describe("AOT compiler protocol", () => {
       runtimeEpoch: 2,
       catalogGeneration: 3n,
       executionMode: "userspace",
+      isa: "aarch64",
       sharedMemory: true,
-      cacheScope: { engineReleaseId: "rel-1", jitApiVersion: 165, cpuKey: "userspace-x86-64-v3" },
+      cacheScope: { engineReleaseId: "rel-1", jitApiVersion: 165, cpuKey: "userspace-arm64-shared" },
       url: "https://example.test/aot/pack.wasm",
       byteLength: 1024,
       sha256: digest,
@@ -29,11 +30,12 @@ describe("AOT compiler protocol", () => {
       runtimeEpoch: 2,
       catalogGeneration: 3n,
       executionMode: "userspace",
+      isa: "aarch64",
       sharedMemory: true,
     });
   });
 
-  it("rejects untrusted URLs, invalid execution modes, non-boolean sharedMemory, and extra request fields", () => {
+  it("rejects untrusted URLs, protocol version skew, invalid ISA/modes, non-boolean sharedMemory, and extra request fields", () => {
     const request = {
       version: AOT_COMPILER_PROTOCOL_VERSION,
       type: "compile",
@@ -41,6 +43,7 @@ describe("AOT compiler protocol", () => {
       runtimeEpoch: 1,
       catalogGeneration: 1n,
       executionMode: "system",
+      isa: "x86_64",
       sharedMemory: false,
       cacheScope: null,
       url: "file:///tmp/pack.wasm",
@@ -50,6 +53,16 @@ describe("AOT compiler protocol", () => {
       memberCount: 1,
     };
     expect(() => decodeAotCompilerRequest(request)).toThrow(/HTTP/u);
+    expect(() => decodeAotCompilerRequest({
+      ...request,
+      version: AOT_COMPILER_PROTOCOL_VERSION - 1,
+      url: "https://example.test/pack.wasm",
+    })).toThrow(/version/u);
+    expect(() => decodeAotCompilerRequest({
+      ...request,
+      url: "https://example.test/pack.wasm",
+      isa: "riscv64",
+    })).toThrow(/ISA/u);
     expect(() => decodeAotCompilerRequest({
       ...request,
       url: "https://example.test/pack.wasm",

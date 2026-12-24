@@ -707,11 +707,22 @@ async function createMountedRuntime(
   try {
     if (isDisposing()) throw new VMError("ABORTED", "Userspace mounting cancelled");
     const effectiveCpus = mountRuntimeRootfs(binding,rootfs,cpuProfile,workspaceBaseSha256);
-    if (aot !== undefined && cpuProfile !== "android-arm64") {
+    if (aot !== undefined) {
+      binding.aotRuntime.setOnPackCompiled((pack, allCompiled) => {
+        if (runtimeState !== undefined && runtimeState.aotRuntime === binding.aotRuntime) {
+          runtimeState.androidExecution?.notifyAotPackReady(pack.sha256, allCompiled);
+          runtimeState.vcpuPool?.publishAotPack(pack);
+        }
+      });
+      // Rust enforces `smp_coherent` dynamically per process (fail-closed) when a compact
+      // multi-threaded process activates coherence, so 4-CPU VMs still admit non-coherent AOT
+      // packs for non-coherent processes (single-threaded ELFs and large-footprint runtimes).
       binding.aotRuntime.configure(binding.core, aot, {
+        isa: cpuProfile === "android-arm64" ? "aarch64" : "x86_64",
         flatWindowMode: true,
-        smpCoherent: effectiveCpus > 1,
+        smpCoherent: false,
         sharedMemory: binding.memory.buffer instanceof SharedArrayBuffer,
+        ...(cpuProfile === "android-arm64" ? { arm64Instance: binding.instance } : {}),
       });
     }
     const runtime = newRuntimeState(binding, startup === "scaffold" ? "scaffold" : "ready", rootTreeSha256, workspaceBaseSha256);
@@ -742,6 +753,8 @@ function attachAndroidExecution(runtime: RuntimeState): void {
       runtime.jitRuntime.takeTranslator(),
       runtime.smpCpus > 1 ? { vcpu: 0 } : undefined,
     );
+    runtime.androidExecution.setAotPackLookup(sha256 => runtime.aotRuntime.lookupCompiledModule(sha256));
+    runtime.androidExecution.notifyAotPackReady();
   }
 }
 
@@ -763,9 +776,14 @@ function attachVcpuPool(runtime: RuntimeState): void {
   if (runtime.smpCpus <= 1 || module === undefined || wasmUrl === undefined || !(runtime.memory.buffer instanceof SharedArrayBuffer)) {
     return;
   }
+  const threadedTier0Module = mount.target === "android-arm64"
+    ? runtime.androidExecution?.threadedTier0Module
+    : runtime.jitRuntime.ensureThreadedTier0(runtime.core);
   runtime.vcpuPool = new UserspaceVcpuPool({
     module,
     memory: runtime.memory,
+    ...(runtime.guestMemory64 === undefined ? {} : { guestMemory64: runtime.guestMemory64 }),
+    ...(threadedTier0Module === undefined ? {} : { threadedTier0Module }),
     source: wasmUrl,
     cpus: runtime.smpCpus,
     target: mount.target === "android-arm64" ? "android-arm64" : "x86_64",
@@ -785,6 +803,11 @@ function attachVcpuPool(runtime: RuntimeState): void {
   });
   runtime.jitRuntime.setCompiledModulePool(runtime.vcpuPool);
   runtime.androidExecution?.setSharedModules(runtime.vcpuPool);
+  const aotBroadcast = runtime.aotRuntime.catalogBroadcast();
+  if (aotBroadcast !== undefined) {
+    runtime.vcpuPool.publishAotIndex(aotBroadcast.indexBytes, aotBroadcast.isa, aotBroadcast.catalogGeneration);
+    for (const pack of aotBroadcast.packs) runtime.vcpuPool.publishAotPack(pack);
+  }
 }
 
 async function drainVcpuPool(runtime: RuntimeState): Promise<void> {
@@ -939,11 +962,19 @@ async function configureCheckpoints(configuration: NativeCheckpointConfiguration
       previous.jitRuntime.invalidate();
       // The native discard retired the sole heap. Remount in the same Wasm instance.
       const effectiveCpus = mountRuntimeRootfs(previous,configuration.mount.rootfs,configuration.mount.cpuProfile,configuration.mount.workspaceBaseSha256);
-      if (configuration.mount.aot !== undefined && configuration.mount.cpuProfile !== "android-arm64") {
+      if (configuration.mount.aot !== undefined) {
+        previous.aotRuntime.setOnPackCompiled((pack, allCompiled) => {
+          if (runtimeState !== undefined && runtimeState.aotRuntime === previous.aotRuntime) {
+            runtimeState.androidExecution?.notifyAotPackReady(pack.sha256, allCompiled);
+            runtimeState.vcpuPool?.publishAotPack(pack);
+          }
+        });
         previous.aotRuntime.configure(previous.core, configuration.mount.aot, {
+          isa: configuration.mount.cpuProfile === "android-arm64" ? "aarch64" : "x86_64",
           flatWindowMode: true,
-          smpCoherent: effectiveCpus > 1,
+          smpCoherent: false,
           sharedMemory: previous.memory.buffer instanceof SharedArrayBuffer,
+          ...(configuration.mount.cpuProfile === "android-arm64" ? { arm64Instance: previous.instance } : {}),
         });
       }
       const replacement:RuntimeState={...previous,smpCpus:effectiveCpus,startup:"scaffold",rootTreeSha256:configuration.mount.rootTreeSha256,workspaceBaseSha256:configuration.mount.workspaceBaseSha256,pendingResult:undefined,coldInterpreterWork:0};

@@ -83,6 +83,23 @@ describe("Userspace ADR 0032 vCPU worker protocol & CPU sizing", () => {
     expect(() => decodeUserspaceVcpuAttach({ ...attach, version: 1 })).toThrow(
       expect.objectContaining({ code: "PROTOCOL_ERROR" }),
     );
+    expect(() => decodeUserspaceVcpuAttach({ ...attach, version: 5 })).toThrow(
+      expect.objectContaining({ code: "PROTOCOL_ERROR" }),
+    );
+    const attachWithPhase3 = {
+      ...attach,
+      guestMemory64: memory,
+      threadedTier0Module: module,
+    };
+    expect(decodeUserspaceVcpuAttach(attachWithPhase3)).toEqual(attachWithPhase3);
+    expect(() => decodeUserspaceVcpuAttach({
+      ...attach,
+      guestMemory64: new WebAssembly.Memory({ initial: 1 }),
+    })).toThrow(expect.objectContaining({ code: "PROTOCOL_ERROR" }));
+    expect(() => decodeUserspaceVcpuAttach({
+      ...attach,
+      threadedTier0Module: "not-a-module",
+    })).toThrow(expect.objectContaining({ code: "PROTOCOL_ERROR" }));
     expect(() => decodeUserspaceVcpuAttach({ ...attach, moduleEpoch: new Int32Array(1) })).toThrow(
       expect.objectContaining({ code: "PROTOCOL_ERROR" }),
     );
@@ -219,5 +236,59 @@ describe("Userspace ADR 0032 vCPU worker protocol & CPU sizing", () => {
       entries: [{ kind: "unknown", key, module }],
       nextIndex: 1,
     })).toThrow(expect.objectContaining({ code: "PROTOCOL_ERROR" }));
+
+    // Protocol v5 AOT catalog & pack broadcast commands + loud v4 skew rejection.
+    expect(() => decodeUserspaceVcpuAttach({
+      ...attach,
+      version: USERSPACE_VCPU_PROTOCOL_VERSION - 1,
+    })).toThrow(expect.objectContaining({ code: "PROTOCOL_ERROR" }));
+
+    const indexBytes = new Uint8Array(64);
+    indexBytes.set([0x4f, 0x58, 0x41, 0x49]);
+    expect(decodeUserspaceVcpuCommand({
+      version: USERSPACE_VCPU_PROTOCOL_VERSION,
+      type: "aot-index-ready",
+      isa: "aarch64",
+      catalogGeneration: 2n,
+      indexBytes,
+    })).toEqual({
+      version: USERSPACE_VCPU_PROTOCOL_VERSION,
+      type: "aot-index-ready",
+      isa: "aarch64",
+      catalogGeneration: 2n,
+      indexBytes,
+    });
+    expect(() => decodeUserspaceVcpuCommand({
+      version: USERSPACE_VCPU_PROTOCOL_VERSION,
+      type: "aot-index-ready",
+      isa: "riscv64",
+      catalogGeneration: 1n,
+      indexBytes,
+    })).toThrow(expect.objectContaining({ code: "PROTOCOL_ERROR" }));
+
+    const sha = "ab".repeat(32);
+    expect(decodeUserspaceVcpuCommand({
+      version: USERSPACE_VCPU_PROTOCOL_VERSION,
+      type: "aot-pack-ready",
+      isa: "x86_64",
+      sha256: sha,
+      sourceSha256: sha,
+      phase: "command",
+      bytes: 1024,
+      memberCount: 4,
+      score: 12.5,
+      module,
+    })).toEqual({
+      version: USERSPACE_VCPU_PROTOCOL_VERSION,
+      type: "aot-pack-ready",
+      isa: "x86_64",
+      sha256: sha,
+      sourceSha256: sha,
+      phase: "command",
+      bytes: 1024,
+      memberCount: 4,
+      score: 12.5,
+      module,
+    });
   });
 });

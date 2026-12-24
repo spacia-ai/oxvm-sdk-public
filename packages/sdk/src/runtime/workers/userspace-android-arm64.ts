@@ -21,8 +21,8 @@ import { Arm64ResidentDispatcher, type ResidentDispatch } from "./userspace-andr
 
 const PROFILE_ABI = 4;
 const PROFILE_CHECKPOINT_ABI = 5;
-const CONTEXT_VERSION = 29;
-const CONTEXT_BYTES = 2_098_256;
+const CONTEXT_VERSION = 31;
+const CONTEXT_BYTES = 2_114_704;
 const PROGRAM_COUNTER = 256;
 const RETIRED = 264;
 const FAULT_ADDRESS = 280;
@@ -114,6 +114,13 @@ export class AndroidArm64Execution {
     WebAssembly.Module,
     { readonly instance: WebAssembly.Instance; readonly members: readonly WebAssembly.Exports[]; readonly unit: JitCodeUnit }
   >();
+  readonly #aotPackInstances = new Map<
+    string,
+    { readonly instance: WebAssembly.Instance; readonly members: WebAssembly.Table; readonly unit: JitCodeUnit }
+  >();
+  readonly #declinedAotPacks = new Set<string>();
+  #aotPackLookup: ((sha256: string) => WebAssembly.Module | undefined) | undefined;
+  readonly #hasAotExports: boolean;
   #sharedModules: SharedCompiledModuleCache | undefined;
   readonly #reuse: Arm64CodeReuse | undefined;
   readonly #resident: Arm64ResidentDispatcher | undefined;
@@ -121,6 +128,8 @@ export class AndroidArm64Execution {
   readonly #tier: 1 | 2;
   readonly #batched: boolean;
   readonly #smpVcpu: number | undefined;
+  readonly #guestMemory64: WebAssembly.Memory | undefined;
+  readonly #threadedTier0Module: WebAssembly.Module | undefined;
   readonly #compilerTiming: { -readonly [Key in keyof Arm64CompilerTiming]: number } | undefined;
   readonly #retired: [bigint, bigint, bigint] = [0n, 0n, 0n];
   #linkedBatches = 0;
@@ -145,29 +154,47 @@ export class AndroidArm64Execution {
     tier: 1 | 2,
     batched: boolean,
     translator?: JitTranslatorClient,
-    smp?: { readonly vcpu?: number; readonly compilerHost?: JitCompilerHost },
+    smp?: {
+      readonly vcpu?: number;
+      readonly compilerHost?: JitCompilerHost;
+      readonly guestMemory64?: WebAssembly.Memory;
+      readonly threadedTier0Module?: WebAssembly.Module;
+    },
   ) {
     this.#binding = binding;
     this.#tier = tier;
     this.#batched = batched;
     this.#smpVcpu = smp?.vcpu;
+    this.#guestMemory64 = smp?.guestMemory64 ?? binding.core.guestMemory64;
     this.#translator = batched ? translator : undefined;
     this.#canOffload = this.#translator !== undefined
       && typeof binding.instance.exports["oxidevm_userspace_arm64_probe_enable_offload"] === "function"
       && typeof binding.instance.exports["oxidevm_userspace_arm64_probe_is_pending"] === "function"
       && typeof binding.instance.exports["oxidevm_userspace_arm64_probe_set_pending_bytes"] === "function";
+    this.#hasAotExports = typeof binding.instance.exports["oxidevm_userspace_arm64_probe_aot_pending_len"] === "function"
+      && typeof binding.instance.exports["oxidevm_userspace_arm64_probe_aot_pending_ptr"] === "function"
+      && typeof binding.instance.exports["oxidevm_userspace_arm64_probe_aot_install_slot"] === "function"
+      && typeof binding.instance.exports["oxidevm_userspace_arm64_probe_aot_decline"] === "function";
     enableDirectPageCache(binding.instance, "read");
     enableDirectPageCache(binding.instance, "write");
     this.#compilerTiming = typeof binding.instance.exports["oxidevm_userspace_arm64_probe_diagnostic_resident_limit"] === "function"
       ? { submittedUnits: 0, settledUnits: 0, compiledUnits: 0, workerMilliseconds: 0,
         submitToSettlementMilliseconds: 0, instantiationMilliseconds: 0 }
       : undefined;
-    this.#resident = Arm64ResidentDispatcher.open(binding.instance, binding.memory);
+    this.#resident = Arm64ResidentDispatcher.open(binding.instance, binding.memory, {
+      ...(this.#guestMemory64 === undefined ? {} : { guestMemory64: this.#guestMemory64 }),
+      ...(smp?.threadedTier0Module === undefined ? {} : { threadedTier0Module: smp.threadedTier0Module }),
+    });
+    this.#threadedTier0Module = this.#resident?.threadedTier0Module ?? smp?.threadedTier0Module;
     this.#reuse = this.#resident === undefined && this.#compilerTiming === undefined
       ? undefined
       : new Arm64CodeReuse(binding.core.jitCode, 8 * 1024 * 1024);
     this.#compiler = new JitCompilerClient(smp?.compilerHost ?? browserJitCompilerHost(true));
     this.#syncOffload();
+  }
+
+  get threadedTier0Module(): WebAssembly.Module | undefined {
+    return this.#threadedTier0Module;
   }
 
   resultReady(): boolean {
@@ -193,6 +220,31 @@ export class AndroidArm64Execution {
   setSharedModules(cache: SharedCompiledModuleCache | undefined): void {
     this.#sharedModules = cache;
     this.#compiler.setSharedModules(cache);
+  }
+
+  /** Attaches a lookup function returning precompiled `OXAI v4` ARM64 AOT pack modules by SHA-256. */
+  setAotPackLookup(lookup: ((sha256: string) => WebAssembly.Module | undefined) | undefined): void {
+    this.#aotPackLookup = lookup;
+  }
+
+  /** Clears per-vCPU declined ARM64 AOT sites only when all declined packs or the full AOT
+   *  prewarm queue become ready, avoiding redundant decline/retry storms per arriving pack. */
+  notifyAotPackReady(sha256?: string, allCompiled = false): void {
+    if (!this.#hasAotExports || typeof this.#binding.instance.exports["oxidevm_userspace_arm64_probe_aot_clear_declined"] !== "function") {
+      return;
+    }
+    if (sha256 === undefined) {
+      if (this.#declinedAotPacks.size > 0) {
+        this.#declinedAotPacks.clear();
+        this.#call("aot_clear_declined");
+      }
+      return;
+    }
+    const wasDeclined = this.#declinedAotPacks.delete(sha256);
+    if (allCompiled || (wasDeclined && this.#declinedAotPacks.size === 0)) {
+      this.#declinedAotPacks.clear();
+      this.#call("aot_clear_declined");
+    }
   }
 
   profile(): AndroidArm64ExecutionProfile {
@@ -249,7 +301,11 @@ export class AndroidArm64Execution {
       this.#tier,
       this.#batched,
       this.#translator,
-      this.#smpVcpu === undefined ? undefined : { vcpu: this.#smpVcpu },
+      {
+        ...(this.#smpVcpu === undefined ? {} : { vcpu: this.#smpVcpu }),
+        ...(this.#guestMemory64 === undefined ? {} : { guestMemory64: this.#guestMemory64 }),
+        ...(this.#threadedTier0Module === undefined ? {} : { threadedTier0Module: this.#threadedTier0Module }),
+      },
     );
   }
 
@@ -275,6 +331,8 @@ export class AndroidArm64Execution {
     for (const { unit } of this.#compiled.values()) this.#binding.core.jitCode.releaseMember(unit);
     this.#compiled.clear();
     this.#sharedLinkedInstances.clear();
+    this.#aotPackInstances.clear();
+    this.#declinedAotPacks.clear();
     this.#reuse?.clear();
   }
 
@@ -326,6 +384,7 @@ export class AndroidArm64Execution {
         let tier: 1 | 2 | undefined;
         let resident: ResidentDispatch | undefined;
         let settledSecondaryPending = false;
+        let settledAotPending = false;
         try {
           const selection = this.#call("interpret_until_translation", remaining, this.#tier);
           status = selection;
@@ -356,15 +415,17 @@ export class AndroidArm64Execution {
               tier = finished;
             }
           } else if (status === CONTINUE && this.#context(context).getBigUint64(RETIRED, true) === before) {
-            // Secondary vCPUs install shared-catalog hits synchronously (zero compile via
-            // `SecondarySharedModules`), so settle pending inline translations immediately instead
-            // of burning interpreter steps before re-dispatching.
-            if (
+            if (this.#hasAotExports && this.#aotPackLookup !== undefined && this.#call("aot_pending_len") > 0) {
+              settledAotPending = true;
+            } else if (
               this.#smpVcpu !== undefined
               && this.#smpVcpu > 0
               && !secondaryPendingInstallRetry
               && (this.#stagedPending.length > 0 || this.#context(context).getUint32(INLINE_PENDING, true) > 0)
             ) {
+              // Secondary vCPUs install shared-catalog hits synchronously (zero compile via
+              // `SecondarySharedModules`), so settle pending inline translations immediately instead
+              // of burning interpreter steps before re-dispatching.
               settledSecondaryPending = true;
               secondaryPendingInstallRetry = true;
             } else {
@@ -380,10 +441,20 @@ export class AndroidArm64Execution {
             callUserspaceU32(this.#binding.instance, "oxidevm_userspace_vcpu_exit_guest", this.#smpVcpu);
           }
         }
+        if (settledAotPending) {
+          this.#settleAotPending();
+          if (dispatch < MAX_ARM64_DISPATCHES_PER_ACTION) continue;
+        }
         if (settledSecondaryPending) {
           this.#submitCompilation(true);
           this.#settleCompilation();
           if (dispatch < MAX_ARM64_DISPATCHES_PER_ACTION) continue;
+        }
+        // Drain any AOT binding queued after non-zero progress (e.g. a cold AOT miss exited
+        // `resident.run()` or `interpret_until_translation()`), so hot AOT sites never stall
+        // in `pending` and starve both AOT binding and dynamic JIT compilation.
+        if (this.#hasAotExports && this.#aotPackLookup !== undefined && this.#call("aot_pending_len") > 0) {
+          this.#settleAotPending();
         }
         const isBoundary = status !== CONTINUE && status !== TRACE_EDGE_MISS;
         const after = this.#context(context).getBigUint64(RETIRED, true);
@@ -467,6 +538,90 @@ export class AndroidArm64Execution {
       }
     }
     return { result: { kind: "step-limit" }, retired: totalRetired };
+  }
+
+  #settleAotPending(): boolean {
+    const lookup = this.#aotPackLookup;
+    const resident = this.#resident;
+    if (!this.#hasAotExports || lookup === undefined || resident === undefined) return false;
+    let installedAny = false;
+    for (;;) {
+      const length = this.#call("aot_pending_len");
+      if (length === 0) return installedAny;
+      if (length !== 64) {
+        throw new VMError("PROTOCOL_ERROR", "ARM64 AOT pending record length is invalid", { length });
+      }
+      const ptr = this.#call("aot_pending_ptr");
+      this.#checkRange(ptr, length);
+      const bytes = new Uint8Array(this.#binding.memory.buffer, ptr, length);
+      const view = new DataView(this.#binding.memory.buffer, ptr, length);
+      if (
+        bytes[0] !== 0x4f || bytes[1] !== 0x58 || bytes[2] !== 0x41 || bytes[3] !== 0x41
+        || view.getUint16(4, true) !== 1 || view.getUint16(6, true) !== 64
+      ) {
+        throw new VMError("PROTOCOL_ERROR", "ARM64 AOT pending record header is invalid");
+      }
+      const id = view.getUint32(8, true);
+      const memberIndex = view.getUint16(12, true);
+      const memberCount = view.getUint16(14, true);
+      const imageBase = view.getBigUint64(16, true);
+      let packSha256 = "";
+      for (let i = 24; i < 56; i += 1) {
+        packSha256 += (bytes[i] ?? 0).toString(16).padStart(2, "0");
+      }
+      const packByteLength = view.getUint32(56, true);
+      const module = lookup(packSha256);
+      if (module === undefined) {
+        this.#declinedAotPacks.add(packSha256);
+        this.#call("aot_decline", id);
+        continue;
+      }
+      const instanceKey = `${packSha256}:${imageBase.toString(16)}`;
+      let bound = this.#aotPackInstances.get(instanceKey);
+      const meter = this.#binding.core.jitCode;
+      if (bound === undefined || bound.unit.state === "reclaimed") {
+        const estimatedBytes = meter.estimate(packByteLength);
+        this.#reuse?.trimFor(estimatedBytes);
+        if (meter.admit(estimatedBytes) !== null) {
+          this.#call("aot_decline", id);
+          continue;
+        }
+        try {
+          const baseImports = this.#imports();
+          const instance = engineJitCall("instantiation", () => new WebAssembly.Instance(module, {
+            env: {
+              ...baseImports["env"],
+              image_base: new WebAssembly.Global({ value: "i64", mutable: false }, imageBase),
+            },
+          }));
+          const members: unknown = instance.exports["member_table"];
+          if (!(members instanceof WebAssembly.Table) || members.length !== memberCount) {
+            throw new VMError("PROTOCOL_ERROR", "ARM64 AOT pack member_table is invalid");
+          }
+          const unit = meter.register(instance, estimatedBytes);
+          bound = { instance, members, unit };
+          this.#aotPackInstances.set(instanceKey, bound);
+        } catch {
+          this.#call("aot_decline", id);
+          continue;
+        } finally {
+          meter.releaseReservation(estimatedBytes);
+        }
+      }
+      const fn: unknown = bound.members.get(memberIndex);
+      if (typeof fn !== "function") {
+        this.#call("aot_decline", id);
+        continue;
+      }
+      this.#syncBindingScope();
+      const released = resident.installAot(id, fn);
+      if (released === undefined) continue;
+      this.#releaseCompiledBinding(released);
+      if (released !== 0) this.#drainReleasedBindings();
+      this.#compiled.set(id, { exports: { run: fn }, instance: bound.instance, unit: bound.unit });
+      meter.addMember(bound.unit);
+      installedAny = true;
+    }
   }
 
   #resetPendingScan(): void {
@@ -925,6 +1080,7 @@ export class AndroidArm64Execution {
     const imports: WebAssembly.Imports = {
       env: {
         memory: this.#binding.memory,
+        ...(this.#guestMemory64 === undefined ? {} : { guest_memory: this.#guestMemory64 }),
         table: this.#resident?.table ?? new WebAssembly.Table({ initial: 0, element: "anyfunc" }),
         aarch64_read: transfer("read"),
         aarch64_write: transfer("write"),

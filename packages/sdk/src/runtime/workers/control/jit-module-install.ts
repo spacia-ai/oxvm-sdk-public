@@ -344,6 +344,7 @@ export function jitImports(loaded: Core): WebAssembly.Imports {
   return {
     oxidevm: {
       memory: loaded.memory,
+      ...(loaded.guestMemory64 === undefined ? {} : { guest_memory: loaded.guestMemory64 }),
       memory_access: memoryAccess,
       floating_point: floatingPoint,
       raw_state_publication: dispatchers.rawStatePublication,

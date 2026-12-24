@@ -15,7 +15,9 @@ import { process as linuxProcess, umaskOperation } from "../../js-process/proces
 import { createProcessUmask } from "../assistance/node-process-umask.js";
 import { LinuxClient } from "../../js-process/transport.js";
 import { decodeNativeProcessProgram } from "../../userspace-command-abi.js";
-import { createLazyJsLowererCompiler } from "../assistance/module-lowerer-wasm.js";
+import { createLazyJsLowererCompiler, initializeJsLowererCompiler } from "../assistance/module-lowerer-wasm.js";
+import type { AssistanceCompiler } from "../assistance/compiler.js";
+import { NATIVE_WORKER_PREWARM_VERSION } from "./standby-pool.js";
 import { restrictProcessControls } from "../assistance/process-controls.js";
 import { runLocalProcess } from "../assistance/process-runtime.js";
 import { NativeBridge, type NativeTransportEvent } from "./bridge.js";
@@ -37,6 +39,7 @@ import { nativeErrorCapability } from "../../error-brand.js";
 declare const ASSISTANCE_SYSTEM_SOURCE: string;
 const post = self.postMessage.bind(self), diagnosticConsole = globalThis.console;
 let started = false;
+let prewarmedCompiler: AssistanceCompiler | undefined;
 let applicationException: (error: unknown, origin: ExceptionOrigin, promise?: Promise<unknown>) => void = failed;
 let diagnosticIdentity: { readonly generation: string; readonly process: string; readonly pid: number; readonly tid: number; readonly entry: string } | undefined;
 function failed(error: unknown): void {
@@ -61,7 +64,9 @@ function failed(error: unknown): void {
 }
 // A listener, not the `onmessage` slot: the program may assign that name (see restrictProcessControls).
 self.addEventListener("message", (event: MessageEvent<unknown>) => {
-  if (started) protocol("A native JS worker cannot serve another process"); started = true;
+  if (started) protocol("A native JS worker cannot serve another process");
+  if (tryHandlePrewarm(event.data)) return;
+  started = true;
   void run(event.data).catch(failed);
 });
 self.addEventListener("unhandledrejection", (event: PromiseRejectionEvent) => {
@@ -71,6 +76,33 @@ self.addEventListener("rejectionhandled", (event: PromiseRejectionEvent) => { ap
 self.addEventListener("error", event => { event.preventDefault(); const error: unknown = event.error; applicationException(error ?? new Error(event.message), "uncaughtException"); });
 // Signal module readiness once for the native broker's clean-slate warm standby slot.
 post({ version: 1, type: "worker-ready" });
+
+function tryHandlePrewarm(input: unknown): boolean {
+  if (typeof input !== "object" || input === null || Reflect.get(input, "type") !== "prewarm") return false;
+  if (prewarmedCompiler !== undefined) protocol("A native JS worker cannot pre-warm twice");
+  const message = record(input, "native process prewarm");
+  exactKeys(message, ["version", "type", "compilerModule", "httpParserModule"], ["brotliModule", "sqliteModule", "zstdModule", "fastCodecsModule"]);
+  const compilerModule = message["compilerModule"];
+  const httpParserModule = message["httpParserModule"];
+  const brotliModule = message["brotliModule"];
+  const sqliteModule = message["sqliteModule"];
+  const zstdModule = message["zstdModule"];
+  const fastCodecsModule = message["fastCodecsModule"];
+  if (
+    message["version"] !== NATIVE_WORKER_PREWARM_VERSION
+    || !(compilerModule instanceof WebAssembly.Module)
+    || !(httpParserModule instanceof WebAssembly.Module)
+    || (brotliModule !== undefined && !(brotliModule instanceof WebAssembly.Module))
+    || (sqliteModule !== undefined && !(sqliteModule instanceof WebAssembly.Module))
+    || (zstdModule !== undefined && !(zstdModule instanceof WebAssembly.Module))
+    || (fastCodecsModule !== undefined && !(fastCodecsModule instanceof WebAssembly.Module))
+  ) protocol("Invalid native process prewarm");
+  // Pre-instantiate only the JS lowerer Wasm used by every admitted process; keep optional
+  // codecs lazy so short `spawnSync` children do not allocate 512 KiB codec scratch buffers.
+  prewarmedCompiler = initializeJsLowererCompiler(compilerModule);
+  post({ version: NATIVE_WORKER_PREWARM_VERSION, type: "worker-warm" });
+  return true;
+}
 
 async function run(input: unknown): Promise<void> {
   const start = record(input, "native process bootstrap"); exactKeys(start, ["version", "type", "port", "signalPort", "attention", "mailbox", "signals", "generation", "id", "program", "compilerModule", "httpParserModule", "threadControl", "threadData", "systemCa"], ["transforms", "detachedSpawnVersion", "timerServicesVersion", "brotliModule", "sqliteModule", "zstdModule", "fastCodecsModule"]);
@@ -152,7 +184,7 @@ async function run(input: unknown): Promise<void> {
     attachProxySignals(client, signal => io.receiveSignal(signal));
   }
   const allowed = new Set(program.profile.artifacts.filter(artifact => artifact.kind === "node-api").map(artifact => artifact.path)), launch = nativeArguments(info.args, program.profile.runtime);
-  const compiler = createLazyJsLowererCompiler(start["compilerModule"]);
+  const compiler = prewarmedCompiler ?? createLazyJsLowererCompiler(start["compilerModule"]);
   // A program's main thread reuses the lowered ES modules of its earlier runs; its runtime keeps what it lowers anew.
   const transforms = thread === null && start["transforms"] !== undefined
     ? new ModuleTransforms(decodeTransformCacheEntries(start["transforms"]), batch => { post({ version: JS_PROCESS_PROTOCOL_VERSION, type: "transform-cache", entries: batch.entries, used: batch.used }); })

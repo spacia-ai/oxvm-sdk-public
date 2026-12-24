@@ -53,15 +53,17 @@ export type { CorePendingAot } from "./core-abi/aot.ts";
 export { decodeAotIndex, decodeAotMemberSpans } from "./core-abi/aot-index.ts";
 export type {
   AotIndexExecutionMode,
+  AotIndexIsa,
   AotIndexMember,
   AotIndexPack,
+  AotIndexPhase,
   AotIndexSpan,
   DecodeAotIndexOptions,
   DecodedAotIndex,
 } from "./core-abi/aot-index.ts";
 export { CoreAbiError } from "./core-abi/cursor.ts";
 export type { CoreAbiErrorCode } from "./core-abi/cursor.ts";
-export const CORE_API_VERSION = 19;
+export { CORE_API_VERSION } from "./core-abi/versions.ts";
 export { SYSTEM_TRACE_SCHEMA_VERSION } from "./protocol/system-trace-schema.ts";
 export { createCoreEntropyImport } from "./core-abi/entropy.ts";
 export { decodeInstructionEntropy } from "./core-abi/instruction-entropy.ts";

@@ -79,6 +79,7 @@ function releasedBindingCore(location: "live" | "dormant") {
   view.setUint32(136, 36, true);
   result[12] = 1;
   const overrides: Readonly<Record<string, unknown>> = {
+    oxidevm_jit_threaded_tier0_version: undefined,
     oxidevm_jit_action_ptr: () => 0,
     oxidevm_jit_action_len: () => 64,
     oxidevm_jit_context_len: () => JIT_CONTEXT_LENGTH,
@@ -91,7 +92,9 @@ function releasedBindingCore(location: "live" | "dormant") {
     },
   };
   const core = createCore(new Proxy(base.exports, {
-    get: (target, key) => typeof key === "string" ? overrides[key] ?? target[key] : undefined,
+    get: (target, key) => typeof key === "string"
+      ? (Object.hasOwn(overrides, key) ? overrides[key] : target[key])
+      : undefined,
   }), base.memory, "released-binding-test", JIT_CACHE_BYTES);
   const entry: JitBlock = {
     cacheKey: 1n, bindingKey: "first", artifactCacheKey: 0x77n,

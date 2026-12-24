@@ -1,7 +1,7 @@
 import { VMError } from "../../errors.js";
 import { assertStatus, callBigInt, callNumber, type Core } from "./core.js";
 import type { JitBlock } from "./core.js";
-import { admitJitCode, installJitBlock, rollbackStagedJitBlock } from "./jit-blocks.js";
+import { admitJitCode, installJitBlock, rollbackStagedJitBlock, writeProfileModuleId } from "./jit-blocks.js";
 import { releaseJitCodeMember } from "./jit-code-budget.js";
 import { type JitDegradation, JitModuleFailure, recordJitFailure } from "./jit-health.js";
 import {
@@ -426,6 +426,9 @@ export class JitTranslatedInstall {
       return { status: "fallback" };
     }
     assertStatus(registration);
+    if (block.profileModuleId !== null) {
+      writeProfileModuleId(loaded, block.slot, block.profileModuleId);
+    }
     synchronizeJitDispatchGeneration(loaded, block);
     recordJitCompilation(loaded, artifactKey, instructionCount, moduleLength);
     recordCompileLatency(loaded.runtimeStats, compileMilliseconds);

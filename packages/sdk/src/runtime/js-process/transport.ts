@@ -151,7 +151,8 @@ export class LinuxClient {
       this.#queuedBytes -= entry.operation.payload.byteLength;
       const sequence = this.#next(); entry.sequence = sequence; this.#pending.set(sequence, entry);
       if (entry.operation.number === THREAD_WAIT_OPERATION) this.#threadWaits++;
-      try { this.#post(() => { this.port.postMessage({ version: JS_PROCESS_PROTOCOL_VERSION, type: "request", sequence, sync: false, operation: entry.operation.number, payload: entry.operation.payload }); }); }
+      const message = { version: JS_PROCESS_PROTOCOL_VERSION, type: "request", sequence, sync: false, operation: entry.operation.number, payload: entry.operation.payload };
+      try { this.#post(() => { postOwnedPayload(this.port, message, entry.operation.payload); }); }
       catch (error) { this.dispose(error instanceof Error ? error : new VMError("PROTOCOL_ERROR", "Linux request delivery failed")); }
     }
   }
